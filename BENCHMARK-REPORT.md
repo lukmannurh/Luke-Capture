@@ -1,48 +1,34 @@
 # Luke Capture — Benchmark Report
 
-## Hasil CI Windows M1
+## v1.0.0-rc1 CI Windows
 
-Run: https://github.com/lukmannurh/Luke-Capture/actions/runs/51239889621
+Run: https://github.com/lukmannurh/Luke-Capture/actions/runs/51246316321
 
 | Metrik | Hasil |
 |---|---:|
-| `LukeCapture.exe` | 4.316.160 byte / 4,116 MiB |
-| SHA-256 exe | `02a097bce9b31c2ad2fd2ecae2e4848bb098cb82cc1acb651a3685f4d1d931a1` |
-| Artefak portable | 2.160.598 byte |
+| `LukeCapture.exe` | 4.756.480 byte / 4,536 MiB |
+| SHA-256 exe run tersebut | `a95f686812457203d0cdfac106b1fdd1327342dfc347dea77438d79e6b681324` |
+| ZIP portable run tersebut | 2.411.135 byte |
+| SHA-256 ZIP run tersebut | `3180a583c4387016c67dfd2c50703c99ada44d1855b1729fa0349e0a8c285583` |
 | PE subsystem | Windows GUI |
 | Manifest | Per-Monitor DPI Awareness V2 tertanam |
-| CRT | Statis (`+crt-static`) |
-| VCRUNTIME140.dll | Tidak dibutuhkan |
-| Smoke test CI | `--list-monitors` lulus |
+| CRT | Statis (`+crt-static`), tanpa VCRUNTIME140.dll |
+| Unit test | 48 lulus |
+| Smoke test CI | `--version`, `--self-check`, `--list-monitors` lulus |
 
-Dependensi DLL hanya DLL sistem Windows: `api-ms-win-core-synch-l1-2-0.dll`, `api-ms-win-core-winrt-error-l1-1-0.dll`, `api-ms-win-shcore-scaling-l1-1-1.dll`, `bcryptprimitives.dll`, `combase.dll`, `dwmapi.dll`, `dwrite.dll`, `gdi32.dll`, `imm32.dll`, `KERNEL32.dll`, `ntdll.dll`, `ole32.dll`, `oleaut32.dll`, `OPENGL32.dll`, `shell32.dll`, `uiautomationcore.dll`, `user32.dll`, dan `uxtheme.dll`.
+DLL hanya DLL sistem Windows: advapi32, api-ms-win-core-synch-l1-2-0, api-ms-win-core-winrt-error-l1-1-0, api-ms-win-core-winrt-l1-1-0, api-ms-win-shcore-scaling-l1-1-1, bcryptprimitives, combase, d3d11, dwmapi, dwrite, dxgi, gdi32, imm32, KERNEL32, mfplat, mfreadwrite, ntdll, ole32, oleaut32, OPENGL32, shell32, uiautomationcore, user32, uxtheme.
 
-Ukuran binary 4,116 MiB berada di bawah target awal 10–25 MB. Font sistem dipakai; `default_fonts` tidak diaktifkan.
+Perbandingan M1 ke RC1: 4,116 MiB -> 4,536 MiB (+0,420 MiB, sekitar +10,2%). Kenaikan berasal dari editor gambar/video, WGC/DXGI, Media Foundation, WASAPI, ikon, dan model/test tambahan. Tetap jauh di bawah target awal 10-25 MB. Tanpa UPX. Profil release: opt-level z, fat LTO, codegen-units 1, panic abort, strip.
 
-## Target runtime
+## MENUNGGU UJI FISIK Windows 10 LTSC / i3 Gen 2
 
-| Metrik | Target |
-|---|---:|
-| RAM tray idle | 15–40 MB |
-| Startup tray | <1 detik di perangkat modern |
-| Rekam hemat | 720p 24/30 FPS |
+- RAM idle tray dan startup.
+- Hotkey, tray interaktif, single-instance.
+- DPI 100%/125%/150%, multi-monitor, koordinat negatif.
+- OpenGL/glow Intel HD lama dan glyph font sistem.
+- Rekam 720p30 60 detik: CPU, FPS aktual, drop frame, sinkron audio.
+- Mikrofon fisik, cabut perangkat, monitor dicabut.
+- Pemulihan `.partial.mp4`.
+- Editor video dan FFmpeg manual.
 
-## Menunggu uji fisik Windows 10 LTSC / i3 Gen 2
-
-- RAM idle proses `--tray` setelah 60 detik.
-- Waktu startup sampai ikon tray dan hotkey aktif.
-- Single-instance dan tidak ada jendela terminal hitam.
-- Hotkey area/fullscreen dan menu tray.
-- Screenshot PNG/JPEG/WebP dan clipboard.
-- DPI scaling 100%, 125%, dan 150%.
-- Multi-monitor dan monitor koordinat negatif.
-- Editor glow/OpenGL pada Intel HD Graphics lama.
-- Glyph font sistem tanpa kotak kosong.
-- Screenshot GDI pada Windows 10 LTSC lama.
-
-## Verifikasi kode
-
-- Rust stable 1.100.1 di mesin Flint.
-- eframe/egui 0.38.1, MSRV 1.95.
-- windows crate 0.101.0, MSRV 1.85.
-- Format, check, clippy `-D warnings`, dan 9 unit test lulus di Linux dan Windows CI.
+Lihat `TESTING-CHECKLIST.md`.
