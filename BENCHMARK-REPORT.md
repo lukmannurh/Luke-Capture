@@ -32,3 +32,13 @@ Perbandingan M1 ke RC1: 4,116 MiB -> 4,536 MiB (+0,420 MiB, sekitar +10,2%). Ken
 - Editor video dan FFmpeg manual.
 
 Lihat `TESTING-CHECKLIST.md`.
+
+## v1.0.0-rc2 CI Windows
+
+Run: https://github.com/lukmannurh/Luke-Capture/actions/runs/51275454243
+
+- Exe: 4.772.864 byte / 4,552 MiB
+- SHA-256 exe run tersebut: `3cb801aaed5ce363b5763fe42a320e15c189b729acf3ecc07d292ffb2c379a71`
+- Unit test: 49 lulus
+- Perbaikan RC2: Control Hub, overlay double-buffer, editor/toast pasca-capture, second-instance focus, tray left-click hub, installer per-user tanpa UAC.
+- Uji fisik ulang Windows 10 / i3 Gen 2: MENUNGGU.
