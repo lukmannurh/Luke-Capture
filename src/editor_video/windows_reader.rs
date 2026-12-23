@@ -51,7 +51,7 @@ impl SourceReader {
             let duration = reader
                 .GetPresentationAttribute(MF_SOURCE_READER_MEDIASOURCE.0 as u32, &MF_PD_DURATION)
                 .ok()
-                .and_then(|value| value.Anonymous.Anonymous.Anonymous.hVal.try_into().ok())
+                .map(|value| value.Anonymous.Anonymous.Anonymous.hVal)
                 .map(|hns: i64| Duration::from_nanos((hns.max(0) as u64) * 100))
                 .unwrap_or(Duration::from_secs(1));
             let has_audio = reader
