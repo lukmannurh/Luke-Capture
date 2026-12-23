@@ -1355,6 +1355,11 @@ fn paint_overlay(hwnd: HWND) {
             let old_pen = SelectObject(memory_dc, pen.into());
             let old_brush = SelectObject(memory_dc, GetStockObject(NULL_BRUSH));
             let _ = Rectangle(memory_dc, left, top, right, bottom);
+            let mode: Vec<u16> = "Area  |  Jendela  |  Layar Penuh  |  Batal (Esc)"
+                .encode_utf16()
+                .collect();
+            let _ = SetBkMode(memory_dc, OPAQUE);
+            let _ = TextOutW(memory_dc, (width / 2 - 220).max(0), 16, &mode);
             let label = format!("{} x {}", selection.width, selection.height);
             let wide: Vec<u16> = label.encode_utf16().collect();
             let _ = SetBkMode(memory_dc, OPAQUE);

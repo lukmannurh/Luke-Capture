@@ -6,7 +6,7 @@ on:
       tag:
         description: Release tag
         required: true
-        default: v2.0.0-rc1
+        default: v2.0.0-rc2
       expected_exe_sha256:
         description: Expected LukeCapture.exe SHA-256 (optional)
         required: false

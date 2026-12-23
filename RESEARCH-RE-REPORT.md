@@ -5,3 +5,6 @@ Adopted light: telemetry sidecar, critically-damped spring zoom math, compositor
 Rejected/deferred: Electron/Tauri/WebView2, wgpu/DX12/Vulkan requirement, LZ4-XOR raw recording (CPU/disk risk on i3 Gen2 without physical proof), full NLE timeline, AI features, large wallpaper packs.
 RC3 weaknesses: overlay mode bar incomplete, editor layout needs physical iteration, video studio effects export not complete, OpenGL old Intel unproven.
 License: GPL/AGPL concept/UX/API compatibility only; MIT/Apache ideas rewritten idiomatically.
+
+## Source-tree audit addendum (23 Dec 2026)
+Verified recursive Git trees via GitHub API: OpenScreen 2,724 files (crates/compositor cursor/export/timeline), Vuoom 633 (DESIGN_SYSTEM/MOTION/PERFORMANCE, crates/vuoom-capture/audio/camera), ShareX 3,367 (concept only GPL), velvet-cast 23 (src/recorder.rs), Silq 152 (capture pacer/input_hook/region/session), Recordly 3,265 (concept only AGPL), capptivo 750, screenstudio-unpacked 40 (docs/architecture, verify_export), xcap 136 (WGC/window/monitor examples), Kiri 860, clipy 899, filmcraft 1,719 (engine export/timeline). This is architecture evidence, not a claim every source file was read line by line.
