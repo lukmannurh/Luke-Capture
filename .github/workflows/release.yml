@@ -6,11 +6,11 @@ on:
       tag:
         description: Release tag
         required: true
-        default: v1.0.0-rc1
+        default: v1.0.0-rc2
       expected_exe_sha256:
         description: Expected LukeCapture.exe SHA-256 (optional)
         required: false
-        default: a7f004eb35abe7f92c4c78bc183568fd430afa663bab88169f6b9feb5ae8c642
+        default: ''
   release:
     types: [published]
 
@@ -39,8 +39,14 @@ jobs:
           $version = $tag.TrimStart('v')
           New-Item -ItemType Directory -Force incoming, dist | Out-Null
           gh release download $tag --repo lukmannurh/Luke-Capture --pattern "LukeCapture-v$version-windows-x64.zip" --dir incoming
-          if ($LASTEXITCODE -ne 0) { throw 'Portable ZIP asset not found on release' }
-          Expand-Archive "incoming/LukeCapture-v$version-windows-x64.zip" dist -Force
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host 'ZIP asset not on release yet; using latest Windows build artifact'
+            $runId = gh run list --repo lukmannurh/Luke-Capture --workflow windows.yml --status success --limit 1 --json databaseId --jq '.[0].databaseId'
+            gh run download $runId --repo lukmannurh/Luke-Capture --name "LukeCapture-v$version-windows-x64" --dir dist
+            if ($LASTEXITCODE -ne 0) { throw 'Windows build artifact not found' }
+          } else {
+            Expand-Archive "incoming/LukeCapture-v$version-windows-x64.zip" dist -Force
+          }
       - name: Build and verify all release formats
         shell: pwsh
         run: ./packaging/build-release-assets.ps1 -Tag '${{ steps.tag.outputs.tag }}' -DistDir dist -ExpectedExeSha256 '${{ inputs.expected_exe_sha256 }}'
@@ -75,7 +81,7 @@ jobs:
             "| $($_.Name) | $($_.Length) byte | ``$hash`` | $use |"
           }
           $notes = @"
-          Portable release candidate for Windows 10/11, including Windows 10 LTSC and older Intel Core i3 Gen 2 / 8 GB RAM.
+          Portable release candidate RC2 with Control Hub, overlay double-buffering, visible post-capture editor/toast, second-instance focus, tray left-click hub, and per-user installer fixes. for Windows 10/11, including Windows 10 LTSC and older Intel Core i3 Gen 2 / 8 GB RAM.
 
           Includes screenshot WGC/DXGI/GDI fallback, image editor, Media Foundation recorder, WASAPI audio, video editor, and optional FFmpeg integration. Local/offline, no telemetry, no auto-download FFmpeg.
 
