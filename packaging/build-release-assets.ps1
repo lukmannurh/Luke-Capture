@@ -126,3 +126,5 @@ $lines | Out-File -Encoding ascii $checksumFile
 Get-ChildItem $Out -File | Sort-Object Name | ForEach-Object {
   Write-Host "$($_.Name) $($_.Length) bytes $((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant())"
 }
+
+exit 0

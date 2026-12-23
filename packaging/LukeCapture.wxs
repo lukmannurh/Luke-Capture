@@ -18,16 +18,14 @@
       <Component Id="ExeComponent" Guid="*">
         <File Id="LukeCaptureExe" Source="dist\LukeCapture.exe" KeyPath="yes" />
       </Component>
-      <Component Id="DocsComponent" Guid="*">
-        <File Source="dist\config.example.toml" />
-        <File Source="dist\README.md" />
-        <File Source="dist\ARCHITECTURE.md" />
-        <File Source="dist\BENCHMARK-REPORT.md" />
-        <File Source="dist\TESTING-CHECKLIST.md" />
-        <File Source="dist\BUILD-INFO.txt" />
-        <File Source="dist\LICENSE" />
-        <File Source="dist\SHA256SUMS.txt" />
-      </Component>
+      <Component Id="Doc1" Guid="*"><File Source="dist\config.example.toml" KeyPath="yes" /></Component>
+      <Component Id="Doc2" Guid="*"><File Source="dist\README.md" KeyPath="yes" /></Component>
+      <Component Id="Doc3" Guid="*"><File Source="dist\ARCHITECTURE.md" KeyPath="yes" /></Component>
+      <Component Id="Doc4" Guid="*"><File Source="dist\BENCHMARK-REPORT.md" KeyPath="yes" /></Component>
+      <Component Id="Doc5" Guid="*"><File Source="dist\TESTING-CHECKLIST.md" KeyPath="yes" /></Component>
+      <Component Id="Doc6" Guid="*"><File Source="dist\BUILD-INFO.txt" KeyPath="yes" /></Component>
+      <Component Id="Doc7" Guid="*"><File Source="dist\LICENSE" KeyPath="yes" /></Component>
+      <Component Id="Doc8" Guid="*"><File Source="dist\SHA256SUMS.txt" KeyPath="yes" /></Component>
     </ComponentGroup>
     <Component Id="StartMenuShortcut" Directory="AppProgramMenuFolder" Guid="*">
       <Shortcut Id="StartMenuShortcutFile" Name="Luke Capture" Target="[INSTALLFOLDER]LukeCapture.exe" WorkingDirectory="INSTALLFOLDER" />
