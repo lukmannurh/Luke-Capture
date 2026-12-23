@@ -104,7 +104,8 @@ jobs:
             $process = Start-Process -FilePath dist/LukeCapture.exe -ArgumentList $mode -Wait -PassThru -WindowStyle Hidden
             if ($process.ExitCode -ne 0) { throw "Smoke test $mode failed with exit code $($process.ExitCode)" }
           }
-          $process = Start-Process -FilePath dist/LukeCapture.exe -ArgumentList @('--encode-test','synthetic-mf.mp4') -Wait -PassThru -WindowStyle Hidden
+          $process = Start-Process -FilePath dist/LukeCapture.exe -ArgumentList @('--encode-test','synthetic-mf.mp4') -PassThru -WindowStyle Hidden
+          if (-not $process.WaitForExit(60000)) { $process.Kill(); throw 'Media Foundation encode test timeout 60s' }
           if ($process.ExitCode -ne 0) { throw "Media Foundation encode test failed $($process.ExitCode)" }
           choco install ffmpeg -y --no-progress | Out-Null
           ffprobe -v error -show_entries format=duration,size -show_entries stream=codec_name,width,height -of default=noprint_wrappers=1 synthetic-mf.mp4

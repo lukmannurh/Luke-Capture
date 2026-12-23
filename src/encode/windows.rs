@@ -1,5 +1,6 @@
 use std::path::Path;
 use windows::Win32::Media::MediaFoundation::*;
+use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 use windows::core::PCWSTR;
 
 pub struct Mp4Writer {
@@ -21,6 +22,7 @@ impl Mp4Writer {
         audio_bitrate: Option<u32>,
     ) -> Result<Self, String> {
         unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET)
                 .map_err(|error| format!("Media Foundation gagal mulai: {error}"))?;
             let mut attributes = None;
@@ -29,9 +31,8 @@ impl Mp4Writer {
             let attributes = attributes.ok_or_else(|| "Atribut kosong".to_string())?;
             // Hardware transforms are preferred when a vendor encoder exists;
             // Media Foundation falls back to its software H.264 encoder.
-            let _ = attributes.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1);
+            let _ = attributes.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 0);
             let _ = attributes.SetUINT32(&MF_SINK_WRITER_DISABLE_THROTTLING, 1);
-            let _ = attributes.SetUINT32(&MF_MPEG4SINK_MOOV_BEFORE_MDAT, 1);
             let wide: Vec<u16> = path.to_string_lossy().encode_utf16().chain([0]).collect();
             let writer = MFCreateSinkWriterFromURL(
                 PCWSTR(wide.as_ptr()),
