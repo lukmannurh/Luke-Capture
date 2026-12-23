@@ -54,7 +54,7 @@ Source: "{#SourceDir}\SHA256SUMS.txt"; DestDir: "{app}"; Flags: ignoreversion
 ; Existing user config.toml is never listed here, so upgrade/reinstall preserves it.
 
 [Icons]
-Name: "{userprograms}\Luke Capture"; Filename: "{app}\{#AppExeName}"
+Name: "{userprograms}\Luke Capture\Luke Capture"; Filename: "{app}\{#AppExeName}"
 Name: "{userdesktop}\Luke Capture"; Filename: "{app}\{#AppExeName}"; Tasks: desktopicon
 
 [Run]
