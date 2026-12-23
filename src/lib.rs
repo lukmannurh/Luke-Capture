@@ -8,5 +8,7 @@ pub mod encode;
 pub mod geometry;
 pub mod handoff;
 pub mod image_buffer;
+pub mod logging;
 pub mod paths;
+pub mod self_check;
 pub mod utils;

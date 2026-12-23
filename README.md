@@ -1,58 +1,49 @@
 # Luke Capture
 
-Luke Capture adalah utilitas desktop native Windows untuk screenshot, screen recording, dan editor ringan. Aplikasi dirancang lokal/offline, tanpa telemetri, tanpa Electron, dan tanpa WebView2.
+Screenshot, screen recording, editor gambar, dan editor video ringan native Rust untuk Windows 10/11, termasuk Windows 10 LTSC dan laptop lama sekelas Intel Core i3 Gen 2 / RAM 8 GB.
 
-Status saat ini: **M1 foundation**.
+Lokal/offline. Tanpa telemetri. Tanpa Electron/Tauri/WebView2. Tanpa auto-download FFmpeg.
 
-## Fitur M1
+## Fitur
 
-- Proses tray Win32 ringan dengan single-instance guard.
-- Hotkey global:
-  - `Ctrl+Shift+S`: screenshot area.
-  - `Ctrl+Shift+F`: screenshot layar penuh.
-  - `Ctrl+Shift+R`: mode rekam, implementasi penuh masuk M3.
-- Overlay seleksi area Win32/GDI, batal dengan `Esc` atau klik kanan.
-- Screenshot GDI untuk kompatibilitas Windows lama.
-- Simpan PNG, JPEG, atau WebP.
-- Salin screenshot ke clipboard.
-- Konfigurasi TOML portable.
-- Enumerasi monitor dan jendela untuk fondasi capture berikutnya.
-- Mode proses terpisah: `--tray`, `--overlay`, `--fullscreen`, `--editor`, `--record`.
-- Editor egui/eframe renderer glow sebagai fondasi M2.
+- System tray ringan, single-instance, ikon aplikasi/tray resmi.
+- Hotkey: `Ctrl+Shift+S` area, `Ctrl+Shift+F` layar penuh, `Ctrl+Shift+R` mulai/stop rekam. PrintScreen opsional dari konfigurasi.
+- Screenshot area dengan loupe, dimensi real-time, snap tepi jendela, Esc batal; layar penuh; monitor tertentu; jendela tertentu.
+- Backend capture WGC -> DXGI Desktop Duplication -> GDI BitBlt. Windows 10 LTSC 2019/build lama otomatis turun ke DXGI/GDI.
+- PNG/JPEG/WebP, clipboard, toast, Recent Captures, timer tunda, toggle kursor.
+- Editor gambar non-destruktif: crop, resize/skala, rotate, flip, garis, panah, persegi/lingkaran, pen, highlighter, teks, nomor langkah, blur, pixelate, undo/redo, zoom/pan, padding/bingkai, export dan copy.
+- Recorder Media Foundation MP4 H.264/AAC, hardware transform bila tersedia, fallback software, preset Hemat/Seimbang/Tajam, WASAPI system loopback + mikrofon, floating toolbar Pause/Stop/Buang/Mic/Suara, file `.partial.mp4` dan pemulihan.
+- Editor video: preview Media Foundation Source Reader, play/pause, scrub, frame step, trim, potong tengah, crop, mute/volume, kecepatan 0.5x/1x/1.5x/2x.
+- FFmpeg opsional untuk lossless trim, GIF palette, WebM, remux fragmented MP4/MKV. File sumber tidak ditimpa.
 
-## Build Windows
+## Cara pakai
 
-```powershell
-cargo test --all-targets --target x86_64-pc-windows-msvc
-cargo build --release --target x86_64-pc-windows-msvc
-```
+1. Ekstrak ZIP portable.
+2. Jalankan `LukeCapture.exe`. Ikon muncul di system tray.
+3. Klik kanan ikon tray untuk screenshot, rekam, editor, Recent Captures, atau keluar.
+4. Salin `config.example.toml` menjadi `config.toml` di folder yang sama untuk mengubah folder output, format, hotkey PrintScreen, preset rekam, audio, countdown, dan kursor.
 
-Binary hasil build:
+Mode CLI: `--tray`, `--overlay`, `--fullscreen`, `--monitor N`, `--window N`, `--editor file`, `--record`, `--video-editor file.mp4`, `--list-monitors`, `--list-windows`, `--version`, `--self-check`.
 
-```text
-target\x86_64-pc-windows-msvc\release\LukeCapture.exe
-```
+## FFmpeg opsional
 
-GitHub Actions workflow `.github/workflows/windows.yml` menjalankan format check, check, clippy, test, build release, lalu mengunggah artefak `LukeCapture-windows-x64`.
+Luke Capture tidak membundel dan tidak mengunduh FFmpeg. Untuk lossless trim/GIF/WebM/remux:
 
-## Konfigurasi
+1. Unduh FFmpeg dari sumber resmi pilihan Anda.
+2. Letakkan `ffmpeg.exe` di folder yang sama dengan `LukeCapture.exe`, atau tambahkan foldernya ke PATH.
+3. Buka editor video. Status akan menunjukkan FFmpeg terdeteksi.
 
-Salin `config.example.toml` menjadi `config.toml` di samping executable untuk mode portable. Bila folder executable tidak dapat ditulis, aplikasi memakai `%APPDATA%\LukeCapture\config.toml`.
+Tanpa FFmpeg, aplikasi tidak mengklaim lossless trim.
 
-Folder output kosong berarti `Pictures\Luke Capture`.
+## Catatan Windows lama
 
-## Kebutuhan sistem
+- Manifest Per-Monitor DPI Awareness V2 tertanam.
+- Static CRT: tidak membutuhkan `VCRUNTIME140.dll`.
+- Font sistem dipakai; tidak ada font bundel.
+- WGC interop membutuhkan Windows 10 1903/build 18362+. LTSC 2019 memakai DXGI/GDI.
+- Toolbar rekam dikecualikan dari capture hanya pada Windows 10 2004/build 19041+.
+- Jika OpenGL editor gagal di driver Intel HD lama, screenshot mentah tetap aman dan dapat disalin.
 
-- Windows 10 atau Windows 11 x64.
-- Windows 10 LTSC lama memakai jalur GDI/DXGI karena interop Windows.Graphics.Capture untuk HWND/HMONITOR membutuhkan Windows 10 1903+.
-- Editor membutuhkan OpenGL melalui glow. Screenshot dan tray tetap memakai Win32/GDI bila OpenGL gagal.
-- Tidak membutuhkan Microsoft Store, Xbox Game Bar, atau WebView2.
+## Lisensi
 
-## Privasi
-
-- Tidak ada telemetri.
-- Tidak ada upload layar.
-- Tidak ada unduhan FFmpeg otomatis.
-- Log tidak boleh mencatat isi layar atau clipboard.
-
-Lihat `ARCHITECTURE.md` untuk keputusan teknis dan `BENCHMARK-REPORT.md` untuk status pengukuran.
+MIT. Lihat `LICENSE`.

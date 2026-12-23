@@ -443,3 +443,13 @@ Kelemahan yang harus diakui:
 - Gunakan ikon vektor egui, bukan simbol atau emoji Unicode, agar aman di Windows 10 LTSC tanpa `default_fonts`.
 - Evaluasi ulang ukuran binary dan glyph font sistem setelah hasil uji fisik M1.
 - Pastikan fallback OpenGL/glow pada driver Intel HD lama jelas dan tidak crash.
+
+## 17. Status implementasi v1.0.0-rc1
+
+- `src/windows_app.rs` sudah dipecah: `src/app/` (tray/overlay/record), `src/capture/` (kebijakan + WGC/DXGI/GDI), `src/editor_image/` (model + UI egui), `src/editor_video/` (model + Source Reader + UI), `src/audio/` (PCM/mix/resample + WASAPI), `src/encode/` (argumen FFmpeg + Media Foundation writer).
+- Ikon `.ico` tertanam lewat `build.rs`/`embed-resource`; toolbar editor memakai ikon vektor painter egui.
+- Capture screenshot dan video memakai rantai WGC -> DXGI -> GDI dengan deteksi build OS.
+- Recorder: thread capture/audio/encoder terpisah, bounded channel 4 packet, drop frame terkontrol, timestamp monotonik aktif, NV12, Media Foundation H.264/AAC, WASAPI loopback/mikrofon, floating toolbar.
+- Editor video: Media Foundation Source Reader untuk preview; FFmpeg opsional tanpa bundle/auto-download untuk lossless trim/GIF/WebM/remux.
+- Keamanan: argumen proses eksternal terpisah, sanitasi nama file, log lokal berotasi tanpa konten layar/clipboard, static CRT, manifest Per-Monitor DPI V2, tanpa telemetri.
+- Batas jujur: CI membuktikan compile, unit test, smoke test, dan audit binary. Tray interaktif, hotkey, DPI fisik, OpenGL iGPU lama, mikrofon fisik, multi-monitor, dan performa i3 Gen 2 tetap MENUNGGU UJI FISIK.

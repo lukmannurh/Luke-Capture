@@ -37,6 +37,16 @@ const MENU_QUIT: usize = 2005;
 pub fn run(args: &[String]) -> Result<(), String> {
     set_dpi_awareness();
     match args.first().map(String::as_str) {
+        Some("--version") => {
+            println!("Luke Capture {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        Some("--self-check") => {
+            for line in crate::self_check::run()? {
+                println!("{line}");
+            }
+            Ok(())
+        }
         None | Some("--tray") => run_tray(),
         Some("--overlay") => run_overlay(),
         Some("--fullscreen") => capture_and_finish(virtual_screen_rect()?),

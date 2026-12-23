@@ -52,6 +52,7 @@ jobs:
           Copy-Item LICENSE dist/
           Copy-Item ARCHITECTURE.md dist/
           Copy-Item BENCHMARK-REPORT.md dist/
+          Copy-Item TESTING-CHECKLIST.md dist/
 
           $item = Get-Item dist/LukeCapture.exe
           $hash = (Get-FileHash dist/LukeCapture.exe -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -99,12 +100,22 @@ jobs:
       - name: Smoke test non-interactive mode
         shell: pwsh
         run: |
-          $process = Start-Process -FilePath dist/LukeCapture.exe -ArgumentList '--list-monitors' -Wait -PassThru -WindowStyle Hidden
-          if ($process.ExitCode -ne 0) { throw "Smoke test failed with exit code $($process.ExitCode)" }
+          foreach ($mode in @('--version', '--self-check', '--list-monitors')) {
+            $process = Start-Process -FilePath dist/LukeCapture.exe -ArgumentList $mode -Wait -PassThru -WindowStyle Hidden
+            if ($process.ExitCode -ne 0) { throw "Smoke test $mode failed with exit code $($process.ExitCode)" }
+          }
+          $ffmpeg = Get-Command ffmpeg -ErrorAction SilentlyContinue
+          if ($ffmpeg) {
+            & $ffmpeg.Source -hide_banner -loglevel error -f lavfi -i testsrc=size=320x240:rate=10 -t 1 -c:v libx264 -pix_fmt yuv420p -y synthetic.mp4
+            if ($LASTEXITCODE -ne 0 -or -not (Test-Path synthetic.mp4)) { throw 'FFmpeg synthetic encode failed' }
+            Write-Host 'FFmpeg synthetic MP4 ok'
+          } else {
+            Write-Host 'FFmpeg not present on runner; synthetic encode skipped'
+          }
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: LukeCapture-windows-x64
+          name: LukeCapture-v1.0.0-rc1-windows-x64
           path: dist/
           if-no-files-found: error
