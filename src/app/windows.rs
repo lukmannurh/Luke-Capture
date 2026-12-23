@@ -28,6 +28,7 @@ const HOTKEY_REGION: i32 = 1001;
 const HOTKEY_FULLSCREEN: i32 = 1002;
 const HOTKEY_RECORD: i32 = 1003;
 const HOTKEY_PRINT_SCREEN: i32 = 1004;
+const HOTKEY_ZOOM: i32 = 1005;
 const MENU_REGION: usize = 2001;
 const MENU_FULLSCREEN: usize = 2002;
 const MENU_RECORD: usize = 2003;
@@ -111,6 +112,10 @@ fn run_inner(args: &[String]) -> Result<(), String> {
             capture_and_finish(window.rect)
         }
         Some("--editor") => run_editor(args.get(1).map(PathBuf::from)),
+        Some("--pin") => {
+            unsafe { std::env::set_var("LUKE_CAPTURE_PIN", "1") };
+            run_editor(args.get(1).map(PathBuf::from))
+        }
         Some("--record") => super::record::run_record(),
         Some("--encode-test") => encode_test(args.get(1).map(PathBuf::from)),
         Some("--video-editor") => run_video_editor(args.get(1).map(PathBuf::from)),
@@ -368,6 +373,7 @@ impl eframe::App for HubApp {
                     if ui.add_sized(big, eframe::egui::Button::new("Rekam Layar  Ctrl+Shift+R")).clicked() { self.view = HubView::Record; }
                     ui.horizontal(|ui| {
                         if ui.button("Buka Editor").clicked() { self.launch(ctx, "--editor"); }
+                        if ui.button("Sematkan").clicked() { self.launch(ctx, "--pin"); }
                         if ui.button("Folder Hasil").clicked() { open_captures_folder(); }
                         if ui.button("Pengaturan").clicked() { self.view = HubView::Settings; }
                     });
@@ -382,6 +388,8 @@ impl eframe::App for HubApp {
                     }
                     ui.checkbox(&mut self.config.recording.microphone, "Mikrofon");
                     ui.checkbox(&mut self.config.recording.system_audio, "Suara sistem");
+                    ui.label(format!("Indikator: Mikrofon {}, Suara {}", if self.config.recording.microphone {"AKTIF"} else {"MATI"}, if self.config.recording.system_audio {"AKTIF"} else {"MATI"}));
+                    ui.label("Ctrl+Shift+Z saat rekam menandai momen zoom ke sidecar.");
                     ui.horizontal(|ui| {
                         ui.label("Countdown detik");
                         ui.add(eframe::egui::DragValue::new(&mut self.config.recording.countdown_seconds).range(0..=10));
@@ -527,6 +535,8 @@ fn register_hotkeys(hwnd: HWND) {
             (HOTKEY_REGION, 'S', "Ctrl+Shift+S"),
             (HOTKEY_FULLSCREEN, 'F', "Ctrl+Shift+F"),
             (HOTKEY_RECORD, 'R', "Ctrl+Shift+R"),
+            (HOTKEY_ZOOM, 'Z', "Ctrl+Shift+Z"),
+            (HOTKEY_ZOOM, 'Z', "Ctrl+Shift+Z"),
         ] {
             if RegisterHotKey(Some(hwnd), id, MOD_CONTROL | MOD_SHIFT, key as u32).is_err() {
                 failed.push(label);
@@ -626,6 +636,13 @@ unsafe extern "system" fn tray_window_proc(
                     HOTKEY_REGION | HOTKEY_PRINT_SCREEN => spawn_mode("--overlay"),
                     HOTKEY_FULLSCREEN => spawn_mode("--fullscreen"),
                     HOTKEY_RECORD => spawn_mode("--record"),
+                    HOTKEY_ZOOM => {
+                        let _ = std::fs::write(
+                            std::env::temp_dir().join("luke-capture-zoom-marker.txt"),
+                            "zoom",
+                        );
+                        toast("Luke Capture", "Penanda zoom dicatat.");
+                    }
                     _ => {}
                 }
                 LRESULT(0)
