@@ -15,9 +15,7 @@ use windows::Win32::System::DataExchange::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::*;
 use windows::Win32::System::Ole::CF_DIB;
-use windows::Win32::System::Threading::{
-    CreateEventW, CreateMutexW, EVENT_ALL_ACCESS, OpenEventW, SetEvent,
-};
+use windows::Win32::System::Threading::{CreateMutexW, EVENT_ALL_ACCESS, OpenEventW, SetEvent};
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::*;
@@ -114,6 +112,7 @@ fn run_inner(args: &[String]) -> Result<(), String> {
         }
         Some("--editor") => run_editor(args.get(1).map(PathBuf::from)),
         Some("--record") => super::record::run_record(),
+        Some("--encode-test") => encode_test(args.get(1).map(PathBuf::from)),
         Some("--video-editor") => run_video_editor(args.get(1).map(PathBuf::from)),
         Some("--list-monitors") => {
             for monitor in list_monitors()? {
@@ -322,136 +321,133 @@ fn signal_existing_hub() -> bool {
     false
 }
 
+#[derive(PartialEq, Clone, Copy)]
+enum HubView {
+    Main,
+    Settings,
+    Record,
+}
+
+struct HubApp {
+    view: HubView,
+    config: Config,
+    status: String,
+}
+
+impl HubApp {
+    fn launch(&mut self, ctx: &eframe::egui::Context, mode: &str) {
+        // Close/hide hub first so it never appears in capture/recording.
+        ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Visible(false));
+        ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Close);
+        spawn_mode(mode);
+    }
+}
+
+impl eframe::App for HubApp {
+    fn ui(&mut self, root_ui: &mut eframe::egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx_owned = root_ui.ctx().clone();
+        let ctx = &ctx_owned;
+        let dark = root_ui.visuals().dark_mode;
+        let accent = if dark {
+            eframe::egui::Color32::from_rgb(45, 212, 191)
+        } else {
+            eframe::egui::Color32::from_rgb(13, 148, 136)
+        };
+        eframe::egui::CentralPanel::default().show(root_ui, |ui| {
+            ui.spacing_mut().item_spacing = eframe::egui::vec2(8.0, 8.0);
+            ui.horizontal(|ui| {
+                ui.heading("Luke Capture");
+                ui.label("Screenshot, rekam layar, dan editor ringan.");
+            });
+            ui.separator();
+            match self.view {
+                HubView::Main => {
+                    let big = eframe::egui::vec2(ui.available_width(), 48.0);
+                    if ui.add_sized(big, eframe::egui::Button::new("Ambil Area  Ctrl+Shift+S").fill(accent)).clicked() { self.launch(ctx, "--overlay"); }
+                    if ui.add_sized(big, eframe::egui::Button::new("Layar Penuh  Ctrl+Shift+F")).clicked() { self.launch(ctx, "--fullscreen"); }
+                    if ui.add_sized(big, eframe::egui::Button::new("Rekam Layar  Ctrl+Shift+R")).clicked() { self.view = HubView::Record; }
+                    ui.horizontal(|ui| {
+                        if ui.button("Buka Editor").clicked() { self.launch(ctx, "--editor"); }
+                        if ui.button("Folder Hasil").clicked() { open_captures_folder(); }
+                        if ui.button("Pengaturan").clicked() { self.view = HubView::Settings; }
+                    });
+                    ui.label("Menutup jendela ini menyembunyikan hub. Aplikasi tetap berjalan di system tray.");
+                    if ui.button("Keluar").clicked() { ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Close); }
+                }
+                HubView::Record => {
+                    ui.heading("Rekam Layar");
+                    ui.label("Preset");
+                    for (value, label) in [("hemat", "Hemat 720p30"), ("seimbang", "Seimbang 1080p30"), ("tajam", "Tajam native")] {
+                        ui.radio_value(&mut self.config.recording.preset, value.to_string(), label);
+                    }
+                    ui.checkbox(&mut self.config.recording.microphone, "Mikrofon");
+                    ui.checkbox(&mut self.config.recording.system_audio, "Suara sistem");
+                    ui.horizontal(|ui| {
+                        ui.label("Countdown detik");
+                        ui.add(eframe::egui::DragValue::new(&mut self.config.recording.countdown_seconds).range(0..=10));
+                    });
+                    if ui.add_sized(eframe::egui::vec2(ui.available_width(), 48.0), eframe::egui::Button::new("Mulai Rekam").fill(accent)).clicked() {
+                        let _ = self.config.save(&default_config_path());
+                        self.launch(ctx, "--record");
+                    }
+                    if ui.button("Kembali").clicked() { self.view = HubView::Main; }
+                }
+                HubView::Settings => {
+                    ui.heading("Pengaturan");
+                    ui.label("Folder hasil");
+                    ui.text_edit_singleline(&mut self.config.output_directory);
+                    if ui.button("Buka Folder Hasil").clicked() { open_captures_folder(); }
+                    ui.checkbox(&mut self.config.open_editor_after_capture, "Buka editor setelah capture");
+                    ui.checkbox(&mut self.config.copy_to_clipboard, "Salin ke clipboard");
+                    ui.horizontal(|ui| {
+                        ui.label("Klik kiri tray");
+                        ui.radio_value(&mut self.config.tray_left_click, "hub".to_string(), "Control Hub");
+                        ui.radio_value(&mut self.config.tray_left_click, "snip".to_string(), "Ambil Area");
+                    });
+                    ui.label(format!("FFmpeg opsional: {}", if std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("ffmpeg.exe").exists())).unwrap_or(false) { "Ada" } else { "Belum dipasang" }));
+                    ui.label("Hotkey: Ctrl+Shift+S area, Ctrl+Shift+F layar penuh, Ctrl+Shift+R rekam.");
+                    if ui.button("Simpan Pengaturan").clicked() {
+                        self.status = match self.config.save(&default_config_path()) {
+                            Ok(()) => "Pengaturan tersimpan.".to_string(),
+                            Err(error) => format!("Gagal menyimpan: {error}"),
+                        };
+                    }
+                    if ui.button("Buka config.toml (lanjutan)").clicked() { open_settings(); }
+                    if ui.button("Kembali").clicked() { self.view = HubView::Main; }
+                    if !self.status.is_empty() { ui.label(&self.status); }
+                }
+            }
+        });
+    }
+}
+
 fn run_hub() -> Result<(), String> {
-    // Start tray silently in background if it is not already running.
     spawn_mode("--tray");
     if signal_existing_hub() {
         return Ok(());
     }
-    unsafe {
-        let _show_event = CreateEventW(None, false, false, w!("Local\\LukeCapture.ShowHub"))
-            .map_err(|e| format!("Event Control Hub gagal dibuat: {e}"))?;
-        let instance = GetModuleHandleW(None).map_err(|e| e.to_string())?;
-        let class_name = w!("LukeCaptureControlHub");
-        let class = WNDCLASSW {
-            lpfnWndProc: Some(hub_window_proc),
-            hInstance: instance.into(),
-            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-            hbrBackground: HBRUSH((COLOR_WINDOW.0 + 1) as _),
-            lpszClassName: class_name,
-            ..Default::default()
-        };
-        RegisterClassW(&class);
-        let hwnd = CreateWindowExW(
-            WINDOW_EX_STYLE::default(),
-            class_name,
-            w!("Luke Capture - Control Hub"),
-            WS_OVERLAPPEDWINDOW | WS_VISIBLE,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
-            560,
-            560,
-            None,
-            None,
-            Some(instance.into()),
-            None,
-        )
-        .map_err(|e| format!("Control Hub gagal dibuat: {e}"))?;
-        let labels = [
-            (MENU_REGION, "Capture Area  (Ctrl+Shift+S)"),
-            (MENU_FULLSCREEN, "Fullscreen  (Ctrl+Shift+F)"),
-            (MENU_RECORD, "Record Screen  (Ctrl+Shift+R)"),
-            (MENU_EDITOR, "Open Editor"),
-            (MENU_FOLDER, "Open Captures Folder"),
-            (MENU_SETTINGS, "Settings"),
-            (MENU_QUIT, "Quit"),
-        ];
-        for (index, (id, label)) in labels.iter().enumerate() {
-            let wide: Vec<u16> = label.encode_utf16().chain([0]).collect();
-            CreateWindowExW(
-                WINDOW_EX_STYLE::default(),
-                w!("BUTTON"),
-                PCWSTR(wide.as_ptr()),
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
-                32,
-                72 + index as i32 * 58,
-                480,
-                44,
-                Some(hwnd),
-                Some(HMENU(*id as _)),
-                Some(instance.into()),
-                None,
-            )
-            .map_err(|e| format!("Tombol Control Hub gagal dibuat: {e}"))?;
-        }
-        let _ = ShowWindow(hwnd, SW_SHOW);
-        let _ = SetForegroundWindow(hwnd);
-        let mut message = MSG::default();
-        loop {
-            let result = GetMessageW(&mut message, None, 0, 0);
-            if result.0 <= 0 {
-                break;
-            }
-            let _ = TranslateMessage(&message);
-            DispatchMessageW(&message);
-        }
-    }
-    Ok(())
-}
-
-unsafe extern "system" fn hub_window_proc(
-    hwnd: HWND,
-    message: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    unsafe {
-        match message {
-            HUB_SHOW_MESSAGE => {
-                let _ = ShowWindow(hwnd, SW_RESTORE);
-                let _ = SetForegroundWindow(hwnd);
-                LRESULT(0)
-            }
-            WM_PAINT => {
-                let mut paint = PAINTSTRUCT::default();
-                let hdc = BeginPaint(hwnd, &mut paint);
-                let text: Vec<u16> = "Luke Capture siap. Menutup jendela ini hanya menyembunyikan Control Hub; aplikasi tetap di system tray."
-                    .encode_utf16()
-                    .collect();
-                let _ = TextOutW(hdc, 32, 24, &text);
-                let _ = EndPaint(hwnd, &paint);
-                LRESULT(0)
-            }
-            WM_COMMAND => {
-                match wparam.0 & 0xffff {
-                    MENU_REGION => spawn_mode("--overlay"),
-                    MENU_FULLSCREEN => spawn_mode("--fullscreen"),
-                    MENU_RECORD => spawn_mode("--record"),
-                    MENU_EDITOR => spawn_mode("--editor"),
-                    MENU_FOLDER => open_captures_folder(),
-                    MENU_SETTINGS => open_settings(),
-                    MENU_QUIT => {
-                        let _ = DestroyWindow(hwnd);
-                    }
-                    _ => {}
-                }
-                LRESULT(0)
-            }
-            WM_CLOSE => {
-                let _ = ShowWindow(hwnd, SW_HIDE);
-                toast(
-                    "Luke Capture tetap berjalan",
-                    "Control Hub disembunyikan. Klik ikon tray untuk membuka lagi.",
-                );
-                LRESULT(0)
-            }
-            WM_DESTROY => {
-                PostQuitMessage(0);
-                LRESULT(0)
-            }
-            _ => DefWindowProcW(hwnd, message, wparam, lparam),
-        }
-    }
+    let config = Config::load(&default_config_path()).unwrap_or_default();
+    let options = eframe::NativeOptions {
+        renderer: eframe::Renderer::Glow,
+        viewport: eframe::egui::ViewportBuilder::default()
+            .with_inner_size([520.0, 520.0])
+            .with_min_inner_size([440.0, 440.0])
+            .with_max_inner_size([760.0, 760.0])
+            .with_resizable(true),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "Luke Capture",
+        options,
+        Box::new(move |_cc| {
+            Ok(Box::new(HubApp {
+                view: HubView::Main,
+                config,
+                status: String::new(),
+            }))
+        }),
+    )
+    .map_err(|error| format!("Control Hub OpenGL gagal dibuka: {error}"))
 }
 
 fn run_tray() -> Result<(), String> {
@@ -650,7 +646,7 @@ unsafe extern "system" fn tray_window_proc(
                     MENU_EDITOR => spawn_mode("--editor"),
                     MENU_HUB => spawn_mode("--hub"),
                     MENU_FOLDER => open_captures_folder(),
-                    MENU_SETTINGS => open_settings(),
+                    MENU_SETTINGS => spawn_mode("--hub"),
                     MENU_QUIT => {
                         remove_tray_icon(hwnd);
                         PostQuitMessage(0);
@@ -691,8 +687,8 @@ fn show_tray_menu(hwnd: HWND) {
         );
         let _ = AppendMenuW(menu, MF_STRING, MENU_HUB, w!("Control Hub"));
         let _ = AppendMenuW(menu, MF_STRING, MENU_EDITOR, w!("Buka editor"));
-        let _ = AppendMenuW(menu, MF_STRING, MENU_FOLDER, w!("Open Captures Folder"));
-        let _ = AppendMenuW(menu, MF_STRING, MENU_SETTINGS, w!("Settings (config.toml)"));
+        let _ = AppendMenuW(menu, MF_STRING, MENU_FOLDER, w!("Folder Hasil"));
+        let _ = AppendMenuW(menu, MF_STRING, MENU_SETTINGS, w!("Pengaturan"));
         if let Ok(monitors) = list_monitors() {
             let submenu = CreatePopupMenu().unwrap_or_default();
             for (index, monitor) in monitors.iter().enumerate() {
@@ -1099,7 +1095,7 @@ thread_local! {
 
 fn run_overlay() -> Result<(), String> {
     let virtual_rect = virtual_screen_rect()?;
-    std::thread::sleep(std::time::Duration::from_millis(150));
+    std::thread::sleep(std::time::Duration::from_millis(250));
     let background = capture_gdi(virtual_rect).ok();
     let window_edges = list_windows()
         .map(|windows| windows.into_iter().map(|window| window.rect).collect())
@@ -1404,7 +1400,9 @@ fn paint_overlay(hwnd: HWND) {
                 DIB_RGB_COLORS,
                 SRCCOPY,
             );
+            let old_brush = SelectObject(memory_dc, GetStockObject(NULL_BRUSH));
             let _ = Rectangle(memory_dc, dest_x, dest_y, dest_x + 155, dest_y + 155);
+            SelectObject(memory_dc, old_brush);
         }
 
         let _ = BitBlt(hdc, 0, 0, width, height, Some(memory_dc), 0, 0, SRCCOPY);
@@ -1489,5 +1487,29 @@ fn run_editor(argument: Option<PathBuf>) -> Result<(), String> {
         }
         return Err(format!("Editor OpenGL gagal dibuka: {error}"));
     }
+    Ok(())
+}
+
+fn encode_test(path: Option<PathBuf>) -> Result<(), String> {
+    let path = path.ok_or_else(|| "encode-test membutuhkan path MP4".to_string())?;
+    let writer =
+        crate::encode::windows::Mp4Writer::new(&path, 640, 360, 30, 1_500_000, Some(96_000))?;
+    for frame in 0..90i64 {
+        let mut nv12 = vec![16u8; 640 * 360 * 3 / 2];
+        for y in 0..360usize {
+            for x in 0..640usize {
+                nv12[y * 640 + x] = ((x + frame as usize * 4 + y) % 235 + 16) as u8;
+            }
+        }
+        writer.write_video_nv12(&nv12, frame * 10_000_000 / 30)?;
+        let pcm = vec![0u8; 48_000 / 30 * 4];
+        writer.write_audio_pcm16(&pcm, frame * 10_000_000 / 30)?;
+    }
+    writer.finalize()?;
+    let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+    if size < 10_000 {
+        return Err(format!("Encode test MP4 terlalu kecil: {size} byte"));
+    }
+    println!("Encode test OK {} byte", size);
     Ok(())
 }

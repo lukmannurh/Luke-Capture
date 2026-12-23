@@ -355,7 +355,7 @@ impl eframe::App for ImageEditorApp {
                     self.document.toggle_flip_vertical();
                     self.texture = None;
                 }
-                if ui.button("Reset crop").clicked() {
+                if ui.button("Atur Ulang Potong").clicked() {
                     self.document.set_crop(None);
                     self.texture = None;
                 }

@@ -1,3 +1,4 @@
+#![allow(clippy::items_after_test_module)]
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub fn timestamp_stem(pattern: &str) -> String {
@@ -8,7 +9,7 @@ pub fn timestamp_stem(pattern: &str) -> String {
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs())
         .unwrap_or_default();
-    let (year, month, day, hour, minute, second) = utc_parts(seconds);
+    let (year, month, day, hour, minute, second) = local_parts(seconds);
     pattern
         .replace("%Y", &format!("{year:04}"))
         .replace("%m", &format!("{month:02}"))
@@ -44,8 +45,58 @@ mod tests {
     use super::*;
 
     #[test]
+    fn wib_timestamp_is_utc_plus_seven() {
+        assert_eq!(local_parts_with_offset(0, 7 * 3600), (1970, 1, 1, 7, 0, 0));
+    }
+
+    #[test]
     fn utc_conversion_known_epoch() {
         assert_eq!(utc_parts(0), (1970, 1, 1, 0, 0, 0));
         assert_eq!(utc_parts(1_700_000_000), (2023, 11, 14, 22, 13, 20));
     }
+}
+
+#[allow(clippy::needless_return)]
+pub fn local_parts(_seconds: u64) -> (i64, u32, u32, u32, u32, u32) {
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        #[derive(Default)]
+        struct SystemTime {
+            year: u16,
+            month: u16,
+            day_of_week: u16,
+            day: u16,
+            hour: u16,
+            minute: u16,
+            second: u16,
+            milliseconds: u16,
+        }
+        unsafe extern "system" {
+            fn GetLocalTime(time: *mut SystemTime);
+        }
+        let mut time = SystemTime::default();
+        unsafe { GetLocalTime(&mut time) };
+        return (
+            time.year as i64,
+            time.month as u32,
+            time.day as u32,
+            time.hour as u32,
+            time.minute as u32,
+            time.second as u32,
+        );
+    }
+    #[cfg(not(windows))]
+    {
+        // Tests inject offset through local_parts_with_offset; runtime Linux is test-only.
+        utc_parts(_seconds)
+    }
+}
+
+#[allow(clippy::needless_return)]
+pub fn local_parts_with_offset(
+    seconds: u64,
+    offset_seconds: i64,
+) -> (i64, u32, u32, u32, u32, u32) {
+    utc_parts((seconds as i64 + offset_seconds).max(0) as u64)
 }

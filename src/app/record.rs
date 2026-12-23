@@ -273,8 +273,11 @@ fn run_record_inner() -> Result<(), String> {
     capture_result?;
     encoder_result?;
     let metadata = std::fs::metadata(&partial).map_err(|error| error.to_string())?;
-    if metadata.len() == 0 {
-        return Err("File rekaman kosong".to_string());
+    if metadata.len() < 10_000 {
+        return Err(format!(
+            "File rekaman tidak valid ({} byte). Log: %APPDATA%\\LukeCapture\\logs",
+            metadata.len()
+        ));
     }
     std::fs::rename(&partial, &final_path).map_err(|error| error.to_string())?;
     toast("Rekaman tersimpan", &final_path.display().to_string());
@@ -339,9 +342,9 @@ fn run_toolbar(state: Arc<RecordState>) {
             class_name,
             w!("Luke Capture"),
             WS_POPUP | WS_VISIBLE,
-            width / 2 - 260,
+            width / 2 - 380,
             24,
-            520,
+            760,
             54,
             None,
             None,
@@ -354,11 +357,11 @@ fn run_toolbar(state: Arc<RecordState>) {
             let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
         }
         for (id, label, x) in [
-            (1usize, w!("Pause"), 130),
-            (2, w!("Stop"), 210),
-            (3, w!("Buang"), 280),
-            (4, w!("Mic"), 360),
-            (5, w!("Suara"), 430),
+            (1usize, w!("Jeda/Lanjut"), 220),
+            (2, w!("Berhenti"), 330),
+            (3, w!("Buang"), 440),
+            (4, w!("Mikrofon"), 530),
+            (5, w!("Suara"), 640),
         ] {
             let _ = CreateWindowExW(
                 WINDOW_EX_STYLE::default(),
@@ -367,7 +370,7 @@ fn run_toolbar(state: Arc<RecordState>) {
                 WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_PUSHBUTTON as u32),
                 x,
                 12,
-                64,
+                100,
                 30,
                 Some(hwnd),
                 Some(HMENU(id as *mut _)),
@@ -435,10 +438,9 @@ unsafe extern "system" fn toolbar_proc(
                         .as_secs()
                         .saturating_sub(state.started.load(Ordering::Relaxed));
                     let text = format!(
-                        "{:02}:{:02}  {} frame  drop {}",
+                        "REC {:02}:{:02}  drop {}",
                         elapsed / 60,
                         elapsed % 60,
-                        state.frames.load(Ordering::Relaxed),
                         state.dropped.load(Ordering::Relaxed)
                     );
                     let wide: Vec<u16> = text.encode_utf16().collect();

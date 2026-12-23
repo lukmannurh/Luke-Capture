@@ -1,5 +1,19 @@
 # Luke Capture
 
+## [⬇ Download Luke Capture untuk Windows 10/11 (Installer — Direkomendasikan)](https://github.com/lukmannurh/Luke-Capture/releases/download/v1.0.0-rc3/LukeCapture-v1.0.0-rc3-windows-x64-setup.exe)
+
+[Versi Portable langsung jalan tanpa install (.exe)](https://github.com/lukmannurh/Luke-Capture/releases/download/v1.0.0-rc3/LukeCapture-v1.0.0-rc3-windows-x64.exe) · [Semua Format Download](https://github.com/lukmannurh/Luke-Capture/releases/tag/v1.0.0-rc3)
+
+### Cara Install & Pakai (Untuk Pemula)
+1. Klik tombol Download di atas, lalu buka file setup.
+2. Jika layar biru SmartScreen muncul, klik **More info -> Run anyway**.
+3. Selesai install, buka Luke Capture dari Start Menu atau ikon tray.
+4. Klik **Ambil Area**, drag area layar, editor akan terbuka.
+
+<details><summary>Detail teknis, arsitektur, build, dan checksum</summary>
+
+# Luke Capture
+
 Screenshot, screen recording, editor gambar, dan editor video ringan native Rust untuk Windows 10/11, termasuk Windows 10 LTSC dan laptop lama sekelas Intel Core i3 Gen 2 / RAM 8 GB.
 
 Lokal/offline. Tanpa telemetri. Tanpa Electron/Tauri/WebView2. Tanpa auto-download FFmpeg.
@@ -48,15 +62,17 @@ Tanpa FFmpeg, aplikasi tidak mengklaim lossless trim.
 
 MIT. Lihat `LICENSE`.
 
-## Unduh v1.0.0-rc2
+## Unduh v1.0.0-rc3
 
-- [Standalone portable langsung jalan (.exe)](https://github.com/lukmannurh/Luke-Capture/releases/download/v1.0.0-rc2/LukeCapture-v1.0.0-rc2-windows-x64.exe)
-- [Installer Windows per-user tanpa UAC (setup.exe)](https://github.com/lukmannurh/Luke-Capture/releases/download/v1.0.0-rc2/LukeCapture-v1.0.0-rc2-windows-x64-setup.exe)
-- [Portable lengkap (.zip)](https://github.com/lukmannurh/Luke-Capture/releases/download/v1.0.0-rc2/LukeCapture-v1.0.0-rc2-windows-x64.zip)
-- [Portable hemat (.7z)](https://github.com/lukmannurh/Luke-Capture/releases/download/v1.0.0-rc2/LukeCapture-v1.0.0-rc2-windows-x64.7z)
-- [Portable CLI (.tar.gz)](https://github.com/lukmannurh/Luke-Capture/releases/download/v1.0.0-rc2/LukeCapture-v1.0.0-rc2-windows-x64.tar.gz)
-- [Checksum SHA256SUMS](https://github.com/lukmannurh/Luke-Capture/releases/download/v1.0.0-rc2/SHA256SUMS-v1.0.0-rc2.txt)
+- [Standalone portable langsung jalan (.exe)](https://github.com/lukmannurh/Luke-Capture/releases/download/v1.0.0-rc3/LukeCapture-v1.0.0-rc3-windows-x64.exe)
+- [Installer Windows per-user tanpa UAC (setup.exe)](https://github.com/lukmannurh/Luke-Capture/releases/download/v1.0.0-rc3/LukeCapture-v1.0.0-rc3-windows-x64-setup.exe)
+- [Portable lengkap (.zip)](https://github.com/lukmannurh/Luke-Capture/releases/download/v1.0.0-rc3/LukeCapture-v1.0.0-rc3-windows-x64.zip)
+- [Portable hemat (.7z)](https://github.com/lukmannurh/Luke-Capture/releases/download/v1.0.0-rc3/LukeCapture-v1.0.0-rc3-windows-x64.7z)
+- [Portable CLI (.tar.gz)](https://github.com/lukmannurh/Luke-Capture/releases/download/v1.0.0-rc3/LukeCapture-v1.0.0-rc3-windows-x64.tar.gz)
+- [Checksum SHA256SUMS](https://github.com/lukmannurh/Luke-Capture/releases/download/v1.0.0-rc3/SHA256SUMS-v1.0.0-rc3.txt)
 
 Binary belum di-code-sign. Jika SmartScreen menampilkan "Windows protected your PC", klik **More info -> Run anyway**.
 
 Menjalankan LukeCapture.exe tanpa argumen membuka Control Hub. Mode `--tray` untuk start senyap di system tray.
+
+</details>
