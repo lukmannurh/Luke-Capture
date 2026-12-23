@@ -1,0 +1,21 @@
+output_directory = ""
+image_format = "png"
+filename_pattern = "capture-%Y-%m-%d_%H-%M-%S"
+delay_seconds = 0
+include_cursor = false
+copy_to_clipboard = true
+open_editor_after_capture = false
+cleanup_temp_files = true
+
+[hotkeys]
+screenshot_region = "Ctrl+Shift+S"
+screenshot_fullscreen = "Ctrl+Shift+F"
+toggle_recording = "Ctrl+Shift+R"
+print_screen = false
+
+[recording]
+preset = "hemat"
+fps = 30
+system_audio = true
+microphone = false
+countdown_seconds = 0

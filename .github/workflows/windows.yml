@@ -1,0 +1,110 @@
+name: Windows build
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+          components: clippy, rustfmt
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Format check
+        run: cargo fmt --all -- --check
+
+      - name: Check Windows target
+        run: cargo check --all-targets --locked --target x86_64-pc-windows-msvc
+
+      - name: Clippy Windows target
+        run: cargo clippy --all-targets --locked --target x86_64-pc-windows-msvc -- -D warnings
+
+      - name: Unit tests
+        run: cargo test --all-targets --locked --target x86_64-pc-windows-msvc
+
+      - name: Build release
+        run: cargo build --release --locked --target x86_64-pc-windows-msvc
+
+      - name: Audit binary and package portable artifact
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = 'target/x86_64-pc-windows-msvc/release/LukeCapture.exe'
+          if (-not (Test-Path $exe)) { throw "Executable not found: $exe" }
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item $exe dist/LukeCapture.exe
+          Copy-Item config.example.toml dist/
+          Copy-Item README.md dist/
+          Copy-Item LICENSE dist/
+          Copy-Item ARCHITECTURE.md dist/
+          Copy-Item BENCHMARK-REPORT.md dist/
+
+          $item = Get-Item dist/LukeCapture.exe
+          $hash = (Get-FileHash dist/LukeCapture.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  LukeCapture.exe" | Out-File -Encoding ascii dist/SHA256SUMS.txt
+
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $dumpbin = Get-ChildItem "$vsPath\VC\Tools\MSVC" -Recurse -Filter dumpbin.exe |
+            Where-Object { $_.FullName -match '\\bin\\Hostx64\\x64\\dumpbin\.exe$' } |
+            Select-Object -First 1 -ExpandProperty FullName
+          if (-not $dumpbin) { throw 'dumpbin.exe not found' }
+          $dependents = & $dumpbin /dependents dist/LukeCapture.exe
+          $headers = & $dumpbin /headers dist/LukeCapture.exe
+          $subsystem = $headers | Select-String -Pattern 'subsystem \((.+)\)' | Select-Object -First 1
+          if (-not $subsystem -or $subsystem.Matches[0].Groups[1].Value -notmatch 'Windows GUI') {
+            throw "PE subsystem is not Windows GUI: $subsystem"
+          }
+
+          $mt = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Recurse -Filter mt.exe |
+            Where-Object { $_.FullName -match '\\x64\\mt\.exe$' } |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1 -ExpandProperty FullName
+          if (-not $mt) { throw 'mt.exe not found' }
+          & $mt "-inputresource:dist/LukeCapture.exe;#1" -out:dist/embedded.manifest
+          if ($LASTEXITCODE -ne 0) { throw 'Embedded manifest extraction failed' }
+          $manifest = Get-Content dist/embedded.manifest -Raw
+          if ($manifest -notmatch 'PerMonitorV2') { throw 'PerMonitorV2 manifest not embedded' }
+          Remove-Item dist/embedded.manifest
+
+          $dlls = $dependents | Select-String -Pattern '^\s+([A-Za-z0-9_.-]+\.dll)\s*$' |
+            ForEach-Object { $_.Matches[0].Groups[1].Value } | Sort-Object -Unique
+          @(
+            "LukeCapture.exe bytes: $($item.Length)"
+            "LukeCapture.exe MiB: $([math]::Round($item.Length / 1MB, 3))"
+            "SHA-256: $hash"
+            "PE subsystem: $($subsystem.Matches[0].Groups[1].Value)"
+            "Manifest: PerMonitorV2 embedded"
+            "CRT: static (+crt-static)"
+            "DLL dependencies:"
+            ($dlls | ForEach-Object { "- $_" })
+            "CI cannot verify: interactive tray, global hotkeys, DPI 125%/150%, Intel HD old driver, physical multi-monitor."
+          ) | Out-File -Encoding utf8 dist/BUILD-INFO.txt
+          Get-Content dist/BUILD-INFO.txt
+
+      - name: Smoke test non-interactive mode
+        shell: pwsh
+        run: |
+          $process = Start-Process -FilePath dist/LukeCapture.exe -ArgumentList '--list-monitors' -Wait -PassThru -WindowStyle Hidden
+          if ($process.ExitCode -ne 0) { throw "Smoke test failed with exit code $($process.ExitCode)" }
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LukeCapture-M1-windows-x64
+          path: dist/
+          if-no-files-found: error

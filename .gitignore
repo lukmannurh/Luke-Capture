@@ -1,0 +1,26 @@
+/target/
+/dist/
+*.log
+/logs/
+config.toml
+!config.example.toml
+*.partial.mp4
+*.pdb
+.env
+.env.*
+Thumbs.db
+.DS_Store
+*.tmp
+*.temp
+*.swp
+*~
+# Capture test output outside assets
+/*.png
+/*.jpg
+/*.jpeg
+/*.webp
+/*.mp4
+/*.gif
+/captures/
+/screenshots/
+/recordings/
