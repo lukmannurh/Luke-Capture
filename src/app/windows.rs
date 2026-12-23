@@ -235,7 +235,7 @@ fn wide_to_string(value: &[u16]) -> String {
     String::from_utf16_lossy(&value[..end])
 }
 
-fn virtual_screen_rect() -> Result<Rect, String> {
+pub fn virtual_screen_rect() -> Result<Rect, String> {
     unsafe {
         let x = GetSystemMetrics(SM_XVIRTUALSCREEN);
         let y = GetSystemMetrics(SM_YVIRTUALSCREEN);
@@ -559,7 +559,7 @@ fn open_recent_capture(index: usize) {
     }
 }
 
-fn toast(title: &str, message: &str) {
+pub fn toast(title: &str, message: &str) {
     unsafe {
         let instance = GetModuleHandleW(None).unwrap_or_default();
         let class_name = w!("LukeCaptureToastWindow");

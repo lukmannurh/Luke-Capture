@@ -6,6 +6,9 @@
 //! titik koma, atau karakter shell lain. Filter graph hanya dibentuk dari
 //! angka dan enum yang sudah divalidasi, tidak pernah dari teks bebas.
 
+#[cfg(windows)]
+pub mod windows;
+
 use crate::editor_video::{PlaybackSpeed, TimeRange, VideoEdit};
 use crate::geometry::Rect;
 use std::ffi::{OsStr, OsString};
@@ -1038,5 +1041,41 @@ mod tests {
         assert_eq!(progress.speed, Some(1.5));
         assert_eq!(progress.percent, Some(50.0));
         assert!(parse_ffmpeg_progress_line("time=N/A speed=N/A", None).is_none());
+    }
+}
+
+pub fn rgba_to_nv12(rgba: &[u8], width: u32, height: u32) -> Vec<u8> {
+    let width = width as usize;
+    let height = height as usize;
+    let mut out = vec![0u8; width * height * 3 / 2];
+    for y in 0..height {
+        for x in 0..width {
+            let i = (y * width + x) * 4;
+            let (r, g, b) = (rgba[i] as f32, rgba[i + 1] as f32, rgba[i + 2] as f32);
+            out[y * width + x] = (16.0 + 0.257 * r + 0.504 * g + 0.098 * b).clamp(0.0, 255.0) as u8;
+        }
+    }
+    let uv_offset = width * height;
+    for y in (0..height).step_by(2) {
+        for x in (0..width).step_by(2) {
+            let i = (y * width + x) * 4;
+            let (r, g, b) = (rgba[i] as f32, rgba[i + 1] as f32, rgba[i + 2] as f32);
+            let uv = uv_offset + (y / 2) * width + x;
+            out[uv] = (128.0 - 0.148 * r - 0.291 * g + 0.439 * b).clamp(0.0, 255.0) as u8;
+            out[uv + 1] = (128.0 + 0.439 * r - 0.368 * g - 0.071 * b).clamp(0.0, 255.0) as u8;
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod nv12_tests {
+    use super::rgba_to_nv12;
+
+    #[test]
+    fn nv12_size_and_black() {
+        let nv12 = rgba_to_nv12(&[0, 0, 0, 255].repeat(4), 2, 2);
+        assert_eq!(nv12.len(), 6);
+        assert_eq!(nv12[0], 16);
     }
 }

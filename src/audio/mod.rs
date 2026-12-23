@@ -4,6 +4,9 @@
 //! sample conversion, mixing, resampling, silence generation, and timestamp
 //! arithmetic so every rule can be unit-tested without audio hardware.
 
+#[cfg(windows)]
+pub mod windows;
+
 pub const TARGET_SAMPLE_RATE: u32 = 48_000;
 pub const TARGET_CHANNELS: u16 = 2;
 /// Media Foundation timestamps use 100-nanosecond units.

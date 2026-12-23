@@ -319,3 +319,240 @@ fn capture_wgc_target(
         result
     }
 }
+
+pub enum VideoCaptureSession {
+    Wgc {
+        device: ID3D11Device,
+        context: ID3D11DeviceContext,
+        pool: Direct3D11CaptureFramePool,
+        session: windows::Graphics::Capture::GraphicsCaptureSession,
+        rect: Rect,
+        monitor_rect: Rect,
+    },
+    Dxgi {
+        device: ID3D11Device,
+        context: ID3D11DeviceContext,
+        duplication: IDXGIOutputDuplication,
+        rect: Rect,
+        output_rect: Rect,
+    },
+    Gdi {
+        rect: Rect,
+        include_cursor: bool,
+        capture: fn(Rect, bool) -> Result<ImageBuffer, String>,
+    },
+}
+
+impl VideoCaptureSession {
+    pub fn open(
+        rect: Rect,
+        include_cursor: bool,
+        gdi: fn(Rect, bool) -> Result<ImageBuffer, String>,
+    ) -> Result<(Self, CaptureBackend), String> {
+        let mut errors = Vec::new();
+        for backend in backend_chain(windows_build_number()) {
+            let result = match backend {
+                CaptureBackend::WindowsGraphicsCapture => Self::open_wgc(rect, include_cursor),
+                CaptureBackend::DxgiDesktopDuplication => Self::open_dxgi(rect),
+                CaptureBackend::GdiBitBlt => Ok(Self::Gdi {
+                    rect,
+                    include_cursor,
+                    capture: gdi,
+                }),
+            };
+            match result {
+                Ok(session) => return Ok((session, backend)),
+                Err(error) => errors.push(format!("{}: {error}", backend.name())),
+            }
+        }
+        Err(errors.join("; "))
+    }
+
+    fn open_wgc(rect: Rect, include_cursor: bool) -> Result<Self, String> {
+        unsafe {
+            let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
+                .map_err(|error| error.to_string())?;
+            let win_rect = RECT {
+                left: rect.x,
+                top: rect.y,
+                right: rect.right(),
+                bottom: rect.bottom(),
+            };
+            let monitor = MonitorFromRect(&win_rect, MONITOR_DEFAULTTONEAREST);
+            let item: GraphicsCaptureItem = interop
+                .CreateForMonitor(monitor)
+                .map_err(|error| error.to_string())?;
+            let mut info = windows::Win32::Graphics::Gdi::MONITORINFO {
+                cbSize: std::mem::size_of::<windows::Win32::Graphics::Gdi::MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if !windows::Win32::Graphics::Gdi::GetMonitorInfoW(monitor, &mut info).as_bool() {
+                return Err("Info monitor gagal".to_string());
+            }
+            let monitor_rect = Rect::new(
+                info.rcMonitor.left,
+                info.rcMonitor.top,
+                (info.rcMonitor.right - info.rcMonitor.left).max(0) as u32,
+                (info.rcMonitor.bottom - info.rcMonitor.top).max(0) as u32,
+            );
+            if rect.intersection(monitor_rect) != Some(rect) {
+                return Err("Area melewati monitor".to_string());
+            }
+            let size = item.Size().map_err(|error| error.to_string())?;
+            let (device, context) = create_d3d_device()?;
+            let dxgi_device: IDXGIDevice = device.cast().map_err(|error| error.to_string())?;
+            let inspectable = CreateDirect3D11DeviceFromDXGIDevice(&dxgi_device)
+                .map_err(|error| error.to_string())?;
+            let direct_device: IDirect3DDevice =
+                inspectable.cast().map_err(|error| error.to_string())?;
+            let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
+                &direct_device,
+                DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                3,
+                size,
+            )
+            .map_err(|error| error.to_string())?;
+            let session = pool
+                .CreateCaptureSession(&item)
+                .map_err(|error| error.to_string())?;
+            let _ = session.SetIsCursorCaptureEnabled(include_cursor);
+            session.StartCapture().map_err(|error| error.to_string())?;
+            Ok(Self::Wgc {
+                device,
+                context,
+                pool,
+                session,
+                rect,
+                monitor_rect,
+            })
+        }
+    }
+
+    fn open_dxgi(rect: Rect) -> Result<Self, String> {
+        unsafe {
+            let factory: IDXGIFactory1 = CreateDXGIFactory1().map_err(|error| error.to_string())?;
+            for adapter_index in 0..16 {
+                let Ok(adapter) = factory.EnumAdapters1(adapter_index) else {
+                    break;
+                };
+                for output_index in 0..16 {
+                    let Ok(output) = adapter.EnumOutputs(output_index) else {
+                        break;
+                    };
+                    let Ok(desc) = output.GetDesc() else { continue };
+                    let output_rect = Rect::new(
+                        desc.DesktopCoordinates.left,
+                        desc.DesktopCoordinates.top,
+                        (desc.DesktopCoordinates.right - desc.DesktopCoordinates.left).max(0)
+                            as u32,
+                        (desc.DesktopCoordinates.bottom - desc.DesktopCoordinates.top).max(0)
+                            as u32,
+                    );
+                    if rect.intersection(output_rect) != Some(rect) {
+                        continue;
+                    }
+                    let output1: IDXGIOutput1 = output.cast().map_err(|error| error.to_string())?;
+                    let (device, context) = create_d3d_device()?;
+                    let duplication = output1
+                        .DuplicateOutput(&device)
+                        .map_err(|error| error.to_string())?;
+                    return Ok(Self::Dxgi {
+                        device,
+                        context,
+                        duplication,
+                        rect,
+                        output_rect,
+                    });
+                }
+            }
+        }
+        Err("Area tidak utuh pada satu output DXGI".to_string())
+    }
+
+    pub fn next_frame(&self) -> Result<Option<ImageBuffer>, String> {
+        unsafe {
+            match self {
+                Self::Wgc {
+                    device,
+                    context,
+                    pool,
+                    rect,
+                    monitor_rect,
+                    ..
+                } => {
+                    let Ok(frame) = pool.TryGetNextFrame() else {
+                        return Ok(None);
+                    };
+                    let result = (|| {
+                        let surface = frame.Surface().map_err(|error| error.to_string())?;
+                        let access: IDirect3DDxgiInterfaceAccess =
+                            surface.cast().map_err(|error| error.to_string())?;
+                        let texture: ID3D11Texture2D =
+                            access.GetInterface().map_err(|error| error.to_string())?;
+                        texture_to_image(
+                            device,
+                            context,
+                            &texture,
+                            Rect::new(
+                                rect.x - monitor_rect.x,
+                                rect.y - monitor_rect.y,
+                                rect.width,
+                                rect.height,
+                            ),
+                        )
+                    })();
+                    let _ = frame.Close();
+                    result.map(Some)
+                }
+                Self::Dxgi {
+                    device,
+                    context,
+                    duplication,
+                    rect,
+                    output_rect,
+                } => {
+                    let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
+                    let mut resource = None;
+                    if duplication
+                        .AcquireNextFrame(0, &mut info, &mut resource)
+                        .is_err()
+                    {
+                        return Ok(None);
+                    }
+                    let result = (|| {
+                        let resource = resource.ok_or_else(|| "Resource kosong".to_string())?;
+                        let texture: ID3D11Texture2D =
+                            resource.cast().map_err(|error| error.to_string())?;
+                        texture_to_image(
+                            device,
+                            context,
+                            &texture,
+                            Rect::new(
+                                rect.x - output_rect.x,
+                                rect.y - output_rect.y,
+                                rect.width,
+                                rect.height,
+                            ),
+                        )
+                    })();
+                    let _ = duplication.ReleaseFrame();
+                    result.map(Some)
+                }
+                Self::Gdi {
+                    rect,
+                    include_cursor,
+                    capture,
+                } => capture(*rect, *include_cursor).map(Some),
+            }
+        }
+    }
+}
+
+impl Drop for VideoCaptureSession {
+    fn drop(&mut self) {
+        if let Self::Wgc { pool, session, .. } = self {
+            let _ = session.Close();
+            let _ = pool.Close();
+        }
+    }
+}
