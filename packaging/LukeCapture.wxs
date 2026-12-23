@@ -1,0 +1,38 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="Luke Capture" Manufacturer="Lukman Nurhakim" Version="1.0.0.1" UpgradeCode="7F3D2E4A-9B61-4C2D-8E5A-1A2B3C4D5E70" Scope="perUser">
+    <MajorUpgrade DowngradeErrorMessage="A newer version of Luke Capture is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="ProgramsFolder" Name="Programs">
+        <Directory Id="INSTALLFOLDER" Name="LukeCapture" />
+      </Directory>
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="AppProgramMenuFolder" Name="Luke Capture" />
+    </StandardDirectory>
+    <Feature Id="Main" Title="Luke Capture" Level="1">
+      <ComponentGroupRef Id="AppFiles" />
+      <ComponentRef Id="StartMenuShortcut" />
+    </Feature>
+    <ComponentGroup Id="AppFiles" Directory="INSTALLFOLDER">
+      <Component Id="ExeComponent" Guid="*">
+        <File Id="LukeCaptureExe" Source="dist\LukeCapture.exe" KeyPath="yes" />
+      </Component>
+      <Component Id="DocsComponent" Guid="*">
+        <File Source="dist\config.example.toml" />
+        <File Source="dist\README.md" />
+        <File Source="dist\ARCHITECTURE.md" />
+        <File Source="dist\BENCHMARK-REPORT.md" />
+        <File Source="dist\TESTING-CHECKLIST.md" />
+        <File Source="dist\BUILD-INFO.txt" />
+        <File Source="dist\LICENSE" />
+        <File Source="dist\SHA256SUMS.txt" />
+      </Component>
+    </ComponentGroup>
+    <Component Id="StartMenuShortcut" Directory="AppProgramMenuFolder" Guid="*">
+      <Shortcut Id="StartMenuShortcutFile" Name="Luke Capture" Target="[INSTALLFOLDER]LukeCapture.exe" WorkingDirectory="INSTALLFOLDER" />
+      <RemoveFolder Id="RemoveAppProgramMenuFolder" On="uninstall" />
+      <RegistryValue Root="HKCU" Key="Software\LukeCapture" Name="installed" Type="integer" Value="1" KeyPath="yes" />
+    </Component>
+  </Package>
+</Wix>

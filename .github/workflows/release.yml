@@ -1,7 +1,18 @@
-name: Publish release asset
+name: Publish release assets
 
 on:
   workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag
+        required: true
+        default: v1.0.0-rc1
+      expected_exe_sha256:
+        description: Expected LukeCapture.exe SHA-256 (optional)
+        required: false
+        default: a7f004eb35abe7f92c4c78bc183568fd430afa663bab88169f6b9feb5ae8c642
+  release:
+    types: [published]
 
 permissions:
   contents: write
@@ -11,16 +22,75 @@ jobs:
   publish:
     runs-on: windows-latest
     steps:
-      - name: Download verified RC1 artifact
+      - uses: actions/checkout@v4
+      - name: Resolve tag
+        id: tag
+        shell: pwsh
+        run: |
+          $tag = '${{ inputs.tag }}'
+          if (-not $tag) { $tag = '${{ github.event.release.tag_name }}' }
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+      - name: Download verified portable ZIP from release
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh run download 51246881747 --repo lukmannurh/Luke-Capture --name LukeCapture-v1.0.0-rc1-windows-x64 --dir dist
-          Compress-Archive -Path dist/* -DestinationPath LukeCapture-v1.0.0-rc1-windows-x64.zip -Force
-          Get-FileHash LukeCapture-v1.0.0-rc1-windows-x64.zip -Algorithm SHA256
-      - name: Upload release asset
+          $tag = '${{ steps.tag.outputs.tag }}'
+          $version = $tag.TrimStart('v')
+          New-Item -ItemType Directory -Force incoming, dist | Out-Null
+          gh release download $tag --repo lukmannurh/Luke-Capture --pattern "LukeCapture-v$version-windows-x64.zip" --dir incoming
+          if ($LASTEXITCODE -ne 0) { throw 'Portable ZIP asset not found on release' }
+          Expand-Archive "incoming/LukeCapture-v$version-windows-x64.zip" dist -Force
+      - name: Build and verify all release formats
+        shell: pwsh
+        run: ./packaging/build-release-assets.ps1 -Tag '${{ steps.tag.outputs.tag }}' -DistDir dist -ExpectedExeSha256 '${{ inputs.expected_exe_sha256 }}'
+      - name: Upload release assets
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload v1.0.0-rc1 LukeCapture-v1.0.0-rc1-windows-x64.zip --repo lukmannurh/Luke-Capture --clobber
+        run: |
+          $tag = '${{ steps.tag.outputs.tag }}'
+          $assets = Get-ChildItem release-assets -File | ForEach-Object FullName
+          gh release upload $tag $assets --repo lukmannurh/Luke-Capture --clobber
+      - name: Update release notes
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = '${{ steps.tag.outputs.tag }}'
+          $version = $tag.TrimStart('v')
+          $msiStatus = (Get-Content msi-status.txt) -replace 'MSI_STATUS=',''
+          $rows = Get-ChildItem release-assets -File | Sort-Object Name | ForEach-Object {
+            $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            $use = switch -Wildcard ($_.Name) {
+              '*.7z' { 'Portable, ukuran paling kecil' }
+              '*.tar.gz' { 'Portable CLI/otomasi' }
+              '*-setup.exe' { 'Instalasi rapi + Start Menu + uninstaller' }
+              '*.msi' { 'Instalasi MSI per-user' }
+              '*.zip' { 'Portable standar + panduan/checklist' }
+              'SHA256SUMS-*' { 'Verifikasi integritas' }
+              '*.exe' { 'Paling cepat dicoba tanpa ekstrak' }
+              default { 'Unduhan rilis' }
+            }
+            "| $($_.Name) | $($_.Length) byte | ``$hash`` | $use |"
+          }
+          $notes = @"
+          Portable release candidate for Windows 10/11, including Windows 10 LTSC and older Intel Core i3 Gen 2 / 8 GB RAM.
+
+          Includes screenshot WGC/DXGI/GDI fallback, image editor, Media Foundation recorder, WASAPI audio, video editor, and optional FFmpeg integration. Local/offline, no telemetry, no auto-download FFmpeg.
+
+          ## Pilih Format Unduhan
+
+          | Nama File | Ukuran | SHA-256 | Cocok Untuk |
+          |---|---:|---|---|
+          $($rows -join "`n")
+
+          MSI status: $msiStatus.
+
+          Catatan jujur:
+          - File belum di-code-sign sehingga Windows SmartScreen kemungkinan memunculkan peringatan "Windows protected your PC".
+          - Pada mode install/standalone di folder read-only, konfigurasi disimpan di %APPDATA%\LukeCapture.
+          - Uji fisik di Windows 10 LTSC / Core i3 Gen 2 masih menunggu verifikasi pengguna. Lihat TESTING-CHECKLIST.md.
+          "@
+          $notes | Out-File -Encoding utf8 release-notes.md
+          gh release edit $tag --repo lukmannurh/Luke-Capture --notes-file release-notes.md
