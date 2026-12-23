@@ -235,8 +235,10 @@ fn capture_wgc_target(
             let item: GraphicsCaptureItem = interop
                 .CreateForMonitor(monitor)
                 .map_err(|error| format!("WGC monitor gagal: {error}"))?;
-            let mut info = windows::Win32::Graphics::Gdi::MONITORINFO::default();
-            info.cbSize = std::mem::size_of::<windows::Win32::Graphics::Gdi::MONITORINFO>() as u32;
+            let mut info = windows::Win32::Graphics::Gdi::MONITORINFO {
+                cbSize: std::mem::size_of::<windows::Win32::Graphics::Gdi::MONITORINFO>() as u32,
+                ..Default::default()
+            };
             if !windows::Win32::Graphics::Gdi::GetMonitorInfoW(monitor, &mut info).as_bool() {
                 return Err("Info monitor WGC gagal dibaca".to_string());
             }
