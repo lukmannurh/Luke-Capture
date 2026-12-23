@@ -63,9 +63,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
             capture_and_finish(window.rect)
         }
         Some("--editor") => run_editor(args.get(1).map(PathBuf::from)),
-        Some("--record") => {
-            Err("Perekaman masuk M3. Fondasi mode --record sudah disiapkan.".to_string())
-        }
+        Some("--record") => super::record::run_record(),
         Some("--list-monitors") => {
             for monitor in list_monitors()? {
                 println!("{monitor:?}");
