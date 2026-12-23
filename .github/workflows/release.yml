@@ -1,0 +1,26 @@
+name: Publish release asset
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  publish:
+    runs-on: windows-latest
+    steps:
+      - name: Download verified RC1 artifact
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download 51246881747 --repo lukmannurh/Luke-Capture --name LukeCapture-v1.0.0-rc1-windows-x64 --dir dist
+          Compress-Archive -Path dist/* -DestinationPath LukeCapture-v1.0.0-rc1-windows-x64.zip -Force
+          Get-FileHash LukeCapture-v1.0.0-rc1-windows-x64.zip -Algorithm SHA256
+      - name: Upload release asset
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload v1.0.0-rc1 LukeCapture-v1.0.0-rc1-windows-x64.zip --repo lukmannurh/Luke-Capture --clobber
