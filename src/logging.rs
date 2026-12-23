@@ -2,7 +2,9 @@ use std::io::Write;
 use std::path::PathBuf;
 
 pub fn log_path() -> PathBuf {
-    crate::config::app_data_directory().join("luke-capture.log")
+    crate::config::app_data_directory()
+        .join("logs")
+        .join("luke-capture.log")
 }
 
 /// Local rotating log. Callers must never pass screen contents, clipboard

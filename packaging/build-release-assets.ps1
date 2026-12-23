@@ -75,6 +75,9 @@ foreach ($mode in @('--version','--self-check')) {
   if ($p.ExitCode -ne 0) { throw "Installed $mode failed: $($p.ExitCode)" }
 }
 $shortcut = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Luke Capture\Luke Capture.lnk'
+$programDataShortcut = 'C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Luke Capture\Luke Capture.lnk'
+if (Test-Path $programDataShortcut) { throw 'Start Menu shortcut leaked to ProgramData (all-users)' }
+if (-not $installDir.StartsWith($env:LOCALAPPDATA)) { throw 'Install dir is not per-user LocalAppData' }
 if (-not (Test-Path $shortcut)) { throw 'Start Menu shortcut missing after install' }
 $uninstaller = Get-ChildItem $installDir -Filter 'unins*.exe' | Select-Object -First 1
 if (-not $uninstaller) { throw 'Uninstaller missing' }

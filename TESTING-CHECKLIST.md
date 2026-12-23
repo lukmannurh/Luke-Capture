@@ -44,3 +44,11 @@ Target: Windows 10 LTSC, Intel Core i3 Gen 2, RAM 8 GB. Catat hasil dan screensh
 - [ ] Folder output read-only/disk penuh: error jelas, tidak panic.
 - [ ] Monitor dicabut saat rekam: tidak crash.
 - [ ] `LukeCapture.exe --version` dan `--self-check` dari terminal.
+
+## RC2 regression
+- [ ] Buka standalone .exe: Control Hub muncul, bukan diam di tray.
+- [ ] Klik shortcut kedua kali: Control Hub yang sama difokuskan.
+- [ ] Klik kiri tray: Control Hub; klik kanan: menu lengkap.
+- [ ] Drag overlay: tidak ada jejak/ghosting, satu border dan satu label.
+- [ ] Lepas drag: editor muncul dan toast tersimpan terlihat.
+- [ ] Setup.exe: tanpa UAC, terpasang di %LOCALAPPDATA%, shortcut Start Menu per-user, desktop tidak tercentang default.

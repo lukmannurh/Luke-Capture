@@ -13,6 +13,7 @@
 #define AppExeName "LukeCapture.exe"
 
 [Setup]
+AppMutex=Local\LukeCapture.Tray.SingleInstance
 AppId={{7F3D2E4A-9B61-4C2D-8E5A-1A2B3C4D5E6F}
 AppName={#AppName}
 AppVersion={#AppVersion}
@@ -27,7 +28,6 @@ Compression=lzma2/ultra64
 SolidCompression=yes
 WizardStyle=modern
 PrivilegesRequired=lowest
-PrivilegesRequiredOverridesAllowed=dialog
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 CloseApplications=yes
@@ -54,8 +54,11 @@ Source: "{#SourceDir}\SHA256SUMS.txt"; DestDir: "{app}"; Flags: ignoreversion
 ; Existing user config.toml is never listed here, so upgrade/reinstall preserves it.
 
 [Icons]
-Name: "{group}\Luke Capture"; Filename: "{app}\{#AppExeName}"
-Name: "{autodesktop}\Luke Capture"; Filename: "{app}\{#AppExeName}"; Tasks: desktopicon
+Name: "{userprograms}\Luke Capture"; Filename: "{app}\{#AppExeName}"
+Name: "{userdesktop}\Luke Capture"; Filename: "{app}\{#AppExeName}"; Tasks: desktopicon
 
 [Run]
 Filename: "{app}\{#AppExeName}"; Description: "Launch Luke Capture"; Flags: nowait postinstall skipifsilent unchecked
+
+[Messages]
+FinishedLabel=Luke Capture terpasang. Buka dari Start Menu atau ikon Luke Capture di system tray (^). Klik kiri ikon tray membuka Control Hub.

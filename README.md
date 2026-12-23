@@ -47,3 +47,16 @@ Tanpa FFmpeg, aplikasi tidak mengklaim lossless trim.
 ## Lisensi
 
 MIT. Lihat `LICENSE`.
+
+## Unduh v1.0.0-rc2
+
+- [Standalone portable langsung jalan (.exe)](https://github.com/lukmannurh/Luke-Capture/releases/download/v1.0.0-rc2/LukeCapture-v1.0.0-rc2-windows-x64.exe)
+- [Installer Windows per-user tanpa UAC (setup.exe)](https://github.com/lukmannurh/Luke-Capture/releases/download/v1.0.0-rc2/LukeCapture-v1.0.0-rc2-windows-x64-setup.exe)
+- [Portable lengkap (.zip)](https://github.com/lukmannurh/Luke-Capture/releases/download/v1.0.0-rc2/LukeCapture-v1.0.0-rc2-windows-x64.zip)
+- [Portable hemat (.7z)](https://github.com/lukmannurh/Luke-Capture/releases/download/v1.0.0-rc2/LukeCapture-v1.0.0-rc2-windows-x64.7z)
+- [Portable CLI (.tar.gz)](https://github.com/lukmannurh/Luke-Capture/releases/download/v1.0.0-rc2/LukeCapture-v1.0.0-rc2-windows-x64.tar.gz)
+- [Checksum SHA256SUMS](https://github.com/lukmannurh/Luke-Capture/releases/download/v1.0.0-rc2/SHA256SUMS-v1.0.0-rc2.txt)
+
+Binary belum di-code-sign. Jika SmartScreen menampilkan "Windows protected your PC", klik **More info -> Run anyway**.
+
+Menjalankan LukeCapture.exe tanpa argumen membuka Control Hub. Mode `--tray` untuk start senyap di system tray.

@@ -13,6 +13,7 @@ pub struct Config {
     pub copy_to_clipboard: bool,
     pub open_editor_after_capture: bool,
     pub cleanup_temp_files: bool,
+    pub tray_left_click: String,
     pub hotkeys: Hotkeys,
     pub recording: RecordingConfig,
 }
@@ -63,8 +64,9 @@ impl Default for Config {
             delay_seconds: 0,
             include_cursor: false,
             copy_to_clipboard: true,
-            open_editor_after_capture: false,
+            open_editor_after_capture: true,
             cleanup_temp_files: true,
+            tray_left_click: "hub".to_string(),
             hotkeys: Hotkeys::default(),
             recording: RecordingConfig::default(),
         }

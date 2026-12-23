@@ -4,7 +4,9 @@ filename_pattern = "capture-%Y-%m-%d_%H-%M-%S"
 delay_seconds = 0
 include_cursor = false
 copy_to_clipboard = true
-open_editor_after_capture = false
+open_editor_after_capture = true
+# hub = Control Hub, snip = langsung pilih area
+tray_left_click = "hub"
 cleanup_temp_files = true
 
 [hotkeys]

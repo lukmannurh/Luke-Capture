@@ -53,6 +53,23 @@ impl Rect {
         }
     }
 
+    pub fn union(self, other: Self) -> Self {
+        let x = self.x.min(other.x);
+        let y = self.y.min(other.y);
+        let right = self.right().max(other.right());
+        let bottom = self.bottom().max(other.bottom());
+        Self::new(x, y, (right - x).max(0) as u32, (bottom - y).max(0) as u32)
+    }
+
+    pub fn expanded(self, margin: i32) -> Self {
+        Self::new(
+            self.x.saturating_sub(margin),
+            self.y.saturating_sub(margin),
+            self.width.saturating_add((margin.max(0) * 2) as u32),
+            self.height.saturating_add((margin.max(0) * 2) as u32),
+        )
+    }
+
     pub fn even_dimensions(self) -> Self {
         Self {
             width: even_down(self.width),
@@ -134,6 +151,13 @@ mod tests {
         };
         assert_eq!(monitor.logical_to_physical(100.0, 50.0), (2070, 75));
         assert_eq!(monitor.physical_to_logical(2070, 75), (100.0, 50.0));
+    }
+
+    #[test]
+    fn dirty_rect_union_covers_old_new_and_label_margin() {
+        let old = Rect::from_corners(300, 200, 100, 50);
+        let new = Rect::from_corners(-20, 400, 180, 120);
+        assert_eq!(old.union(new).expanded(28), Rect::new(-48, 22, 376, 406));
     }
 
     #[test]

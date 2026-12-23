@@ -15,7 +15,9 @@ use windows::Win32::System::DataExchange::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::*;
 use windows::Win32::System::Ole::CF_DIB;
-use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::System::Threading::{
+    CreateEventW, CreateMutexW, EVENT_ALL_ACCESS, OpenEventW, SetEvent,
+};
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::*;
@@ -33,9 +35,45 @@ const MENU_FULLSCREEN: usize = 2002;
 const MENU_RECORD: usize = 2003;
 const MENU_EDITOR: usize = 2004;
 const MENU_QUIT: usize = 2005;
+const MENU_HUB: usize = 2006;
+const MENU_FOLDER: usize = 2007;
+const MENU_SETTINGS: usize = 2008;
+const HUB_SHOW_MESSAGE: u32 = WM_APP + 42;
 
 pub fn run(args: &[String]) -> Result<(), String> {
     set_dpi_awareness();
+    let result = run_inner(args);
+    if let Err(error) = &result {
+        crate::logging::log(&format!("ERROR mode={:?}: {error}", args.first()));
+        if !matches!(
+            args.first().map(String::as_str),
+            Some("--version" | "--self-check" | "--list-monitors" | "--list-windows")
+        ) {
+            show_error_box(
+                "Luke Capture gagal",
+                &format!(
+                    "{error}\n\nDetail dicatat di %APPDATA%\\LukeCapture\\logs\\luke-capture.log"
+                ),
+            );
+        }
+    }
+    result
+}
+
+fn show_error_box(title: &str, message: &str) {
+    let title_wide: Vec<u16> = title.encode_utf16().chain([0]).collect();
+    let message_wide: Vec<u16> = message.encode_utf16().chain([0]).collect();
+    unsafe {
+        let _ = MessageBoxW(
+            None,
+            PCWSTR(message_wide.as_ptr()),
+            PCWSTR(title_wide.as_ptr()),
+            MB_OK | MB_ICONERROR,
+        );
+    }
+}
+
+fn run_inner(args: &[String]) -> Result<(), String> {
     match args.first().map(String::as_str) {
         Some("--version") => {
             println!("Luke Capture {}", env!("CARGO_PKG_VERSION"));
@@ -47,7 +85,9 @@ pub fn run(args: &[String]) -> Result<(), String> {
             }
             Ok(())
         }
-        None | Some("--tray") => run_tray(),
+        None => run_hub(),
+        Some("--hub") => run_hub(),
+        Some("--tray") => run_tray(),
         Some("--overlay") => run_overlay(),
         Some("--fullscreen") => capture_and_finish(virtual_screen_rect()?),
         Some("--monitor") => {
@@ -265,8 +305,169 @@ thread_local! {
     static TRAY_STATE: RefCell<Option<TrayState>> = const { RefCell::new(None) };
 }
 
+fn signal_existing_hub() -> bool {
+    unsafe {
+        if let Ok(hwnd) = FindWindowW(w!("LukeCaptureControlHub"), None)
+            && !hwnd.is_invalid()
+        {
+            let _ = PostMessageW(Some(hwnd), HUB_SHOW_MESSAGE, WPARAM(0), LPARAM(0));
+            return true;
+        }
+        if let Ok(event) = OpenEventW(EVENT_ALL_ACCESS, false, w!("Local\\LukeCapture.ShowHub")) {
+            let _ = SetEvent(event);
+            let _ = CloseHandle(event);
+            return true;
+        }
+    }
+    false
+}
+
+fn run_hub() -> Result<(), String> {
+    // Start tray silently in background if it is not already running.
+    spawn_mode("--tray");
+    if signal_existing_hub() {
+        return Ok(());
+    }
+    unsafe {
+        let _show_event = CreateEventW(None, false, false, w!("Local\\LukeCapture.ShowHub"))
+            .map_err(|e| format!("Event Control Hub gagal dibuat: {e}"))?;
+        let instance = GetModuleHandleW(None).map_err(|e| e.to_string())?;
+        let class_name = w!("LukeCaptureControlHub");
+        let class = WNDCLASSW {
+            lpfnWndProc: Some(hub_window_proc),
+            hInstance: instance.into(),
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            hbrBackground: HBRUSH((COLOR_WINDOW.0 + 1) as _),
+            lpszClassName: class_name,
+            ..Default::default()
+        };
+        RegisterClassW(&class);
+        let hwnd = CreateWindowExW(
+            WINDOW_EX_STYLE::default(),
+            class_name,
+            w!("Luke Capture - Control Hub"),
+            WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            560,
+            560,
+            None,
+            None,
+            Some(instance.into()),
+            None,
+        )
+        .map_err(|e| format!("Control Hub gagal dibuat: {e}"))?;
+        let labels = [
+            (MENU_REGION, "Capture Area  (Ctrl+Shift+S)"),
+            (MENU_FULLSCREEN, "Fullscreen  (Ctrl+Shift+F)"),
+            (MENU_RECORD, "Record Screen  (Ctrl+Shift+R)"),
+            (MENU_EDITOR, "Open Editor"),
+            (MENU_FOLDER, "Open Captures Folder"),
+            (MENU_SETTINGS, "Settings"),
+            (MENU_QUIT, "Quit"),
+        ];
+        for (index, (id, label)) in labels.iter().enumerate() {
+            let wide: Vec<u16> = label.encode_utf16().chain([0]).collect();
+            CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("BUTTON"),
+                PCWSTR(wide.as_ptr()),
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
+                32,
+                72 + index as i32 * 58,
+                480,
+                44,
+                Some(hwnd),
+                Some(HMENU(*id as _)),
+                Some(instance.into()),
+                None,
+            )
+            .map_err(|e| format!("Tombol Control Hub gagal dibuat: {e}"))?;
+        }
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetForegroundWindow(hwnd);
+        let mut message = MSG::default();
+        loop {
+            let result = GetMessageW(&mut message, None, 0, 0);
+            if result.0 <= 0 {
+                break;
+            }
+            let _ = TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+    }
+    Ok(())
+}
+
+unsafe extern "system" fn hub_window_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    unsafe {
+        match message {
+            HUB_SHOW_MESSAGE => {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+                let _ = SetForegroundWindow(hwnd);
+                LRESULT(0)
+            }
+            WM_PAINT => {
+                let mut paint = PAINTSTRUCT::default();
+                let hdc = BeginPaint(hwnd, &mut paint);
+                let text: Vec<u16> = "Luke Capture siap. Menutup jendela ini hanya menyembunyikan Control Hub; aplikasi tetap di system tray."
+                    .encode_utf16()
+                    .collect();
+                let _ = TextOutW(hdc, 32, 24, &text);
+                let _ = EndPaint(hwnd, &paint);
+                LRESULT(0)
+            }
+            WM_COMMAND => {
+                match wparam.0 & 0xffff {
+                    MENU_REGION => spawn_mode("--overlay"),
+                    MENU_FULLSCREEN => spawn_mode("--fullscreen"),
+                    MENU_RECORD => spawn_mode("--record"),
+                    MENU_EDITOR => spawn_mode("--editor"),
+                    MENU_FOLDER => open_captures_folder(),
+                    MENU_SETTINGS => open_settings(),
+                    MENU_QUIT => {
+                        let _ = DestroyWindow(hwnd);
+                    }
+                    _ => {}
+                }
+                LRESULT(0)
+            }
+            WM_CLOSE => {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+                toast(
+                    "Luke Capture tetap berjalan",
+                    "Control Hub disembunyikan. Klik ikon tray untuk membuka lagi.",
+                );
+                LRESULT(0)
+            }
+            WM_DESTROY => {
+                PostQuitMessage(0);
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(hwnd, message, wparam, lparam),
+        }
+    }
+}
+
 fn run_tray() -> Result<(), String> {
-    let _single = SingleInstance::acquire()?;
+    let _single = match SingleInstance::acquire() {
+        Ok(single) => single,
+        Err(_) => {
+            if !signal_existing_hub() {
+                spawn_mode("--hub");
+            }
+            toast(
+                "Luke Capture sudah berjalan",
+                "Control Hub dibuka dari system tray.",
+            );
+            return Ok(());
+        }
+    };
     let config = Config::load(&default_config_path()).map_err(|error| error.to_string())?;
     TRAY_STATE.with(|state| *state.borrow_mut() = Some(TrayState { config }));
 
@@ -324,25 +525,17 @@ fn run_tray() -> Result<(), String> {
 }
 
 fn register_hotkeys(hwnd: HWND) {
+    let mut failed = Vec::new();
     unsafe {
-        let _ = RegisterHotKey(
-            Some(hwnd),
-            HOTKEY_REGION,
-            MOD_CONTROL | MOD_SHIFT,
-            'S' as u32,
-        );
-        let _ = RegisterHotKey(
-            Some(hwnd),
-            HOTKEY_FULLSCREEN,
-            MOD_CONTROL | MOD_SHIFT,
-            'F' as u32,
-        );
-        let _ = RegisterHotKey(
-            Some(hwnd),
-            HOTKEY_RECORD,
-            MOD_CONTROL | MOD_SHIFT,
-            'R' as u32,
-        );
+        for (id, key, label) in [
+            (HOTKEY_REGION, 'S', "Ctrl+Shift+S"),
+            (HOTKEY_FULLSCREEN, 'F', "Ctrl+Shift+F"),
+            (HOTKEY_RECORD, 'R', "Ctrl+Shift+R"),
+        ] {
+            if RegisterHotKey(Some(hwnd), id, MOD_CONTROL | MOD_SHIFT, key as u32).is_err() {
+                failed.push(label);
+            }
+        }
         let print_screen = TRAY_STATE.with(|state| {
             state
                 .borrow()
@@ -350,14 +543,25 @@ fn register_hotkeys(hwnd: HWND) {
                 .map(|state| state.config.hotkeys.print_screen)
                 .unwrap_or(false)
         });
-        if print_screen {
-            let _ = RegisterHotKey(
+        if print_screen
+            && RegisterHotKey(
                 Some(hwnd),
                 HOTKEY_PRINT_SCREEN,
                 HOT_KEY_MODIFIERS::default(),
                 VK_SNAPSHOT.0 as u32,
-            );
+            )
+            .is_err()
+        {
+            failed.push("PrintScreen");
         }
+    }
+    if !failed.is_empty() {
+        let message = format!(
+            "Hotkey gagal didaftarkan (konflik aplikasi lain): {}",
+            failed.join(", ")
+        );
+        crate::logging::log(&message);
+        toast("Luke Capture - Hotkey konflik", &message);
     }
 }
 
@@ -375,7 +579,9 @@ fn tray_icon_data(hwnd: HWND) -> NOTIFYICONDATAW {
         data.hIcon = LoadIconW(Some(instance.into()), PCWSTR(1 as _))
             .unwrap_or_else(|_| LoadIconW(None, IDI_APPLICATION).unwrap_or_default());
     }
-    let tip: Vec<u16> = "Luke Capture".encode_utf16().collect();
+    let tip: Vec<u16> = "Luke Capture - klik kiri Control Hub, klik kanan menu"
+        .encode_utf16()
+        .collect();
     data.szTip[..tip.len()].copy_from_slice(&tip);
     data
 }
@@ -409,8 +615,13 @@ unsafe extern "system" fn tray_window_proc(
                 let event = lparam.0 as u32;
                 if event == WM_RBUTTONUP || event == WM_CONTEXTMENU {
                     show_tray_menu(hwnd);
-                } else if event == WM_LBUTTONDBLCLK {
-                    spawn_mode("--overlay");
+                } else if event == WM_LBUTTONUP || event == WM_LBUTTONDBLCLK {
+                    let snip = TRAY_STATE.with(|state| {
+                        state.borrow().as_ref().is_some_and(|state| {
+                            state.config.tray_left_click.eq_ignore_ascii_case("snip")
+                        })
+                    });
+                    spawn_mode(if snip { "--overlay" } else { "--hub" });
                 }
                 LRESULT(0)
             }
@@ -437,6 +648,9 @@ unsafe extern "system" fn tray_window_proc(
                     MENU_FULLSCREEN => spawn_mode("--fullscreen"),
                     MENU_RECORD => spawn_mode("--record"),
                     MENU_EDITOR => spawn_mode("--editor"),
+                    MENU_HUB => spawn_mode("--hub"),
+                    MENU_FOLDER => open_captures_folder(),
+                    MENU_SETTINGS => open_settings(),
                     MENU_QUIT => {
                         remove_tray_icon(hwnd);
                         PostQuitMessage(0);
@@ -475,7 +689,10 @@ fn show_tray_menu(hwnd: HWND) {
             MENU_RECORD,
             w!("Rekam layar\tCtrl+Shift+R"),
         );
+        let _ = AppendMenuW(menu, MF_STRING, MENU_HUB, w!("Control Hub"));
         let _ = AppendMenuW(menu, MF_STRING, MENU_EDITOR, w!("Buka editor"));
+        let _ = AppendMenuW(menu, MF_STRING, MENU_FOLDER, w!("Open Captures Folder"));
+        let _ = AppendMenuW(menu, MF_STRING, MENU_SETTINGS, w!("Settings (config.toml)"));
         if let Ok(monitors) = list_monitors() {
             let submenu = CreatePopupMenu().unwrap_or_default();
             for (index, monitor) in monitors.iter().enumerate() {
@@ -521,15 +738,59 @@ fn show_tray_menu(hwnd: HWND) {
 }
 
 fn spawn_mode(mode: &str) {
-    if let Ok(exe) = std::env::current_exe() {
-        let _ = Command::new(exe).arg(mode).spawn();
-    }
+    spawn_mode_args(mode, "");
 }
 
 fn spawn_mode_args(mode: &str, argument: &str) {
-    if let Ok(exe) = std::env::current_exe() {
-        let _ = Command::new(exe).arg(mode).arg(argument).spawn();
+    let result = std::env::current_exe()
+        .map_err(|e| e.to_string())
+        .and_then(|exe| {
+            let mut command = Command::new(exe);
+            command.arg(mode);
+            if !argument.is_empty() {
+                command.arg(argument);
+            }
+            command.spawn().map_err(|e| e.to_string())
+        });
+    if let Err(error) = result {
+        let message = format!("Mode {mode} gagal dibuka: {error}");
+        crate::logging::log(&message);
+        show_error_box("Luke Capture gagal membuka fitur", &message);
     }
+}
+
+fn open_path(path: &std::path::Path) {
+    let result = Command::new("explorer.exe").arg(path).spawn();
+    if let Err(error) = result {
+        let message = format!("Folder/file gagal dibuka: {error}");
+        crate::logging::log(&message);
+        show_error_box("Luke Capture", &message);
+    }
+}
+
+fn open_captures_folder() {
+    let config = Config::load(&default_config_path()).unwrap_or_default();
+    let directory = config.resolved_output_directory();
+    if let Err(error) = std::fs::create_dir_all(&directory) {
+        show_error_box(
+            "Luke Capture",
+            &format!("Folder output gagal dibuat: {error}"),
+        );
+        return;
+    }
+    open_path(&directory);
+}
+
+fn open_settings() {
+    let path = default_config_path();
+    if !path.exists() {
+        let config = Config::default();
+        if let Err(error) = config.save(&path) {
+            show_error_box("Luke Capture", &format!("Config gagal dibuat: {error}"));
+            return;
+        }
+    }
+    open_path(&path);
 }
 
 fn recent_captures() -> Vec<PathBuf> {
@@ -708,8 +969,12 @@ fn capture_and_finish(rect: Rect) -> Result<(), String> {
     let (image, _backend) = capture_with_fallback(rect, config.include_cursor, |area| {
         capture_gdi_cursor(area, config.include_cursor)
     })?;
-    if config.copy_to_clipboard {
-        copy_image_to_clipboard(&image)?;
+    let mut clipboard_note = "";
+    if config.copy_to_clipboard
+        && let Err(error) = copy_image_to_clipboard(&image)
+    {
+        crate::logging::log(&format!("Clipboard gagal: {error}"));
+        clipboard_note = " Clipboard gagal, file tetap disimpan.";
     }
     let directory = config.resolved_output_directory();
     std::fs::create_dir_all(&directory)
@@ -720,9 +985,26 @@ fn capture_and_finish(rect: Rect) -> Result<(), String> {
         .save(&path, config.image_format)
         .map_err(|error| error.to_string())?;
 
-    toast("Screenshot tersimpan", &path.display().to_string());
-    if config.open_editor_after_capture {
-        open_editor_with_handoff(path, false)?;
+    toast(
+        "Screenshot tersimpan",
+        &format!(
+            "Disalin ke clipboard / disimpan ke {}.{}",
+            path.display(),
+            clipboard_note
+        ),
+    );
+    if config.open_editor_after_capture
+        && let Err(error) = open_editor_with_handoff(path.clone(), false)
+    {
+        crate::logging::log(&format!("Editor gagal dibuka: {error}"));
+        show_error_box(
+            "Luke Capture - Editor gagal dibuka",
+            &format!(
+                "{error}\n\nScreenshot aman di {}. Folder akan dibuka.",
+                path.display()
+            ),
+        );
+        open_path(path.parent().unwrap_or(&path));
     }
     Ok(())
 }
@@ -850,7 +1132,7 @@ fn run_overlay() -> Result<(), String> {
             ));
         }
         let hwnd = CreateWindowExW(
-            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
             class_name,
             w!("Pilih area screenshot"),
             WS_POPUP | WS_VISIBLE,
@@ -864,7 +1146,6 @@ fn run_overlay() -> Result<(), String> {
             None,
         )
         .map_err(|error| format!("Overlay screenshot gagal dibuat: {error}"))?;
-        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 72, LWA_ALPHA);
         let _ = SetForegroundWindow(hwnd);
         let _ = SetFocus(Some(hwnd));
 
@@ -923,7 +1204,7 @@ unsafe extern "system" fn overlay_window_proc(
                         state.current = Some(point);
                     }
                 });
-                let _ = InvalidateRect(Some(hwnd), None, true);
+                let _ = InvalidateRect(Some(hwnd), None, false);
                 LRESULT(0)
             }
             WM_LBUTTONUP => {
@@ -950,6 +1231,7 @@ unsafe extern "system" fn overlay_window_proc(
                 PostQuitMessage(0);
                 LRESULT(0)
             }
+            WM_ERASEBKGND => LRESULT(1),
             WM_PAINT => {
                 paint_overlay(hwnd);
                 LRESULT(0)
@@ -989,7 +1271,7 @@ fn paint_overlay(hwnd: HWND) {
     unsafe {
         let mut paint = PAINTSTRUCT::default();
         let hdc = BeginPaint(hwnd, &mut paint);
-        let (virtual_rect, selection) = OVERLAY_STATE.with(|state| {
+        let (virtual_rect, selection, background, current) = OVERLAY_STATE.with(|state| {
             let state = state.borrow();
             let selection = match (state.start, state.current) {
                 (Some(start), Some(current)) => {
@@ -997,8 +1279,76 @@ fn paint_overlay(hwnd: HWND) {
                 }
                 _ => None,
             };
-            (state.virtual_rect, selection)
+            (
+                state.virtual_rect,
+                selection,
+                state.background.clone(),
+                state.current,
+            )
         });
+        let width = virtual_rect.width as i32;
+        let height = virtual_rect.height as i32;
+        let memory_dc = CreateCompatibleDC(Some(hdc));
+        let bitmap = CreateCompatibleBitmap(hdc, width, height);
+        let old_bitmap = SelectObject(memory_dc, bitmap.into());
+
+        // Clean snapshot every frame: dimmed full screen, bright selection.
+        if let Some(background) = &background {
+            let mut dimmed = background.rgba.clone();
+            for pixel in dimmed.as_chunks_mut::<4>().0 {
+                pixel.swap(0, 2);
+                pixel[0] = (pixel[0] as u16 * 45 / 100) as u8;
+                pixel[1] = (pixel[1] as u16 * 45 / 100) as u8;
+                pixel[2] = (pixel[2] as u16 * 45 / 100) as u8;
+                pixel[3] = 255;
+            }
+            let mut info = BITMAPINFO::default();
+            info.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+            info.bmiHeader.biWidth = background.width as i32;
+            info.bmiHeader.biHeight = -(background.height as i32);
+            info.bmiHeader.biPlanes = 1;
+            info.bmiHeader.biBitCount = 32;
+            info.bmiHeader.biCompression = BI_RGB.0;
+            let _ = StretchDIBits(
+                memory_dc,
+                0,
+                0,
+                width,
+                height,
+                0,
+                0,
+                background.width as i32,
+                background.height as i32,
+                Some(dimmed.as_ptr() as *const _),
+                &info,
+                DIB_RGB_COLORS,
+                SRCCOPY,
+            );
+            if let Some(selection) = selection {
+                let mut clean = background.rgba.clone();
+                for pixel in clean.as_chunks_mut::<4>().0 {
+                    pixel.swap(0, 2);
+                    pixel[3] = 255;
+                }
+                let left = selection.x - virtual_rect.x;
+                let top = selection.y - virtual_rect.y;
+                let _ = StretchDIBits(
+                    memory_dc,
+                    left,
+                    top,
+                    selection.width as i32,
+                    selection.height as i32,
+                    left,
+                    top,
+                    selection.width as i32,
+                    selection.height as i32,
+                    Some(clean.as_ptr() as *const _),
+                    &info,
+                    DIB_RGB_COLORS,
+                    SRCCOPY,
+                );
+            }
+        }
 
         if let Some(selection) = selection {
             let left = selection.x - virtual_rect.x;
@@ -1006,58 +1356,61 @@ fn paint_overlay(hwnd: HWND) {
             let right = left + selection.width as i32;
             let bottom = top + selection.height as i32;
             let pen = CreatePen(PS_SOLID, 2, COLORREF(0x00ff_8000));
-            let old_pen = SelectObject(hdc, pen.into());
-            let old_brush = SelectObject(hdc, GetStockObject(NULL_BRUSH));
-            let _ = Rectangle(hdc, left, top, right, bottom);
-            let label = format!("{} × {}", selection.width, selection.height);
+            let old_pen = SelectObject(memory_dc, pen.into());
+            let old_brush = SelectObject(memory_dc, GetStockObject(NULL_BRUSH));
+            let _ = Rectangle(memory_dc, left, top, right, bottom);
+            let label = format!("{} x {}", selection.width, selection.height);
             let wide: Vec<u16> = label.encode_utf16().collect();
-            let _ = TextOutW(hdc, left, (top - 22).max(0), &wide);
-            SelectObject(hdc, old_brush);
-            SelectObject(hdc, old_pen);
+            let _ = SetBkMode(memory_dc, OPAQUE);
+            let _ = TextOutW(memory_dc, left, (top - 22).max(0), &wide);
+            SelectObject(memory_dc, old_brush);
+            SelectObject(memory_dc, old_pen);
             let _ = DeleteObject(pen.into());
         }
-        OVERLAY_STATE.with(|state| {
-            let state = state.borrow();
-            if let (Some(background), Some(current)) = (&state.background, state.current) {
-                let local_x = current.0 - virtual_rect.x;
-                let local_y = current.1 - virtual_rect.y;
-                let source_size = 31;
-                let source_x =
-                    (local_x - source_size / 2).clamp(0, background.width as i32 - source_size);
-                let source_y =
-                    (local_y - source_size / 2).clamp(0, background.height as i32 - source_size);
-                let mut info = BITMAPINFO::default();
-                info.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
-                info.bmiHeader.biWidth = background.width as i32;
-                info.bmiHeader.biHeight = -(background.height as i32);
-                info.bmiHeader.biPlanes = 1;
-                info.bmiHeader.biBitCount = 32;
-                info.bmiHeader.biCompression = BI_RGB.0;
-                // Convert RGBA to BGRA for GDI.
-                let mut bgra = background.rgba.clone();
-                for pixel in bgra.as_chunks_mut::<4>().0 {
-                    pixel.swap(0, 2);
-                }
-                let dest_x = (local_x + 24).min(virtual_rect.width as i32 - 170);
-                let dest_y = (local_y + 24).min(virtual_rect.height as i32 - 170);
-                let _ = StretchDIBits(
-                    hdc,
-                    dest_x,
-                    dest_y,
-                    155,
-                    155,
-                    source_x,
-                    source_y,
-                    source_size,
-                    source_size,
-                    Some(bgra.as_ptr() as *const _),
-                    &info,
-                    DIB_RGB_COLORS,
-                    SRCCOPY,
-                );
-                let _ = Rectangle(hdc, dest_x, dest_y, dest_x + 155, dest_y + 155);
+
+        if let (Some(background), Some(current)) = (&background, current) {
+            let local_x = current.0 - virtual_rect.x;
+            let local_y = current.1 - virtual_rect.y;
+            let source_size = 31;
+            let source_x = (local_x - source_size / 2)
+                .clamp(0, (background.width as i32 - source_size).max(0));
+            let source_y = (local_y - source_size / 2)
+                .clamp(0, (background.height as i32 - source_size).max(0));
+            let mut info = BITMAPINFO::default();
+            info.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+            info.bmiHeader.biWidth = background.width as i32;
+            info.bmiHeader.biHeight = -(background.height as i32);
+            info.bmiHeader.biPlanes = 1;
+            info.bmiHeader.biBitCount = 32;
+            info.bmiHeader.biCompression = BI_RGB.0;
+            let mut bgra = background.rgba.clone();
+            for pixel in bgra.as_chunks_mut::<4>().0 {
+                pixel.swap(0, 2);
             }
-        });
+            let dest_x = (local_x + 24).min((width - 170).max(0));
+            let dest_y = (local_y + 24).min((height - 170).max(0));
+            let _ = StretchDIBits(
+                memory_dc,
+                dest_x,
+                dest_y,
+                155,
+                155,
+                source_x,
+                source_y,
+                source_size,
+                source_size,
+                Some(bgra.as_ptr() as *const _),
+                &info,
+                DIB_RGB_COLORS,
+                SRCCOPY,
+            );
+            let _ = Rectangle(memory_dc, dest_x, dest_y, dest_x + 155, dest_y + 155);
+        }
+
+        let _ = BitBlt(hdc, 0, 0, width, height, Some(memory_dc), 0, 0, SRCCOPY);
+        SelectObject(memory_dc, old_bitmap);
+        let _ = DeleteObject(bitmap.into());
+        let _ = DeleteDC(memory_dc);
         let _ = EndPaint(hwnd, &paint);
     }
 }
