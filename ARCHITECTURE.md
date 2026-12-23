@@ -435,3 +435,11 @@ Kelemahan yang harus diakui:
 - Tray memakai Named Mutex `Local\LukeCapture.Tray.SingleInstance`.
 - Serah-terima capture ke editor memakai file state TOML sementara. Guard cleanup menghapus state dan media sementara bila editor gagal dibuka atau proses editor berakhir sebelum mengambil kepemilikan.
 - Workflow GitHub Actions Windows disiapkan, tetapi belum berjalan sampai proyek di-push ke repository GitHub.
+
+## 16. Agenda M2 yang dicatat, belum dikerjakan
+
+- Pecah `src/windows_app.rs` ke submodul `app/`, `capture/`, `editor_image/`, dan modul terkait sebelum menambah fitur editor.
+- Tambahkan ikon `.ico` untuk executable dan system tray.
+- Gunakan ikon vektor egui, bukan simbol atau emoji Unicode, agar aman di Windows 10 LTSC tanpa `default_fonts`.
+- Evaluasi ulang ukuran binary dan glyph font sistem setelah hasil uji fisik M1.
+- Pastikan fallback OpenGL/glow pada driver Intel HD lama jelas dan tidak crash.

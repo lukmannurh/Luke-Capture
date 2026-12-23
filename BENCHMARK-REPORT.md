@@ -1,36 +1,48 @@
 # Luke Capture — Benchmark Report
 
-Status: belum ada binary Windows yang diukur. Angka target bukan hasil benchmark.
+## Hasil CI Windows M1
 
-## Target
+Run: https://github.com/lukmannurh/Luke-Capture/actions/runs/51239889621
+
+| Metrik | Hasil |
+|---|---:|
+| `LukeCapture.exe` | 4.316.160 byte / 4,116 MiB |
+| SHA-256 exe | `02a097bce9b31c2ad2fd2ecae2e4848bb098cb82cc1acb651a3685f4d1d931a1` |
+| Artefak portable | 2.160.598 byte |
+| PE subsystem | Windows GUI |
+| Manifest | Per-Monitor DPI Awareness V2 tertanam |
+| CRT | Statis (`+crt-static`) |
+| VCRUNTIME140.dll | Tidak dibutuhkan |
+| Smoke test CI | `--list-monitors` lulus |
+
+Dependensi DLL hanya DLL sistem Windows: `api-ms-win-core-synch-l1-2-0.dll`, `api-ms-win-core-winrt-error-l1-1-0.dll`, `api-ms-win-shcore-scaling-l1-1-1.dll`, `bcryptprimitives.dll`, `combase.dll`, `dwmapi.dll`, `dwrite.dll`, `gdi32.dll`, `imm32.dll`, `KERNEL32.dll`, `ntdll.dll`, `ole32.dll`, `oleaut32.dll`, `OPENGL32.dll`, `shell32.dll`, `uiautomationcore.dll`, `user32.dll`, dan `uxtheme.dll`.
+
+Ukuran binary 4,116 MiB berada di bawah target awal 10–25 MB. Font sistem dipakai; `default_fonts` tidak diaktifkan.
+
+## Target runtime
 
 | Metrik | Target |
 |---|---:|
-| Binary inti | 10–25 MB |
 | RAM tray idle | 15–40 MB |
 | Startup tray | <1 detik di perangkat modern |
 | Rekam hemat | 720p 24/30 FPS |
 
-## Hasil M1 lokal Linux
+## Menunggu uji fisik Windows 10 LTSC / i3 Gen 2
 
-- Rust stable 1.100.1.
-- eframe/egui 0.38.1 terverifikasi dari crates.io, MSRV 1.95.
-- windows crate 0.101.0 terverifikasi dari crates.io, MSRV 1.85.
-- `cargo test --all-targets`: 9 test lulus.
-- `cargo check --all-targets --target x86_64-pc-windows-msvc`: lulus.
-- `cargo clippy --all-targets -- -D warnings`: lulus.
-- `cargo clippy --all-targets --target x86_64-pc-windows-msvc -- -D warnings`: lulus.
-- Build release `.exe` belum dijalankan karena mesin Flint Linux tidak memiliki linker MSVC/Windows SDK.
-- GitHub Actions Windows disiapkan untuk menghasilkan artefak asli.
+- RAM idle proses `--tray` setelah 60 detik.
+- Waktu startup sampai ikon tray dan hotkey aktif.
+- Single-instance dan tidak ada jendela terminal hitam.
+- Hotkey area/fullscreen dan menu tray.
+- Screenshot PNG/JPEG/WebP dan clipboard.
+- DPI scaling 100%, 125%, dan 150%.
+- Multi-monitor dan monitor koordinat negatif.
+- Editor glow/OpenGL pada Intel HD Graphics lama.
+- Glyph font sistem tanpa kotak kosong.
+- Screenshot GDI pada Windows 10 LTSC lama.
 
-## Yang wajib diukur setelah artefak CI tersedia
+## Verifikasi kode
 
-1. Ukuran `LukeCapture.exe`.
-2. RAM proses `--tray` setelah 60 detik idle.
-3. Waktu startup sampai ikon tray dan hotkey aktif.
-4. Screenshot area dan fullscreen pada skala 100%, 125%, 150%.
-5. Perilaku overlay pada multi-monitor dan monitor dengan koordinat negatif.
-6. Clipboard PNG/DIB di Paint, Word, browser, dan aplikasi chat.
-7. Editor glow pada Intel HD Graphics 2000/3000.
-8. Fallback pesan error bila OpenGL gagal.
-9. Screenshot GDI pada Windows 10 LTSC lama.
+- Rust stable 1.100.1 di mesin Flint.
+- eframe/egui 0.38.1, MSRV 1.95.
+- windows crate 0.101.0, MSRV 1.85.
+- Format, check, clippy `-D warnings`, dan 9 unit test lulus di Linux dan Windows CI.
