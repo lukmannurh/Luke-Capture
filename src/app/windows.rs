@@ -64,6 +64,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         }
         Some("--editor") => run_editor(args.get(1).map(PathBuf::from)),
         Some("--record") => super::record::run_record(),
+        Some("--video-editor") => run_video_editor(args.get(1).map(PathBuf::from)),
         Some("--list-monitors") => {
             for monitor in list_monitors()? {
                 println!("{monitor:?}");
@@ -1049,6 +1050,26 @@ fn paint_overlay(hwnd: HWND) {
         });
         let _ = EndPaint(hwnd, &paint);
     }
+}
+
+fn run_video_editor(argument: Option<PathBuf>) -> Result<(), String> {
+    let Some(path) = argument else {
+        return Err("Editor video membutuhkan file MP4. Buka dari Recent Captures.".to_string());
+    };
+    let app = crate::editor_video::windows_ui::VideoEditorApp::new(path)?;
+    let options = eframe::NativeOptions {
+        renderer: eframe::Renderer::Glow,
+        viewport: eframe::egui::ViewportBuilder::default()
+            .with_inner_size([1180.0, 760.0])
+            .with_min_inner_size([820.0, 560.0]),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "Luke Capture Video Editor",
+        options,
+        Box::new(move |_cc| Ok(Box::new(app))),
+    )
+    .map_err(|error| format!("Editor video OpenGL gagal dibuka: {error}"))
 }
 
 fn run_editor(argument: Option<PathBuf>) -> Result<(), String> {

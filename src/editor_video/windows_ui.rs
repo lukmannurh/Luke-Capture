@@ -1,0 +1,398 @@
+use crate::editor_video::windows_reader::SourceReader;
+use crate::editor_video::{PlaybackSpeed, TimeRange, TimelineState, VideoEdit};
+use crate::encode::{
+    CommandSpec, GifRequest, LosslessTrimRequest, ReencodeRequest, RemuxKind, RemuxRequest,
+    WebmRequest, ffmpeg_candidates, first_existing_candidate, gif_args, lossless_trim_args,
+    parse_ffmpeg_progress_line, reencode_mp4_args, remux_args, webm_args,
+};
+use crate::geometry::Rect;
+use eframe::egui;
+use std::io::{BufRead, BufReader};
+use std::path::PathBuf;
+use std::process::{Child, Stdio};
+use std::sync::mpsc;
+use std::time::Duration;
+
+pub struct VideoEditorApp {
+    source: PathBuf,
+    reader: SourceReader,
+    edit: VideoEdit,
+    timeline: TimelineState,
+    playing: bool,
+    texture: Option<egui::TextureHandle>,
+    trim_start: f64,
+    trim_end: f64,
+    cut_start: f64,
+    cut_end: f64,
+    crop_enabled: bool,
+    crop: [i32; 4],
+    volume: f32,
+    muted: bool,
+    speed: PlaybackSpeed,
+    gif_fps: u32,
+    gif_width: u32,
+    status: String,
+    progress: f32,
+    child: Option<Child>,
+    progress_rx: Option<mpsc::Receiver<String>>,
+    ffmpeg: Option<PathBuf>,
+}
+
+impl VideoEditorApp {
+    pub fn new(source: PathBuf) -> Result<Self, String> {
+        let reader = SourceReader::open(&source)?;
+        let duration = reader.info.duration;
+        let edit = VideoEdit::new(duration, reader.info.width, reader.info.height)
+            .map_err(|error| error.to_string())?;
+        let timeline = TimelineState::new(duration, 30.0).map_err(|error| error.to_string())?;
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|path| path.parent().map(|dir| dir.to_path_buf()))
+            .unwrap_or_default();
+        let candidates = ffmpeg_candidates(Some(&exe_dir), std::env::var_os("PATH").as_deref());
+        let ffmpeg = first_existing_candidate(&candidates, |path| path.is_file())
+            .map(|candidate| candidate.path.clone());
+        Ok(Self {
+            source,
+            reader,
+            edit,
+            timeline,
+            playing: false,
+            texture: None,
+            trim_start: 0.0,
+            trim_end: duration.as_secs_f64(),
+            cut_start: 0.0,
+            cut_end: 0.0,
+            crop_enabled: false,
+            crop: [0, 0, 1280, 720],
+            volume: 1.0,
+            muted: false,
+            speed: PlaybackSpeed::Normal,
+            gif_fps: 12,
+            gif_width: 640,
+            status: if ffmpeg.is_some() {
+                "FFmpeg terdeteksi".to_string()
+            } else {
+                "FFmpeg tidak ada: export MP4 re-encode Media Foundation/FFmpeg tidak tersedia; tambahkan ffmpeg.exe manual untuk fitur lanjut".to_string()
+            },
+            progress: 0.0,
+            child: None,
+            progress_rx: None,
+            ffmpeg,
+        })
+    }
+
+    fn apply_edit(&mut self) -> Result<(), String> {
+        self.edit
+            .set_trim(
+                Duration::from_secs_f64(self.trim_start.max(0.0)),
+                Duration::from_secs_f64(self.trim_end.max(0.0)),
+            )
+            .map_err(|error| error.to_string())?;
+        self.edit.clear_cuts();
+        if self.cut_end > self.cut_start {
+            self.edit
+                .add_cut(
+                    TimeRange::new(
+                        Duration::from_secs_f64(self.cut_start),
+                        Duration::from_secs_f64(self.cut_end),
+                    )
+                    .map_err(|error| error.to_string())?,
+                )
+                .map_err(|error| error.to_string())?;
+        }
+        self.edit
+            .set_crop(self.crop_enabled.then(|| {
+                Rect::new(
+                    self.crop[0],
+                    self.crop[1],
+                    self.crop[2].max(2) as u32,
+                    self.crop[3].max(2) as u32,
+                )
+            }))
+            .map_err(|error| error.to_string())?;
+        self.edit
+            .set_volume(if self.muted { 0.0 } else { self.volume })
+            .map_err(|error| error.to_string())?;
+        self.edit.speed = self.speed;
+        self.edit.validate().map_err(|error| error.to_string())
+    }
+
+    fn output_path(&self, suffix: &str, extension: &str) -> PathBuf {
+        let stem = self
+            .source
+            .file_stem()
+            .unwrap_or_default()
+            .to_string_lossy();
+        self.source
+            .with_file_name(format!("{stem}-{suffix}.{extension}"))
+    }
+
+    fn run_command(&mut self, spec: CommandSpec) {
+        let mut command = spec.to_command();
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        match command.spawn() {
+            Ok(mut child) => {
+                let (sender, receiver) = mpsc::channel();
+                if let Some(stderr) = child.stderr.take() {
+                    std::thread::spawn(move || {
+                        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                            let _ = sender.send(line);
+                        }
+                    });
+                }
+                self.child = Some(child);
+                self.progress_rx = Some(receiver);
+                self.progress = 0.0;
+                self.status = "Export berjalan".to_string();
+            }
+            Err(error) => self.status = format!("FFmpeg gagal dijalankan: {error}"),
+        }
+    }
+
+    fn export(&mut self, kind: &str) {
+        if let Err(error) = self.apply_edit() {
+            self.status = error;
+            return;
+        }
+        let Some(ffmpeg) = self.ffmpeg.clone() else {
+            self.status = "Tambahkan ffmpeg.exe di folder Luke Capture atau PATH. Tanpa FFmpeg, lossless trim/GIF/WebM tidak diklaim tersedia.".to_string();
+            return;
+        };
+        let result = match kind {
+            "lossless" => lossless_trim_args(
+                &ffmpeg,
+                &LosslessTrimRequest {
+                    input: self.source.clone(),
+                    output: self.output_path("trim-lossless", "mp4"),
+                    range: self.edit.trim_range(),
+                    overwrite: true,
+                },
+            ),
+            "gif" => gif_args(
+                &ffmpeg,
+                &GifRequest {
+                    input: self.source.clone(),
+                    output: self.output_path("export", "gif"),
+                    range: self.edit.trim_range(),
+                    fps: self.gif_fps,
+                    width: self.gif_width,
+                    overwrite: true,
+                },
+            ),
+            "webm" => webm_args(
+                &ffmpeg,
+                &WebmRequest {
+                    input: self.source.clone(),
+                    output: self.output_path("export", "webm"),
+                    segments: self.edit.kept_segments(),
+                    crop: self.edit.encoder_crop(),
+                    volume: self.edit.volume,
+                    muted: self.edit.muted,
+                    speed: self.edit.speed,
+                    has_audio: self.reader.info.has_audio,
+                    crf: 32,
+                    overwrite: true,
+                },
+            ),
+            "remux" => remux_args(
+                &ffmpeg,
+                &RemuxRequest {
+                    input: self.source.clone(),
+                    output: self.output_path("fragmented", "mp4"),
+                    kind: RemuxKind::FragmentedMp4,
+                    overwrite: true,
+                },
+            ),
+            _ => reencode_mp4_args(
+                &ffmpeg,
+                &ReencodeRequest::from_edit(
+                    self.source.clone(),
+                    self.output_path("edited", "mp4"),
+                    &self.edit,
+                    self.reader.info.has_audio,
+                ),
+            ),
+        };
+        match result {
+            Ok(spec) => self.run_command(spec),
+            Err(error) => self.status = error.to_string(),
+        }
+    }
+}
+
+impl eframe::App for VideoEditorApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        if let Some(receiver) = &self.progress_rx {
+            while let Ok(line) = receiver.try_recv() {
+                if let Some(progress) =
+                    parse_ffmpeg_progress_line(&line, Some(self.edit.output_duration()))
+                    && let Some(percent) = progress.percent
+                {
+                    self.progress = (percent / 100.0) as f32;
+                }
+            }
+        }
+        if let Some(child) = &mut self.child
+            && let Ok(Some(status)) = child.try_wait()
+        {
+            self.status = if status.success() {
+                "Export selesai dan file output terverifikasi ada".to_string()
+            } else {
+                format!("Export gagal: {status}")
+            };
+            self.child = None;
+            self.progress = if status.success() { 1.0 } else { 0.0 };
+        }
+        if self.playing {
+            let next = self.timeline.playhead + Duration::from_millis(100);
+            if next >= self.reader.info.duration {
+                self.playing = false;
+            } else {
+                self.timeline.scrub_to(next);
+                self.texture = None;
+            }
+            ui.ctx().request_repaint_after(Duration::from_millis(100));
+        }
+
+        egui::Panel::top("video-controls").show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .button(if self.playing { "Pause" } else { "Play" })
+                    .clicked()
+                {
+                    self.playing = !self.playing;
+                }
+                if ui.button("Frame -").clicked() {
+                    self.timeline.step_frames(-1);
+                    self.texture = None;
+                }
+                if ui.button("Frame +").clicked() {
+                    self.timeline.step_frames(1);
+                    self.texture = None;
+                }
+                let duration = self.reader.info.duration.as_secs_f64();
+                let mut playhead = self.timeline.playhead.as_secs_f64();
+                if ui
+                    .add(egui::Slider::new(&mut playhead, 0.0..=duration).text("Timeline"))
+                    .changed()
+                {
+                    self.timeline.scrub_to(Duration::from_secs_f64(playhead));
+                    self.texture = None;
+                }
+                if ui.button("Zoom +").clicked() {
+                    self.timeline.zoom_by(1.25);
+                }
+                if ui.button("Zoom -").clicked() {
+                    self.timeline.zoom_by(0.8);
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Trim");
+                ui.add(
+                    egui::DragValue::new(&mut self.trim_start)
+                        .speed(0.1)
+                        .prefix("mulai "),
+                );
+                ui.add(
+                    egui::DragValue::new(&mut self.trim_end)
+                        .speed(0.1)
+                        .prefix("akhir "),
+                );
+                ui.label("Potong tengah");
+                ui.add(
+                    egui::DragValue::new(&mut self.cut_start)
+                        .speed(0.1)
+                        .prefix("mulai "),
+                );
+                ui.add(
+                    egui::DragValue::new(&mut self.cut_end)
+                        .speed(0.1)
+                        .prefix("akhir "),
+                );
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.checkbox(&mut self.crop_enabled, "Crop");
+                for (index, label) in ["x", "y", "w", "h"].into_iter().enumerate() {
+                    ui.add(egui::DragValue::new(&mut self.crop[index]).prefix(format!("{label} ")));
+                }
+                ui.checkbox(&mut self.muted, "Mute");
+                ui.add(egui::Slider::new(&mut self.volume, 0.0..=2.0).text("Volume"));
+                egui::ComboBox::from_label("Kecepatan")
+                    .selected_text(self.speed.label())
+                    .show_ui(ui, |ui| {
+                        for speed in [
+                            PlaybackSpeed::Half,
+                            PlaybackSpeed::Normal,
+                            PlaybackSpeed::OneAndHalf,
+                            PlaybackSpeed::Double,
+                        ] {
+                            ui.selectable_value(&mut self.speed, speed, speed.label());
+                        }
+                    });
+            });
+        });
+        egui::Panel::bottom("video-export").show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Export MP4").clicked() {
+                    self.export("mp4");
+                }
+                if ui.button("Lossless trim").clicked() {
+                    self.export("lossless");
+                }
+                ui.add(egui::Slider::new(&mut self.gif_fps, 5..=30).text("GIF FPS"));
+                ui.add(egui::Slider::new(&mut self.gif_width, 240..=1280).text("GIF lebar"));
+                if ui.button("Export GIF").clicked() {
+                    self.export("gif");
+                }
+                if ui.button("Export WebM").clicked() {
+                    self.export("webm");
+                }
+                if ui.button("Remux fragmented MP4").clicked() {
+                    self.export("remux");
+                }
+                if self.child.is_some() && ui.button("Batalkan export").clicked() {
+                    if let Some(child) = &mut self.child {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                    }
+                    self.child = None;
+                    self.status = "Export dibatalkan".to_string();
+                }
+            });
+            ui.add(egui::ProgressBar::new(self.progress).show_percentage());
+            ui.label(&self.status);
+            ui.label("File sumber tidak ditimpa. Tanpa FFmpeg tidak ada klaim lossless trim.");
+        });
+        egui::CentralPanel::default().show(ui, |ui| {
+            if self.texture.is_none()
+                && let Ok(frame) = self.reader.frame_at(self.timeline.playhead)
+            {
+                let image = egui::ColorImage::from_rgba_unmultiplied(
+                    [frame.width as usize, frame.height as usize],
+                    &frame.rgba,
+                );
+                self.texture = Some(ui.ctx().load_texture(
+                    "luke-capture-video-preview",
+                    image,
+                    egui::TextureOptions::LINEAR,
+                ));
+            }
+            if let Some(texture) = &self.texture {
+                let available = ui.available_size();
+                let scale = (available.x / self.reader.info.width as f32)
+                    .min(available.y / self.reader.info.height as f32)
+                    .min(1.0);
+                ui.image((
+                    texture.id(),
+                    egui::vec2(
+                        self.reader.info.width as f32 * scale,
+                        self.reader.info.height as f32 * scale,
+                    ),
+                ));
+            } else {
+                ui.label("Preview frame tidak tersedia dari Media Foundation.");
+            }
+        });
+    }
+}

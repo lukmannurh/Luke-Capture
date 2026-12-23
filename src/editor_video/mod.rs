@@ -5,6 +5,11 @@
 //! sebagai sumber kebenaran untuk trim, potongan tengah, crop, volume,
 //! kecepatan, posisi playhead, dan zoom timeline.
 
+#[cfg(windows)]
+pub mod windows_reader;
+#[cfg(windows)]
+pub mod windows_ui;
+
 use crate::geometry::Rect;
 use serde::{Deserialize, Serialize};
 use std::fmt;
