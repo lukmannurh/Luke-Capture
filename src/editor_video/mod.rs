@@ -1,1 +1,634 @@
-//! Modul ini diisi bertahap sesuai milestone.
+//! Model non-destruktif editor video.
+//!
+//! Modul ini murni logika: tidak membaca file, tidak memutar media, dan tidak
+//! menjalankan proses eksternal. UI/Media Foundation/FFmpeg memakai model ini
+//! sebagai sumber kebenaran untuk trim, potongan tengah, crop, volume,
+//! kecepatan, posisi playhead, dan zoom timeline.
+
+use crate::geometry::Rect;
+use serde::{Deserialize, Serialize};
+use std::fmt;
+use std::time::Duration;
+
+/// Rentang waktu setengah-terbuka `[start, end)` pada timeline sumber.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TimeRange {
+    pub start: Duration,
+    pub end: Duration,
+}
+
+impl TimeRange {
+    pub fn new(start: Duration, end: Duration) -> Result<Self, VideoEditError> {
+        if end <= start {
+            return Err(VideoEditError::EmptyRange { start, end });
+        }
+        Ok(Self { start, end })
+    }
+
+    pub fn duration(self) -> Duration {
+        self.end.saturating_sub(self.start)
+    }
+
+    pub fn contains(self, time: Duration) -> bool {
+        time >= self.start && time < self.end
+    }
+
+    pub fn intersection(self, other: Self) -> Option<Self> {
+        let start = self.start.max(other.start);
+        let end = self.end.min(other.end);
+        (end > start).then_some(Self { start, end })
+    }
+}
+
+/// Kecepatan putar yang didukung editor. Enum tertutup mencegah nilai liar
+/// masuk ke filter FFmpeg/Media Foundation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlaybackSpeed {
+    Half,
+    #[default]
+    Normal,
+    OneAndHalf,
+    Double,
+}
+
+impl PlaybackSpeed {
+    pub const ALL: [Self; 4] = [Self::Half, Self::Normal, Self::OneAndHalf, Self::Double];
+
+    pub fn factor(self) -> f64 {
+        match self {
+            Self::Half => 0.5,
+            Self::Normal => 1.0,
+            Self::OneAndHalf => 1.5,
+            Self::Double => 2.0,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Half => "0.5x",
+            Self::Normal => "1x",
+            Self::OneAndHalf => "1.5x",
+            Self::Double => "2x",
+        }
+    }
+}
+
+/// Dokumen edit video non-destruktif.
+///
+/// `trim_start..trim_end` adalah batas luar. `removed_ranges` adalah segmen
+/// tengah yang dibuang. Segmen yang dipertahankan selalu dihitung dari kedua
+/// data itu, sehingga UI dan encoder tidak dapat berbeda pendapat.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VideoEdit {
+    pub source_duration: Duration,
+    pub source_width: u32,
+    pub source_height: u32,
+    pub trim_start: Duration,
+    pub trim_end: Duration,
+    pub removed_ranges: Vec<TimeRange>,
+    pub crop: Option<Rect>,
+    /// Gain linear 0.0..=2.0. Nilai 1.0 berarti volume asli.
+    pub volume: f32,
+    pub muted: bool,
+    pub speed: PlaybackSpeed,
+}
+
+impl VideoEdit {
+    pub fn new(
+        source_duration: Duration,
+        source_width: u32,
+        source_height: u32,
+    ) -> Result<Self, VideoEditError> {
+        let edit = Self {
+            source_duration,
+            source_width,
+            source_height,
+            trim_start: Duration::ZERO,
+            trim_end: source_duration,
+            removed_ranges: Vec::new(),
+            crop: None,
+            volume: 1.0,
+            muted: false,
+            speed: PlaybackSpeed::Normal,
+        };
+        edit.validate()?;
+        Ok(edit)
+    }
+
+    pub fn validate(&self) -> Result<(), VideoEditError> {
+        if self.source_duration.is_zero() {
+            return Err(VideoEditError::ZeroSourceDuration);
+        }
+        if self.source_width == 0 || self.source_height == 0 {
+            return Err(VideoEditError::ZeroSourceDimensions {
+                width: self.source_width,
+                height: self.source_height,
+            });
+        }
+        if self.trim_start >= self.trim_end || self.trim_end > self.source_duration {
+            return Err(VideoEditError::InvalidTrim {
+                start: self.trim_start,
+                end: self.trim_end,
+                source_duration: self.source_duration,
+            });
+        }
+        for range in &self.removed_ranges {
+            if range.end <= range.start || range.end > self.source_duration {
+                return Err(VideoEditError::InvalidRemovedRange {
+                    range: *range,
+                    source_duration: self.source_duration,
+                });
+            }
+        }
+        if self.kept_segments().is_empty() {
+            return Err(VideoEditError::NothingKept);
+        }
+        if let Some(crop) = self.crop {
+            self.validate_crop(crop)?;
+        }
+        if !self.volume.is_finite() || !(0.0..=2.0).contains(&self.volume) {
+            return Err(VideoEditError::InvalidVolume(self.volume));
+        }
+        Ok(())
+    }
+
+    fn validate_crop(&self, crop: Rect) -> Result<(), VideoEditError> {
+        let inside = crop.x >= 0
+            && crop.y >= 0
+            && crop.width >= 2
+            && crop.height >= 2
+            && crop.right() <= self.source_width as i32
+            && crop.bottom() <= self.source_height as i32;
+        if inside {
+            Ok(())
+        } else {
+            Err(VideoEditError::InvalidCrop {
+                crop,
+                source_width: self.source_width,
+                source_height: self.source_height,
+            })
+        }
+    }
+
+    pub fn set_trim(&mut self, start: Duration, end: Duration) -> Result<(), VideoEditError> {
+        let old = (self.trim_start, self.trim_end);
+        self.trim_start = start;
+        self.trim_end = end;
+        if let Err(error) = self.validate() {
+            (self.trim_start, self.trim_end) = old;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Menandai segmen tengah untuk dibuang. Rentang yang tumpang tindih
+    /// digabung dan rentang di luar trim dipotong, bukan membuat state rusak.
+    pub fn add_cut(&mut self, range: TimeRange) -> Result<(), VideoEditError> {
+        if range.end > self.source_duration {
+            return Err(VideoEditError::InvalidRemovedRange {
+                range,
+                source_duration: self.source_duration,
+            });
+        }
+        let old = self.removed_ranges.clone();
+        self.removed_ranges.push(range);
+        self.removed_ranges = normalize_ranges(self.removed_ranges.clone());
+        if let Err(error) = self.validate() {
+            self.removed_ranges = old;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    pub fn clear_cuts(&mut self) {
+        self.removed_ranges.clear();
+    }
+
+    pub fn set_crop(&mut self, crop: Option<Rect>) -> Result<(), VideoEditError> {
+        if let Some(crop) = crop {
+            self.validate_crop(crop)?;
+        }
+        self.crop = crop;
+        Ok(())
+    }
+
+    /// Crop yang aman untuk encoder H.264: dimensi selalu genap.
+    pub fn encoder_crop(&self) -> Option<Rect> {
+        self.crop.map(Rect::even_dimensions)
+    }
+
+    pub fn set_volume(&mut self, volume: f32) -> Result<(), VideoEditError> {
+        if !volume.is_finite() || !(0.0..=2.0).contains(&volume) {
+            return Err(VideoEditError::InvalidVolume(volume));
+        }
+        self.volume = volume;
+        Ok(())
+    }
+
+    pub fn effective_volume(&self) -> f32 {
+        if self.muted { 0.0 } else { self.volume }
+    }
+
+    pub fn trim_range(&self) -> TimeRange {
+        TimeRange {
+            start: self.trim_start,
+            end: self.trim_end,
+        }
+    }
+
+    /// Segmen sumber yang benar-benar masuk output, terurut dan tanpa celah
+    /// nol. Inilah daftar yang harus dipakai encoder.
+    pub fn kept_segments(&self) -> Vec<TimeRange> {
+        let trim = self.trim_range();
+        let removed = normalize_ranges(
+            self.removed_ranges
+                .iter()
+                .filter_map(|range| range.intersection(trim))
+                .collect(),
+        );
+
+        let mut kept = Vec::new();
+        let mut cursor = trim.start;
+        for range in removed {
+            if range.start > cursor {
+                kept.push(TimeRange {
+                    start: cursor,
+                    end: range.start,
+                });
+            }
+            cursor = cursor.max(range.end);
+        }
+        if cursor < trim.end {
+            kept.push(TimeRange {
+                start: cursor,
+                end: trim.end,
+            });
+        }
+        kept
+    }
+
+    /// Durasi materi sumber yang dipertahankan, sebelum perubahan kecepatan.
+    pub fn kept_source_duration(&self) -> Duration {
+        self.kept_segments()
+            .iter()
+            .map(|segment| segment.duration())
+            .sum()
+    }
+
+    /// Durasi file output setelah kecepatan diterapkan.
+    pub fn output_duration(&self) -> Duration {
+        divide_duration(self.kept_source_duration(), self.speed.factor())
+    }
+
+    pub fn is_lossless_trim_possible(&self) -> bool {
+        self.removed_ranges.is_empty()
+            && self.crop.is_none()
+            && self.speed == PlaybackSpeed::Normal
+            && !self.muted
+            && (self.volume - 1.0).abs() < f32::EPSILON
+    }
+
+    /// Memetakan posisi pada output ke posisi sumber. Berguna saat preview
+    /// melompati segmen yang dibuang.
+    pub fn output_to_source(&self, output_time: Duration) -> Option<Duration> {
+        let mut source_elapsed = multiply_duration(output_time, self.speed.factor());
+        for segment in self.kept_segments() {
+            if source_elapsed < segment.duration() {
+                return Some(segment.start + source_elapsed);
+            }
+            source_elapsed -= segment.duration();
+        }
+        None
+    }
+
+    /// Memetakan posisi sumber ke output. `None` bila posisi itu dibuang.
+    pub fn source_to_output(&self, source_time: Duration) -> Option<Duration> {
+        let mut kept_before = Duration::ZERO;
+        for segment in self.kept_segments() {
+            if segment.contains(source_time) {
+                let elapsed = kept_before + (source_time - segment.start);
+                return Some(divide_duration(elapsed, self.speed.factor()));
+            }
+            if source_time >= segment.end {
+                kept_before += segment.duration();
+            }
+        }
+        None
+    }
+}
+
+fn normalize_ranges(mut ranges: Vec<TimeRange>) -> Vec<TimeRange> {
+    ranges.retain(|range| range.end > range.start);
+    ranges.sort_by_key(|range| (range.start, range.end));
+    let mut merged: Vec<TimeRange> = Vec::new();
+    for range in ranges {
+        if let Some(last) = merged.last_mut()
+            && range.start <= last.end
+        {
+            last.end = last.end.max(range.end);
+        } else {
+            merged.push(range);
+        }
+    }
+    merged
+}
+
+fn multiply_duration(duration: Duration, factor: f64) -> Duration {
+    Duration::from_secs_f64(duration.as_secs_f64() * factor)
+}
+
+fn divide_duration(duration: Duration, factor: f64) -> Duration {
+    Duration::from_secs_f64(duration.as_secs_f64() / factor)
+}
+
+/// State playhead dan zoom timeline, terpisah dari dokumen edit.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct TimelineState {
+    pub duration: Duration,
+    pub playhead: Duration,
+    /// Piksel per detik. Dibatasi agar zoom tidak membuat koordinat meledak.
+    pub pixels_per_second: f64,
+    pub viewport_start: Duration,
+    pub fps: f64,
+}
+
+impl TimelineState {
+    pub const MIN_PIXELS_PER_SECOND: f64 = 0.05;
+    pub const MAX_PIXELS_PER_SECOND: f64 = 2_000.0;
+
+    pub fn new(duration: Duration, fps: f64) -> Result<Self, VideoEditError> {
+        if duration.is_zero() {
+            return Err(VideoEditError::ZeroSourceDuration);
+        }
+        if !fps.is_finite() || fps <= 0.0 || fps > 1_000.0 {
+            return Err(VideoEditError::InvalidFps(fps));
+        }
+        Ok(Self {
+            duration,
+            playhead: Duration::ZERO,
+            pixels_per_second: 50.0,
+            viewport_start: Duration::ZERO,
+            fps,
+        })
+    }
+
+    pub fn scrub_to(&mut self, time: Duration) -> Duration {
+        self.playhead = time.min(self.duration);
+        self.playhead
+    }
+
+    pub fn scrub_by(&mut self, delta: Duration, forward: bool) -> Duration {
+        let target = if forward {
+            self.playhead.saturating_add(delta)
+        } else {
+            self.playhead.saturating_sub(delta)
+        };
+        self.scrub_to(target)
+    }
+
+    /// Melangkah sejumlah frame. Nilai negatif mundur, positif maju.
+    pub fn step_frames(&mut self, frames: i32) -> Duration {
+        let delta_seconds = frames as f64 / self.fps;
+        let target =
+            (self.playhead.as_secs_f64() + delta_seconds).clamp(0.0, self.duration.as_secs_f64());
+        self.playhead = Duration::from_secs_f64(target);
+        self.playhead
+    }
+
+    pub fn set_zoom(&mut self, pixels_per_second: f64) -> f64 {
+        if pixels_per_second.is_finite() {
+            self.pixels_per_second =
+                pixels_per_second.clamp(Self::MIN_PIXELS_PER_SECOND, Self::MAX_PIXELS_PER_SECOND);
+        }
+        self.pixels_per_second
+    }
+
+    pub fn zoom_by(&mut self, factor: f64) -> f64 {
+        if factor.is_finite() && factor > 0.0 {
+            self.set_zoom(self.pixels_per_second * factor)
+        } else {
+            self.pixels_per_second
+        }
+    }
+
+    pub fn time_to_x(&self, time: Duration) -> f64 {
+        (time.as_secs_f64() - self.viewport_start.as_secs_f64()) * self.pixels_per_second
+    }
+
+    pub fn x_to_time(&self, x: f64) -> Duration {
+        if !x.is_finite() {
+            return self.playhead;
+        }
+        let seconds = self.viewport_start.as_secs_f64() + x / self.pixels_per_second;
+        Duration::from_secs_f64(seconds.clamp(0.0, self.duration.as_secs_f64()))
+    }
+
+    /// Menggeser viewport seperlunya agar playhead terlihat.
+    pub fn ensure_playhead_visible(&mut self, viewport_width_px: f64) {
+        if !viewport_width_px.is_finite() || viewport_width_px <= 0.0 {
+            return;
+        }
+        let visible_seconds = viewport_width_px / self.pixels_per_second;
+        let start = self.viewport_start.as_secs_f64();
+        let playhead = self.playhead.as_secs_f64();
+        let new_start = if playhead < start {
+            playhead
+        } else if playhead > start + visible_seconds {
+            (playhead - visible_seconds).max(0.0)
+        } else {
+            start
+        };
+        self.viewport_start = Duration::from_secs_f64(new_start.min(self.duration.as_secs_f64()));
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum VideoEditError {
+    ZeroSourceDuration,
+    ZeroSourceDimensions {
+        width: u32,
+        height: u32,
+    },
+    EmptyRange {
+        start: Duration,
+        end: Duration,
+    },
+    InvalidTrim {
+        start: Duration,
+        end: Duration,
+        source_duration: Duration,
+    },
+    InvalidRemovedRange {
+        range: TimeRange,
+        source_duration: Duration,
+    },
+    NothingKept,
+    InvalidCrop {
+        crop: Rect,
+        source_width: u32,
+        source_height: u32,
+    },
+    InvalidVolume(f32),
+    InvalidFps(f64),
+}
+
+impl fmt::Display for VideoEditError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ZeroSourceDuration => write!(f, "Durasi video sumber nol."),
+            Self::ZeroSourceDimensions { width, height } => {
+                write!(f, "Dimensi video sumber tidak valid: {width}x{height}.")
+            }
+            Self::EmptyRange { start, end } => {
+                write!(f, "Rentang waktu kosong: {start:?} sampai {end:?}.")
+            }
+            Self::InvalidTrim {
+                start,
+                end,
+                source_duration,
+            } => write!(
+                f,
+                "Trim {start:?} sampai {end:?} di luar durasi sumber {source_duration:?}."
+            ),
+            Self::InvalidRemovedRange {
+                range,
+                source_duration,
+            } => write!(
+                f,
+                "Potongan {:?} sampai {:?} di luar durasi sumber {source_duration:?}.",
+                range.start, range.end
+            ),
+            Self::NothingKept => write!(f, "Semua bagian video dibuang; tidak ada output."),
+            Self::InvalidCrop {
+                crop,
+                source_width,
+                source_height,
+            } => write!(
+                f,
+                "Crop {:?} di luar frame sumber {source_width}x{source_height}.",
+                crop
+            ),
+            Self::InvalidVolume(volume) => {
+                write!(f, "Volume harus antara 0.0 dan 2.0, diterima {volume}.")
+            }
+            Self::InvalidFps(fps) => write!(f, "FPS timeline tidak valid: {fps}."),
+        }
+    }
+}
+
+impl std::error::Error for VideoEditError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn secs(value: u64) -> Duration {
+        Duration::from_secs(value)
+    }
+
+    fn edit() -> VideoEdit {
+        VideoEdit::new(secs(60), 1920, 1080).unwrap()
+    }
+
+    #[test]
+    fn trim_and_middle_cuts_produce_kept_segments() {
+        let mut edit = edit();
+        edit.set_trim(secs(5), secs(55)).unwrap();
+        edit.add_cut(TimeRange::new(secs(15), secs(20)).unwrap())
+            .unwrap();
+        edit.add_cut(TimeRange::new(secs(18), secs(25)).unwrap())
+            .unwrap();
+        edit.add_cut(TimeRange::new(secs(40), secs(42)).unwrap())
+            .unwrap();
+
+        assert_eq!(
+            edit.kept_segments(),
+            vec![
+                TimeRange::new(secs(5), secs(15)).unwrap(),
+                TimeRange::new(secs(25), secs(40)).unwrap(),
+                TimeRange::new(secs(42), secs(55)).unwrap(),
+            ]
+        );
+        assert_eq!(edit.kept_source_duration(), secs(38));
+    }
+
+    #[test]
+    fn output_duration_applies_speed() {
+        let mut edit = edit();
+        edit.set_trim(secs(10), secs(50)).unwrap();
+        edit.speed = PlaybackSpeed::Double;
+        assert_eq!(edit.output_duration(), secs(20));
+        edit.speed = PlaybackSpeed::Half;
+        assert_eq!(edit.output_duration(), secs(80));
+    }
+
+    #[test]
+    fn invalid_trim_and_cut_all_are_rejected_without_corrupting_state() {
+        let mut edit = edit();
+        assert!(edit.set_trim(secs(50), secs(10)).is_err());
+        assert_eq!(
+            edit.trim_range(),
+            TimeRange::new(secs(0), secs(60)).unwrap()
+        );
+        assert!(
+            edit.add_cut(TimeRange::new(secs(0), secs(60)).unwrap())
+                .is_err()
+        );
+        assert!(edit.removed_ranges.is_empty());
+    }
+
+    #[test]
+    fn crop_validation_and_even_encoder_crop() {
+        let mut edit = edit();
+        edit.set_crop(Some(Rect::new(10, 20, 1279, 721))).unwrap();
+        assert_eq!(edit.encoder_crop(), Some(Rect::new(10, 20, 1278, 720)));
+        assert!(edit.set_crop(Some(Rect::new(1900, 0, 100, 100))).is_err());
+        assert!(edit.set_crop(Some(Rect::new(-1, 0, 100, 100))).is_err());
+    }
+
+    #[test]
+    fn volume_mute_and_lossless_eligibility() {
+        let mut edit = edit();
+        assert!(edit.is_lossless_trim_possible());
+        edit.set_volume(0.5).unwrap();
+        assert_eq!(edit.effective_volume(), 0.5);
+        assert!(!edit.is_lossless_trim_possible());
+        edit.muted = true;
+        assert_eq!(edit.effective_volume(), 0.0);
+        assert!(edit.set_volume(f32::NAN).is_err());
+        assert!(edit.set_volume(2.1).is_err());
+    }
+
+    #[test]
+    fn source_output_mapping_skips_removed_segment() {
+        let mut edit = edit();
+        edit.add_cut(TimeRange::new(secs(20), secs(30)).unwrap())
+            .unwrap();
+        assert_eq!(edit.source_to_output(secs(10)), Some(secs(10)));
+        assert_eq!(edit.source_to_output(secs(25)), None);
+        assert_eq!(edit.source_to_output(secs(40)), Some(secs(30)));
+        assert_eq!(edit.output_to_source(secs(25)), Some(secs(35)));
+        assert_eq!(edit.output_to_source(secs(50)), None);
+    }
+
+    #[test]
+    fn timeline_scrub_frame_step_and_zoom() {
+        let mut timeline = TimelineState::new(secs(10), 30.0).unwrap();
+        assert_eq!(timeline.scrub_to(secs(99)), secs(10));
+        timeline.scrub_to(secs(5));
+        let stepped = timeline.step_frames(15);
+        assert!((stepped.as_secs_f64() - 5.5).abs() < 0.001);
+        timeline.step_frames(-999);
+        assert_eq!(timeline.playhead, Duration::ZERO);
+
+        timeline.set_zoom(100.0);
+        assert_eq!(timeline.time_to_x(secs(2)), 200.0);
+        assert_eq!(timeline.x_to_time(250.0), Duration::from_millis(2_500));
+        assert_eq!(timeline.zoom_by(0.0), 100.0);
+        assert_eq!(
+            timeline.set_zoom(1_000_000.0),
+            TimelineState::MAX_PIXELS_PER_SECOND
+        );
+    }
+}

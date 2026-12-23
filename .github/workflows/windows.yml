@@ -105,6 +105,6 @@ jobs:
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: LukeCapture-M1-windows-x64
+          name: LukeCapture-windows-x64
           path: dist/
           if-no-files-found: error

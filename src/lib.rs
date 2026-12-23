@@ -10,6 +10,3 @@ pub mod handoff;
 pub mod image_buffer;
 pub mod paths;
 pub mod utils;
-
-#[cfg(windows)]
-pub mod windows_app;

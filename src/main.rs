@@ -16,7 +16,7 @@ fn main() -> ExitCode {
 fn run(args: &[String]) -> Result<(), String> {
     #[cfg(windows)]
     {
-        luke_capture::windows_app::run(args)
+        luke_capture::app::windows::run(args)
     }
     #[cfg(not(windows))]
     {

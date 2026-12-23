@@ -1,3 +1,4 @@
+use crate::capture::windows::capture_with_fallback;
 use crate::config::{Config, default_config_path};
 use crate::geometry::Rect;
 use crate::handoff::{Handoff, HandoffCleanup, HandoffKind, temp_handoff_path};
@@ -39,6 +40,28 @@ pub fn run(args: &[String]) -> Result<(), String> {
         None | Some("--tray") => run_tray(),
         Some("--overlay") => run_overlay(),
         Some("--fullscreen") => capture_and_finish(virtual_screen_rect()?),
+        Some("--monitor") => {
+            let index: usize = args
+                .get(1)
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(0);
+            let monitors = list_monitors()?;
+            let monitor = monitors
+                .get(index)
+                .ok_or_else(|| "Monitor tidak ditemukan".to_string())?;
+            capture_and_finish(monitor.rect)
+        }
+        Some("--window") => {
+            let index: usize = args
+                .get(1)
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(0);
+            let windows = list_windows()?;
+            let window = windows
+                .get(index)
+                .ok_or_else(|| "Jendela tidak ditemukan".to_string())?;
+            capture_and_finish(window.rect)
+        }
         Some("--editor") => run_editor(args.get(1).map(PathBuf::from)),
         Some("--record") => {
             Err("Perekaman masuk M3. Fondasi mode --record sudah disiapkan.".to_string())
@@ -339,7 +362,9 @@ fn tray_icon_data(hwnd: HWND) -> NOTIFYICONDATAW {
         ..Default::default()
     };
     unsafe {
-        data.hIcon = LoadIconW(None, IDI_APPLICATION).unwrap_or_default();
+        let instance = GetModuleHandleW(None).unwrap_or_default();
+        data.hIcon = LoadIconW(Some(instance.into()), PCWSTR(1 as _))
+            .unwrap_or_else(|_| LoadIconW(None, IDI_APPLICATION).unwrap_or_default());
     }
     let tip: Vec<u16> = "Luke Capture".encode_utf16().collect();
     data.szTip[..tip.len()].copy_from_slice(&tip);
@@ -390,7 +415,15 @@ unsafe extern "system" fn tray_window_proc(
                 LRESULT(0)
             }
             WM_COMMAND => {
-                match wparam.0 & 0xffff {
+                let command = wparam.0 & 0xffff;
+                if (3000..3100).contains(&command) {
+                    spawn_mode_args("--monitor", &(command - 3000).to_string());
+                } else if (3100..3200).contains(&command) {
+                    spawn_mode_args("--window", &(command - 3100).to_string());
+                } else if (3200..3300).contains(&command) {
+                    open_recent_capture(command - 3200);
+                }
+                match command {
                     MENU_REGION => spawn_mode("--overlay"),
                     MENU_FULLSCREEN => spawn_mode("--fullscreen"),
                     MENU_RECORD => spawn_mode("--record"),
@@ -434,6 +467,40 @@ fn show_tray_menu(hwnd: HWND) {
             w!("Rekam layar\tCtrl+Shift+R"),
         );
         let _ = AppendMenuW(menu, MF_STRING, MENU_EDITOR, w!("Buka editor"));
+        if let Ok(monitors) = list_monitors() {
+            let submenu = CreatePopupMenu().unwrap_or_default();
+            for (index, monitor) in monitors.iter().enumerate() {
+                let label = format!(
+                    "Monitor {} {}x{} ({})",
+                    index + 1,
+                    monitor.rect.width,
+                    monitor.rect.height,
+                    monitor.device_name
+                );
+                let wide: Vec<u16> = label.encode_utf16().chain([0]).collect();
+                let _ = AppendMenuW(submenu, MF_STRING, 3000 + index, PCWSTR(wide.as_ptr()));
+            }
+            let _ = AppendMenuW(menu, MF_POPUP, submenu.0 as usize, w!("Screenshot monitor"));
+        }
+        if let Ok(windows) = list_windows() {
+            let submenu = CreatePopupMenu().unwrap_or_default();
+            for (index, window) in windows.iter().take(12).enumerate() {
+                let title: String = window.title.chars().take(48).collect();
+                let wide: Vec<u16> = title.encode_utf16().chain([0]).collect();
+                let _ = AppendMenuW(submenu, MF_STRING, 3100 + index, PCWSTR(wide.as_ptr()));
+            }
+            let _ = AppendMenuW(menu, MF_POPUP, submenu.0 as usize, w!("Screenshot jendela"));
+        }
+        let recent = recent_captures();
+        if !recent.is_empty() {
+            let submenu = CreatePopupMenu().unwrap_or_default();
+            for (index, path) in recent.iter().enumerate() {
+                let label = path.file_name().unwrap_or_default().to_string_lossy();
+                let wide: Vec<u16> = label.encode_utf16().chain([0]).collect();
+                let _ = AppendMenuW(submenu, MF_STRING, 3200 + index, PCWSTR(wide.as_ptr()));
+            }
+            let _ = AppendMenuW(menu, MF_POPUP, submenu.0 as usize, w!("Recent Captures"));
+        }
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(menu, MF_STRING, MENU_QUIT, w!("Keluar"));
         let mut point = POINT::default();
@@ -450,7 +517,94 @@ fn spawn_mode(mode: &str) {
     }
 }
 
+fn spawn_mode_args(mode: &str, argument: &str) {
+    if let Ok(exe) = std::env::current_exe() {
+        let _ = Command::new(exe).arg(mode).arg(argument).spawn();
+    }
+}
+
+fn recent_captures() -> Vec<PathBuf> {
+    let config = Config::load(&default_config_path()).unwrap_or_default();
+    let directory = config.resolved_output_directory();
+    let mut entries: Vec<_> = std::fs::read_dir(directory)
+        .map(|read| {
+            read.filter_map(Result::ok)
+                .filter(|entry| {
+                    entry.path().extension().is_some_and(|ext| {
+                        matches!(
+                            ext.to_string_lossy().to_ascii_lowercase().as_str(),
+                            "png" | "jpg" | "jpeg" | "webp" | "mp4"
+                        )
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    entries
+        .sort_by_key(|entry| std::cmp::Reverse(entry.metadata().and_then(|m| m.modified()).ok()));
+    entries
+        .into_iter()
+        .take(8)
+        .map(|entry| entry.path())
+        .collect()
+}
+
+fn open_recent_capture(index: usize) {
+    if let Some(path) = recent_captures().get(index) {
+        if path.extension().is_some_and(|ext| ext == "mp4") {
+            spawn_mode_args("--video-editor", &path.display().to_string());
+        } else {
+            spawn_mode_args("--editor", &path.display().to_string());
+        }
+    }
+}
+
+fn toast(title: &str, message: &str) {
+    unsafe {
+        let instance = GetModuleHandleW(None).unwrap_or_default();
+        let class_name = w!("LukeCaptureToastWindow");
+        let class = WNDCLASSW {
+            lpfnWndProc: Some(tray_window_proc),
+            hInstance: instance.into(),
+            lpszClassName: class_name,
+            ..Default::default()
+        };
+        let _ = RegisterClassW(&class);
+        let Ok(hwnd) = CreateWindowExW(
+            WINDOW_EX_STYLE::default(),
+            class_name,
+            w!("Luke Capture"),
+            WINDOW_STYLE::default(),
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            Some(instance.into()),
+            None,
+        ) else {
+            return;
+        };
+        let mut data = tray_icon_data(hwnd);
+        data.uFlags = NIF_INFO | NIF_ICON;
+        let title_wide: Vec<u16> = title.encode_utf16().take(63).collect();
+        data.szInfoTitle[..title_wide.len()].copy_from_slice(&title_wide);
+        let message_wide: Vec<u16> = message.encode_utf16().take(255).collect();
+        data.szInfo[..message_wide.len()].copy_from_slice(&message_wide);
+        let _ = Shell_NotifyIconW(NIM_ADD, &data);
+        let _ = Shell_NotifyIconW(NIM_MODIFY, &data);
+        std::thread::sleep(std::time::Duration::from_millis(900));
+        let _ = Shell_NotifyIconW(NIM_DELETE, &data);
+        let _ = DestroyWindow(hwnd);
+    }
+}
+
 pub fn capture_gdi(rect: Rect) -> Result<ImageBuffer, String> {
+    capture_gdi_cursor(rect, false)
+}
+
+pub fn capture_gdi_cursor(rect: Rect, include_cursor: bool) -> Result<ImageBuffer, String> {
     if rect.is_empty() {
         return Err("Area screenshot kosong.".to_string());
     }
@@ -483,6 +637,25 @@ pub fn capture_gdi(rect: Rect) -> Result<ImageBuffer, String> {
             SRCCOPY | CAPTUREBLT,
         );
 
+        if include_cursor && copied.is_ok() {
+            let mut cursor = CURSORINFO {
+                cbSize: std::mem::size_of::<CURSORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetCursorInfo(&mut cursor).is_ok() && cursor.flags.0 & 1 != 0 {
+                let _ = DrawIconEx(
+                    memory_dc,
+                    cursor.ptScreenPos.x - rect.x,
+                    cursor.ptScreenPos.y - rect.y,
+                    cursor.hCursor.into(),
+                    0,
+                    0,
+                    0,
+                    None,
+                    DI_NORMAL,
+                );
+            }
+        }
         let mut info = BITMAPINFO::default();
         info.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
         info.bmiHeader.biWidth = rect.width as i32;
@@ -523,7 +696,9 @@ fn capture_and_finish(rect: Rect) -> Result<(), String> {
     if config.delay_seconds > 0 {
         std::thread::sleep(std::time::Duration::from_secs(config.delay_seconds as u64));
     }
-    let image = capture_gdi(rect)?;
+    let (image, _backend) = capture_with_fallback(rect, config.include_cursor, |area| {
+        capture_gdi_cursor(area, config.include_cursor)
+    })?;
     if config.copy_to_clipboard {
         copy_image_to_clipboard(&image)?;
     }
@@ -536,6 +711,7 @@ fn capture_and_finish(rect: Rect) -> Result<(), String> {
         .save(&path, config.image_format)
         .map_err(|error| error.to_string())?;
 
+    toast("Screenshot tersimpan", &path.display().to_string());
     if config.open_editor_after_capture {
         open_editor_with_handoff(path, false)?;
     }
@@ -559,7 +735,7 @@ fn open_editor_with_handoff(media_path: PathBuf, temporary: bool) -> Result<(), 
     }
 }
 
-fn copy_image_to_clipboard(image: &ImageBuffer) -> Result<(), String> {
+pub fn copy_image_to_clipboard(image: &ImageBuffer) -> Result<(), String> {
     let header_size = std::mem::size_of::<BITMAPINFOHEADER>();
     let pixel_bytes = image.width as usize * image.height as usize * 4;
     let total = header_size + pixel_bytes;
@@ -622,6 +798,8 @@ struct OverlayState {
     dragging: bool,
     selected: Option<Rect>,
     cancelled: bool,
+    background: Option<ImageBuffer>,
+    window_edges: Vec<Rect>,
 }
 
 thread_local! {
@@ -630,9 +808,16 @@ thread_local! {
 
 fn run_overlay() -> Result<(), String> {
     let virtual_rect = virtual_screen_rect()?;
+    std::thread::sleep(std::time::Duration::from_millis(150));
+    let background = capture_gdi(virtual_rect).ok();
+    let window_edges = list_windows()
+        .map(|windows| windows.into_iter().map(|window| window.rect).collect())
+        .unwrap_or_default();
     OVERLAY_STATE.with(|state| {
         *state.borrow_mut() = OverlayState {
             virtual_rect,
+            background,
+            window_edges,
             ..Default::default()
         }
     });
@@ -773,8 +958,21 @@ fn overlay_point(lparam: LPARAM) -> (i32, i32) {
     let x = (lparam.0 & 0xffff) as i16 as i32;
     let y = ((lparam.0 >> 16) & 0xffff) as i16 as i32;
     OVERLAY_STATE.with(|state| {
-        let virtual_rect = state.borrow().virtual_rect;
-        (virtual_rect.x + x, virtual_rect.y + y)
+        let state = state.borrow();
+        let mut point = (state.virtual_rect.x + x, state.virtual_rect.y + y);
+        for rect in &state.window_edges {
+            for edge in [rect.x, rect.right()] {
+                if (point.0 - edge).abs() <= 8 {
+                    point.0 = edge;
+                }
+            }
+            for edge in [rect.y, rect.bottom()] {
+                if (point.1 - edge).abs() <= 8 {
+                    point.1 = edge;
+                }
+            }
+        }
+        point
     })
 }
 
@@ -809,67 +1007,105 @@ fn paint_overlay(hwnd: HWND) {
             SelectObject(hdc, old_pen);
             let _ = DeleteObject(pen.into());
         }
-        let _ = EndPaint(hwnd, &paint);
-    }
-}
-
-struct EditorApp {
-    title: String,
-    detail: String,
-    _cleanup: Option<HandoffCleanup>,
-}
-
-impl eframe::App for EditorApp {
-    fn ui(&mut self, ui: &mut eframe::egui::Ui, _frame: &mut eframe::Frame) {
-        eframe::egui::CentralPanel::default().show(ui, |ui| {
-            ui.heading(&self.title);
-            ui.separator();
-            ui.label(&self.detail);
-            ui.add_space(12.0);
-            ui.label("Editor anotasi lengkap masuk M2. Mode editor, renderer glow, AccessKit, dan serah-terima file sudah terhubung pada M1.");
+        OVERLAY_STATE.with(|state| {
+            let state = state.borrow();
+            if let (Some(background), Some(current)) = (&state.background, state.current) {
+                let local_x = current.0 - virtual_rect.x;
+                let local_y = current.1 - virtual_rect.y;
+                let source_size = 31;
+                let source_x =
+                    (local_x - source_size / 2).clamp(0, background.width as i32 - source_size);
+                let source_y =
+                    (local_y - source_size / 2).clamp(0, background.height as i32 - source_size);
+                let mut info = BITMAPINFO::default();
+                info.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+                info.bmiHeader.biWidth = background.width as i32;
+                info.bmiHeader.biHeight = -(background.height as i32);
+                info.bmiHeader.biPlanes = 1;
+                info.bmiHeader.biBitCount = 32;
+                info.bmiHeader.biCompression = BI_RGB.0;
+                // Convert RGBA to BGRA for GDI.
+                let mut bgra = background.rgba.clone();
+                for pixel in bgra.as_chunks_mut::<4>().0 {
+                    pixel.swap(0, 2);
+                }
+                let dest_x = (local_x + 24).min(virtual_rect.width as i32 - 170);
+                let dest_y = (local_y + 24).min(virtual_rect.height as i32 - 170);
+                let _ = StretchDIBits(
+                    hdc,
+                    dest_x,
+                    dest_y,
+                    155,
+                    155,
+                    source_x,
+                    source_y,
+                    source_size,
+                    source_size,
+                    Some(bgra.as_ptr() as *const _),
+                    &info,
+                    DIB_RGB_COLORS,
+                    SRCCOPY,
+                );
+                let _ = Rectangle(hdc, dest_x, dest_y, dest_x + 155, dest_y + 155);
+            }
         });
+        let _ = EndPaint(hwnd, &paint);
     }
 }
 
 fn run_editor(argument: Option<PathBuf>) -> Result<(), String> {
     let mut cleanup = None;
-    let detail = if let Some(path) = argument {
+    let mut media_path = None;
+    if let Some(path) = argument {
         if path.extension().is_some_and(|ext| ext == "toml") {
             let handoff = Handoff::read(&path).map_err(|error| error.to_string())?;
-            let detail = format!(
-                "File diterima dari proses capture:\n{}",
-                handoff.media_path.display()
-            );
+            media_path = Some(handoff.media_path.clone());
             cleanup = Some(HandoffCleanup::new(path, &handoff));
-            detail
         } else {
-            format!("File dibuka:\n{}", path.display())
+            media_path = Some(path);
         }
-    } else {
-        "Belum ada file yang dibuka.".to_string()
+    }
+    let Some(media_path) = media_path else {
+        return Err("Editor membutuhkan file gambar. Ambil screenshot dulu atau buka file dari Recent Captures.".to_string());
     };
-
+    let base = ImageBuffer::load(&media_path).map_err(|error| error.to_string())?;
+    let fallback_base = base.clone();
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Glow,
         viewport: eframe::egui::ViewportBuilder::default()
-            .with_inner_size([960.0, 640.0])
-            .with_min_inner_size([640.0, 420.0]),
+            .with_inner_size([1180.0, 760.0])
+            .with_min_inner_size([760.0, 520.0]),
         ..Default::default()
     };
-    eframe::run_native(
+    let result = eframe::run_native(
         "Luke Capture Editor",
         options,
         Box::new(move |_cc| {
-            Ok(Box::new(EditorApp {
-                title: "Editor Luke Capture".to_string(),
-                detail,
-                _cleanup: cleanup,
-            }))
+            Ok(Box::new(
+                crate::editor_image::windows_ui::ImageEditorApp::new(
+                    base,
+                    Some(media_path),
+                    cleanup,
+                    copy_image_to_clipboard,
+                ),
+            ))
         }),
-    )
-    .map_err(|error| {
-        format!(
-            "Editor tidak dapat dibuka. Kemungkinan driver OpenGL lama gagal diinisialisasi. Screenshot tetap tersimpan dan dapat dibuka dengan aplikasi gambar lain. Detail: {error}"
-        )
-    })
+    );
+    if let Err(error) = result {
+        unsafe {
+            let choice = MessageBoxW(
+                None,
+                w!(
+                    "Editor OpenGL tidak dapat dibuka di driver grafis ini. Screenshot mentah tetap aman.\n\nPilih Yes untuk menyalin screenshot ke clipboard, No untuk menutup."
+                ),
+                w!("Luke Capture - Pemulihan Editor"),
+                MB_YESNO | MB_ICONWARNING,
+            );
+            if choice == IDYES {
+                copy_image_to_clipboard(&fallback_base)?;
+            }
+        }
+        return Err(format!("Editor OpenGL gagal dibuka: {error}"));
+    }
+    Ok(())
 }

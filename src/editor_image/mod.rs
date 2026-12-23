@@ -1,1 +1,1616 @@
-//! Modul ini diisi bertahap sesuai milestone.
+//! Non-destructive screenshot editor model (pure Rust, no platform code).
+//!
+//! Coordinate spaces:
+//! - The document stores the base image size plus an optional crop rectangle
+//!   in base-image pixels.
+//! - Vector objects live in *document space*: the cropped image after flip
+//!   and rotation, before resize scaling and padding. The UI canvas can map
+//!   pointer positions into this space with [`EditorDocument::output_dimensions`]
+//!   and the current scale/padding.
+//! - [`EditorDocument::render`] applies, in order: crop, flip, rotate,
+//!   objects (in insertion order, blur/pixelate included), nearest-neighbour
+//!   resize scale, then padding/frame.
+//!
+//! Every mutation records an undo snapshot (capped), so undo/redo restores
+//! crop, transform, scale, padding, and objects together.
+
+#[cfg(windows)]
+pub mod windows_ui;
+
+use crate::geometry::Rect;
+use crate::image_buffer::ImageBuffer;
+
+const HISTORY_LIMIT: usize = 100;
+
+// ---------------------------------------------------------------------------
+// Basic value types
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Color {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub a: u8,
+}
+
+impl Color {
+    pub const fn rgba(r: u8, g: u8, b: u8, a: u8) -> Self {
+        Self { r, g, b, a }
+    }
+    pub const fn rgb(r: u8, g: u8, b: u8) -> Self {
+        Self::rgba(r, g, b, 255)
+    }
+    pub const BLACK: Self = Self::rgb(0, 0, 0);
+    pub const WHITE: Self = Self::rgb(255, 255, 255);
+    pub const RED: Self = Self::rgb(220, 38, 38);
+    pub const YELLOW: Self = Self::rgb(250, 204, 21);
+    pub const TRANSPARENT: Self = Self::rgba(0, 0, 0, 0);
+
+    pub fn with_alpha(self, a: u8) -> Self {
+        Self { a, ..self }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Point {
+    pub x: f32,
+    pub y: f32,
+}
+
+impl Point {
+    pub const fn new(x: f32, y: f32) -> Self {
+        Self { x, y }
+    }
+}
+
+/// Axis-aligned rectangle in document-space pixels (float for smooth drags).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct RectF {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+impl RectF {
+    pub fn new(x: f32, y: f32, width: f32, height: f32) -> Self {
+        Self {
+            x,
+            y,
+            width,
+            height,
+        }
+        .normalized()
+    }
+
+    pub fn from_corners(a: Point, b: Point) -> Self {
+        Self::new(
+            a.x.min(b.x),
+            a.y.min(b.y),
+            (a.x - b.x).abs(),
+            (a.y - b.y).abs(),
+        )
+    }
+
+    pub fn normalized(self) -> Self {
+        let (x, width) = if self.width < 0.0 {
+            (self.x + self.width, -self.width)
+        } else {
+            (self.x, self.width)
+        };
+        let (y, height) = if self.height < 0.0 {
+            (self.y + self.height, -self.height)
+        } else {
+            (self.y, self.height)
+        };
+        Self {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    pub fn right(self) -> f32 {
+        self.x + self.width
+    }
+    pub fn bottom(self) -> f32 {
+        self.y + self.height
+    }
+    pub fn center(self) -> Point {
+        Point::new(self.x + self.width / 2.0, self.y + self.height / 2.0)
+    }
+    pub fn contains(self, p: Point, tolerance: f32) -> bool {
+        p.x >= self.x - tolerance
+            && p.x <= self.right() + tolerance
+            && p.y >= self.y - tolerance
+            && p.y <= self.bottom() + tolerance
+    }
+    pub fn translated(self, dx: f32, dy: f32) -> Self {
+        Self {
+            x: self.x + dx,
+            y: self.y + dy,
+            ..self
+        }
+    }
+    pub fn expanded(self, amount: f32) -> Self {
+        Self {
+            x: self.x - amount,
+            y: self.y - amount,
+            width: self.width + amount * 2.0,
+            height: self.height + amount * 2.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Rotation {
+    #[default]
+    Deg0,
+    Deg90,
+    Deg180,
+    Deg270,
+}
+
+impl Rotation {
+    pub fn rotated_cw(self) -> Self {
+        match self {
+            Self::Deg0 => Self::Deg90,
+            Self::Deg90 => Self::Deg180,
+            Self::Deg180 => Self::Deg270,
+            Self::Deg270 => Self::Deg0,
+        }
+    }
+    pub fn rotated_ccw(self) -> Self {
+        match self {
+            Self::Deg0 => Self::Deg270,
+            Self::Deg270 => Self::Deg180,
+            Self::Deg180 => Self::Deg90,
+            Self::Deg90 => Self::Deg0,
+        }
+    }
+    pub fn swaps_axes(self) -> bool {
+        matches!(self, Self::Deg90 | Self::Deg270)
+    }
+}
+
+/// Padding around the scaled image, with an optional frame border drawn on
+/// the outer edge of the padded canvas.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Padding {
+    pub top: u32,
+    pub right: u32,
+    pub bottom: u32,
+    pub left: u32,
+    pub background: Color,
+    pub frame_width: u32,
+    pub frame_color: Color,
+}
+
+impl Default for Padding {
+    fn default() -> Self {
+        Self {
+            top: 0,
+            right: 0,
+            bottom: 0,
+            left: 0,
+            background: Color::WHITE,
+            frame_width: 0,
+            frame_color: Color::BLACK,
+        }
+    }
+}
+
+impl Padding {
+    pub fn uniform(amount: u32, background: Color) -> Self {
+        Self {
+            top: amount,
+            right: amount,
+            bottom: amount,
+            left: amount,
+            background,
+            ..Self::default()
+        }
+    }
+    pub fn with_frame(mut self, width: u32, color: Color) -> Self {
+        self.frame_width = width;
+        self.frame_color = color;
+        self
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Vector objects
+// ---------------------------------------------------------------------------
+
+pub type ObjectId = u64;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Shape {
+    Line {
+        from: Point,
+        to: Point,
+    },
+    Arrow {
+        from: Point,
+        to: Point,
+    },
+    Rectangle {
+        rect: RectF,
+        filled: bool,
+    },
+    Ellipse {
+        rect: RectF,
+        filled: bool,
+    },
+    Pen {
+        points: Vec<Point>,
+    },
+    Highlighter {
+        points: Vec<Point>,
+    },
+    Text {
+        position: Point,
+        text: String,
+        font_size: f32,
+        background: Option<Color>,
+    },
+    NumberedStep {
+        center: Point,
+        radius: f32,
+        number: u32,
+    },
+    Blur {
+        rect: RectF,
+        radius: u32,
+    },
+    Pixelate {
+        rect: RectF,
+        block_size: u32,
+    },
+}
+
+impl Shape {
+    pub fn bounds(&self) -> RectF {
+        match self {
+            Shape::Line { from, to } | Shape::Arrow { from, to } => RectF::from_corners(*from, *to),
+            Shape::Rectangle { rect, .. }
+            | Shape::Ellipse { rect, .. }
+            | Shape::Blur { rect, .. }
+            | Shape::Pixelate { rect, .. } => rect.normalized(),
+            Shape::Pen { points } | Shape::Highlighter { points } => points_bounds(points),
+            Shape::Text {
+                position,
+                text,
+                font_size,
+                ..
+            } => {
+                let (w, h) = text_extent(text, *font_size);
+                RectF::new(position.x, position.y, w, h)
+            }
+            Shape::NumberedStep { center, radius, .. } => RectF::new(
+                center.x - radius,
+                center.y - radius,
+                radius * 2.0,
+                radius * 2.0,
+            ),
+        }
+    }
+
+    pub fn translate(&mut self, dx: f32, dy: f32) {
+        fn shift(p: &mut Point, dx: f32, dy: f32) {
+            p.x += dx;
+            p.y += dy;
+        }
+        match self {
+            Shape::Line { from, to } | Shape::Arrow { from, to } => {
+                shift(from, dx, dy);
+                shift(to, dx, dy);
+            }
+            Shape::Rectangle { rect, .. }
+            | Shape::Ellipse { rect, .. }
+            | Shape::Blur { rect, .. }
+            | Shape::Pixelate { rect, .. } => {
+                *rect = rect.translated(dx, dy);
+            }
+            Shape::Pen { points } | Shape::Highlighter { points } => {
+                for p in points {
+                    shift(p, dx, dy);
+                }
+            }
+            Shape::Text { position, .. } => shift(position, dx, dy),
+            Shape::NumberedStep { center, .. } => shift(center, dx, dy),
+        }
+    }
+}
+
+fn points_bounds(points: &[Point]) -> RectF {
+    let mut iter = points.iter();
+    let Some(first) = iter.next() else {
+        return RectF::default();
+    };
+    let (mut min_x, mut min_y, mut max_x, mut max_y) = (first.x, first.y, first.x, first.y);
+    for p in iter {
+        min_x = min_x.min(p.x);
+        min_y = min_y.min(p.y);
+        max_x = max_x.max(p.x);
+        max_y = max_y.max(p.y);
+    }
+    RectF::new(min_x, min_y, max_x - min_x, max_y - min_y)
+}
+
+/// Estimated rendered size of `text` at `font_size` (block-glyph metrics).
+pub fn text_extent(text: &str, font_size: f32) -> (f32, f32) {
+    let scale = (font_size / 7.0).max(1.0);
+    let lines: Vec<&str> = text.lines().collect();
+    let longest = lines.iter().map(|l| l.chars().count()).max().unwrap_or(0);
+    let width = if longest == 0 {
+        0.0
+    } else {
+        (longest as f32 * 4.0 - 1.0) * scale
+    };
+    let height = lines.len().max(1) as f32 * 7.0 * scale;
+    (width, height)
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct EditorObject {
+    pub id: ObjectId,
+    pub shape: Shape,
+    pub color: Color,
+    pub thickness: f32,
+}
+
+impl EditorObject {
+    pub fn bounds(&self) -> RectF {
+        self.shape
+            .bounds()
+            .expanded((self.thickness / 2.0).max(1.0))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Document
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq)]
+struct DocumentState {
+    crop: Option<Rect>,
+    rotation: Rotation,
+    flip_horizontal: bool,
+    flip_vertical: bool,
+    scale: f32,
+    padding: Padding,
+    objects: Vec<EditorObject>,
+    next_id: ObjectId,
+    next_step_number: u32,
+}
+
+impl Default for DocumentState {
+    fn default() -> Self {
+        Self {
+            crop: None,
+            rotation: Rotation::Deg0,
+            flip_horizontal: false,
+            flip_vertical: false,
+            scale: 1.0,
+            padding: Padding::default(),
+            objects: Vec::new(),
+            next_id: 1,
+            next_step_number: 1,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct EditorDocument {
+    base_width: u32,
+    base_height: u32,
+    state: DocumentState,
+    selection: Option<ObjectId>,
+    undo_stack: Vec<DocumentState>,
+    redo_stack: Vec<DocumentState>,
+}
+
+impl EditorDocument {
+    pub fn new(base_width: u32, base_height: u32) -> Self {
+        Self {
+            base_width,
+            base_height,
+            state: DocumentState::default(),
+            selection: None,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+        }
+    }
+
+    pub fn base_dimensions(&self) -> (u32, u32) {
+        (self.base_width, self.base_height)
+    }
+
+    /// Dimensions after crop + rotation (document space, before scale/padding).
+    pub fn document_dimensions(&self) -> (u32, u32) {
+        let (w, h) = match self.state.crop {
+            Some(crop) => (crop.width, crop.height),
+            None => (self.base_width, self.base_height),
+        };
+        if self.state.rotation.swaps_axes() {
+            (h, w)
+        } else {
+            (w, h)
+        }
+    }
+
+    /// Final export dimensions after scale and padding.
+    pub fn output_dimensions(&self) -> (u32, u32) {
+        let (w, h) = self.document_dimensions();
+        let scaled_w = ((w as f32 * self.state.scale).round() as u32).max(1);
+        let scaled_h = ((h as f32 * self.state.scale).round() as u32).max(1);
+        let pad = &self.state.padding;
+        (
+            scaled_w + pad.left + pad.right,
+            scaled_h + pad.top + pad.bottom,
+        )
+    }
+
+    pub fn crop(&self) -> Option<Rect> {
+        self.state.crop
+    }
+    pub fn rotation(&self) -> Rotation {
+        self.state.rotation
+    }
+    pub fn flip_horizontal(&self) -> bool {
+        self.state.flip_horizontal
+    }
+    pub fn flip_vertical(&self) -> bool {
+        self.state.flip_vertical
+    }
+    pub fn scale(&self) -> f32 {
+        self.state.scale
+    }
+    pub fn padding(&self) -> Padding {
+        self.state.padding
+    }
+    pub fn objects(&self) -> &[EditorObject] {
+        &self.state.objects
+    }
+    pub fn selection(&self) -> Option<ObjectId> {
+        self.selection
+    }
+    pub fn selected_object(&self) -> Option<&EditorObject> {
+        let id = self.selection?;
+        self.state.objects.iter().find(|o| o.id == id)
+    }
+    pub fn can_undo(&self) -> bool {
+        !self.undo_stack.is_empty()
+    }
+    pub fn can_redo(&self) -> bool {
+        !self.redo_stack.is_empty()
+    }
+
+    fn record_history(&mut self) {
+        self.undo_stack.push(self.state.clone());
+        if self.undo_stack.len() > HISTORY_LIMIT {
+            self.undo_stack.remove(0);
+        }
+        self.redo_stack.clear();
+    }
+
+    pub fn undo(&mut self) -> bool {
+        let Some(previous) = self.undo_stack.pop() else {
+            return false;
+        };
+        let current = std::mem::replace(&mut self.state, previous);
+        self.redo_stack.push(current);
+        self.prune_selection();
+        true
+    }
+
+    pub fn redo(&mut self) -> bool {
+        let Some(next) = self.redo_stack.pop() else {
+            return false;
+        };
+        let current = std::mem::replace(&mut self.state, next);
+        self.undo_stack.push(current);
+        self.prune_selection();
+        true
+    }
+
+    fn prune_selection(&mut self) {
+        if let Some(id) = self.selection
+            && !self.state.objects.iter().any(|o| o.id == id)
+        {
+            self.selection = None;
+        }
+    }
+
+    // -- Transform mutations -------------------------------------------------
+
+    /// Sets (or clears) the crop rectangle in base-image pixels. The rect is
+    /// clamped to the base image; an empty intersection clears the crop.
+    pub fn set_crop(&mut self, crop: Option<Rect>) {
+        let clamped =
+            crop.and_then(|c| c.intersection(Rect::new(0, 0, self.base_width, self.base_height)));
+        self.record_history();
+        self.state.crop = clamped;
+    }
+
+    pub fn rotate_cw(&mut self) {
+        self.record_history();
+        self.state.rotation = self.state.rotation.rotated_cw();
+    }
+
+    pub fn rotate_ccw(&mut self) {
+        self.record_history();
+        self.state.rotation = self.state.rotation.rotated_ccw();
+    }
+
+    pub fn set_flip(&mut self, horizontal: bool, vertical: bool) {
+        self.record_history();
+        self.state.flip_horizontal = horizontal;
+        self.state.flip_vertical = vertical;
+    }
+
+    pub fn toggle_flip_horizontal(&mut self) {
+        self.record_history();
+        self.state.flip_horizontal = !self.state.flip_horizontal;
+    }
+
+    pub fn toggle_flip_vertical(&mut self) {
+        self.record_history();
+        self.state.flip_vertical = !self.state.flip_vertical;
+    }
+
+    /// Resize scale relative to document space, clamped to 0.05..=8.
+    pub fn set_scale(&mut self, scale: f32) {
+        self.record_history();
+        self.state.scale = scale.clamp(0.05, 8.0);
+    }
+
+    /// Sets the scale so the output width (before padding) matches `width`.
+    pub fn resize_to_width(&mut self, width: u32) {
+        let (doc_w, _) = self.document_dimensions();
+        if doc_w > 0 {
+            self.set_scale(width as f32 / doc_w as f32);
+        }
+    }
+
+    pub fn set_padding(&mut self, padding: Padding) {
+        self.record_history();
+        self.state.padding = padding;
+    }
+
+    // -- Object mutations ----------------------------------------------------
+
+    pub fn add_object(&mut self, shape: Shape, color: Color, thickness: f32) -> ObjectId {
+        self.record_history();
+        let id = self.state.next_id;
+        self.state.next_id += 1;
+        if let Shape::NumberedStep { number, .. } = &shape {
+            self.state.next_step_number = self.state.next_step_number.max(number + 1);
+        }
+        self.state.objects.push(EditorObject {
+            id,
+            shape,
+            color,
+            thickness: thickness.max(0.5),
+        });
+        self.selection = Some(id);
+        id
+    }
+
+    /// Adds a numbered step with the next automatic number (1, 2, 3, ...).
+    pub fn add_numbered_step(&mut self, center: Point, radius: f32, color: Color) -> ObjectId {
+        let number = self.state.next_step_number;
+        self.add_object(
+            Shape::NumberedStep {
+                center,
+                radius: radius.max(6.0),
+                number,
+            },
+            color,
+            2.0,
+        )
+    }
+
+    pub fn select(&mut self, id: Option<ObjectId>) -> bool {
+        match id {
+            None => {
+                self.selection = None;
+                true
+            }
+            Some(id) if self.state.objects.iter().any(|o| o.id == id) => {
+                self.selection = Some(id);
+                true
+            }
+            Some(_) => false,
+        }
+    }
+
+    /// Selects the topmost object whose bounds contain `point`.
+    pub fn select_at(&mut self, point: Point) -> Option<ObjectId> {
+        let hit = self
+            .state
+            .objects
+            .iter()
+            .rev()
+            .find(|o| o.bounds().contains(point, 2.0))
+            .map(|o| o.id);
+        self.selection = hit;
+        hit
+    }
+
+    pub fn delete_selected(&mut self) -> bool {
+        let Some(id) = self.selection else {
+            return false;
+        };
+        self.record_history();
+        self.state.objects.retain(|o| o.id != id);
+        self.selection = None;
+        true
+    }
+
+    pub fn move_selected(&mut self, dx: f32, dy: f32) -> bool {
+        let Some(id) = self.selection else {
+            return false;
+        };
+        self.record_history();
+        if let Some(object) = self.state.objects.iter_mut().find(|o| o.id == id) {
+            object.shape.translate(dx, dy);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn recolor_selected(&mut self, color: Color) -> bool {
+        let Some(id) = self.selection else {
+            return false;
+        };
+        self.record_history();
+        if let Some(object) = self.state.objects.iter_mut().find(|o| o.id == id) {
+            object.color = color;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn set_selected_thickness(&mut self, thickness: f32) -> bool {
+        let Some(id) = self.selection else {
+            return false;
+        };
+        self.record_history();
+        if let Some(object) = self.state.objects.iter_mut().find(|o| o.id == id) {
+            object.thickness = thickness.max(0.5);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn clear_objects(&mut self) {
+        self.record_history();
+        self.state.objects.clear();
+        self.selection = None;
+    }
+
+    // -- Rendering -----------------------------------------------------------
+
+    /// Renders the document over the base image into a new [`ImageBuffer`].
+    pub fn render(&self, base: &ImageBuffer) -> Result<ImageBuffer, EditorError> {
+        self.render_rgba(base.width, base.height, &base.rgba)
+    }
+
+    pub fn render_rgba(
+        &self,
+        base_width: u32,
+        base_height: u32,
+        rgba: &[u8],
+    ) -> Result<ImageBuffer, EditorError> {
+        if base_width != self.base_width || base_height != self.base_height {
+            return Err(EditorError::BaseSizeMismatch {
+                expected: (self.base_width, self.base_height),
+                actual: (base_width, base_height),
+            });
+        }
+        let expected = base_width as usize * base_height as usize * 4;
+        if rgba.len() != expected {
+            return Err(EditorError::InvalidBuffer {
+                expected,
+                actual: rgba.len(),
+            });
+        }
+
+        let crop = self
+            .state
+            .crop
+            .unwrap_or_else(|| Rect::new(0, 0, base_width, base_height));
+        if crop.is_empty() {
+            return Err(EditorError::EmptyCrop);
+        }
+
+        // Crop + flip + rotate into document space.
+        let (doc_w, doc_h) = self.document_dimensions();
+        let mut canvas = Canvas::new(doc_w, doc_h);
+        for dy in 0..doc_h {
+            for dx in 0..doc_w {
+                let (cx, cy) = self.document_to_crop(dx, dy, crop.width, crop.height);
+                let sx = crop.x as u32 + cx;
+                let sy = crop.y as u32 + cy;
+                let idx = (sy as usize * base_width as usize + sx as usize) * 4;
+                canvas.set_pixel(
+                    dx as i32,
+                    dy as i32,
+                    Color::rgba(rgba[idx], rgba[idx + 1], rgba[idx + 2], rgba[idx + 3]),
+                );
+            }
+        }
+
+        for object in &self.state.objects {
+            draw_object(&mut canvas, object);
+        }
+
+        // Resize scale (nearest neighbour keeps screenshot text crisp).
+        let scaled_w = ((doc_w as f32 * self.state.scale).round() as u32).max(1);
+        let scaled_h = ((doc_h as f32 * self.state.scale).round() as u32).max(1);
+        let scaled = if scaled_w == doc_w && scaled_h == doc_h {
+            canvas
+        } else {
+            let mut out = Canvas::new(scaled_w, scaled_h);
+            for y in 0..scaled_h {
+                let sy = (y as u64 * doc_h as u64 / scaled_h as u64) as u32;
+                for x in 0..scaled_w {
+                    let sx = (x as u64 * doc_w as u64 / scaled_w as u64) as u32;
+                    out.set_pixel(x as i32, y as i32, canvas.pixel(sx, sy));
+                }
+            }
+            out
+        };
+
+        // Padding + frame.
+        let pad = self.state.padding;
+        if pad.top + pad.right + pad.bottom + pad.left == 0 && pad.frame_width == 0 {
+            return Ok(ImageBuffer {
+                width: scaled.width,
+                height: scaled.height,
+                rgba: scaled.pixels,
+            });
+        }
+        let out_w = scaled_w + pad.left + pad.right;
+        let out_h = scaled_h + pad.top + pad.bottom;
+        let mut out = Canvas::filled(out_w, out_h, pad.background);
+        for y in 0..scaled_h {
+            for x in 0..scaled_w {
+                out.set_pixel(
+                    (x + pad.left) as i32,
+                    (y + pad.top) as i32,
+                    scaled.pixel(x, y),
+                );
+            }
+        }
+        if pad.frame_width > 0 {
+            let fw = pad.frame_width.min(out_w / 2).min(out_h / 2).max(1);
+            for y in 0..out_h {
+                for x in 0..out_w {
+                    if x < fw || y < fw || x >= out_w - fw || y >= out_h - fw {
+                        out.set_pixel(x as i32, y as i32, pad.frame_color);
+                    }
+                }
+            }
+        }
+        Ok(ImageBuffer {
+            width: out.width,
+            height: out.height,
+            rgba: out.pixels,
+        })
+    }
+
+    /// Maps a document-space pixel back to cropped-image coordinates,
+    /// undoing rotation then flip.
+    fn document_to_crop(&self, dx: u32, dy: u32, crop_w: u32, crop_h: u32) -> (u32, u32) {
+        let (mut x, mut y) = match self.state.rotation {
+            Rotation::Deg0 => (dx, dy),
+            // Document is crop rotated 90° CW: doc(x,y) = crop(y, crop_h-1-x).
+            Rotation::Deg90 => (dy, crop_h - 1 - dx),
+            Rotation::Deg180 => (crop_w - 1 - dx, crop_h - 1 - dy),
+            // Document is crop rotated 270° CW: doc(x,y) = crop(crop_w-1-y, x).
+            Rotation::Deg270 => (crop_w - 1 - dy, dx),
+        };
+        if self.state.flip_horizontal {
+            x = crop_w - 1 - x;
+        }
+        if self.state.flip_vertical {
+            y = crop_h - 1 - y;
+        }
+        (x, y)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EditorError {
+    BaseSizeMismatch {
+        expected: (u32, u32),
+        actual: (u32, u32),
+    },
+    InvalidBuffer {
+        expected: usize,
+        actual: usize,
+    },
+    EmptyCrop,
+}
+
+impl std::fmt::Display for EditorError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::BaseSizeMismatch { expected, actual } => write!(
+                f,
+                "Ukuran gambar dasar tidak cocok: dokumen {}x{}, gambar {}x{}",
+                expected.0, expected.1, actual.0, actual.1
+            ),
+            Self::InvalidBuffer { expected, actual } => {
+                write!(
+                    f,
+                    "Buffer RGBA tidak valid: perlu {expected} byte, diterima {actual} byte"
+                )
+            }
+            Self::EmptyCrop => write!(f, "Area crop kosong"),
+        }
+    }
+}
+
+impl std::error::Error for EditorError {}
+
+// ---------------------------------------------------------------------------
+// Raster canvas
+// ---------------------------------------------------------------------------
+
+struct Canvas {
+    width: u32,
+    height: u32,
+    pixels: Vec<u8>,
+}
+
+impl Canvas {
+    fn new(width: u32, height: u32) -> Self {
+        Self::filled(width, height, Color::TRANSPARENT)
+    }
+
+    fn filled(width: u32, height: u32, color: Color) -> Self {
+        let mut pixels = vec![0u8; width as usize * height as usize * 4];
+        for chunk in pixels.as_chunks_mut::<4>().0 {
+            chunk.copy_from_slice(&[color.r, color.g, color.b, color.a]);
+        }
+        Self {
+            width,
+            height,
+            pixels,
+        }
+    }
+
+    fn pixel(&self, x: u32, y: u32) -> Color {
+        let idx = (y as usize * self.width as usize + x as usize) * 4;
+        Color::rgba(
+            self.pixels[idx],
+            self.pixels[idx + 1],
+            self.pixels[idx + 2],
+            self.pixels[idx + 3],
+        )
+    }
+
+    fn set_pixel(&mut self, x: i32, y: i32, color: Color) {
+        if x < 0 || y < 0 || x >= self.width as i32 || y >= self.height as i32 {
+            return;
+        }
+        let idx = (y as usize * self.width as usize + x as usize) * 4;
+        self.pixels[idx..idx + 4].copy_from_slice(&[color.r, color.g, color.b, color.a]);
+    }
+
+    /// Alpha-over blend of `color` onto the existing pixel.
+    fn blend_pixel(&mut self, x: i32, y: i32, color: Color) {
+        if x < 0 || y < 0 || x >= self.width as i32 || y >= self.height as i32 {
+            return;
+        }
+        if color.a == 255 {
+            self.set_pixel(x, y, color);
+            return;
+        }
+        if color.a == 0 {
+            return;
+        }
+        let dst = self.pixel(x as u32, y as u32);
+        let sa = color.a as u32;
+        let da = dst.a as u32;
+        let out_a = sa + da * (255 - sa) / 255;
+        if out_a == 0 {
+            self.set_pixel(x, y, Color::TRANSPARENT);
+            return;
+        }
+        let mix = |s: u8, d: u8| -> u8 {
+            ((s as u32 * sa + d as u32 * da * (255 - sa) / 255) / out_a) as u8
+        };
+        self.set_pixel(
+            x,
+            y,
+            Color::rgba(
+                mix(color.r, dst.r),
+                mix(color.g, dst.g),
+                mix(color.b, dst.b),
+                out_a as u8,
+            ),
+        );
+    }
+
+    fn fill_rect(&mut self, rect: RectF, color: Color) {
+        let x0 = rect.x.floor() as i32;
+        let y0 = rect.y.floor() as i32;
+        let x1 = rect.right().ceil() as i32;
+        let y1 = rect.bottom().ceil() as i32;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                self.blend_pixel(x, y, color);
+            }
+        }
+    }
+
+    fn stamp(&mut self, center: Point, radius: f32, color: Color) {
+        let r = radius.max(0.5);
+        let x0 = (center.x - r).floor() as i32;
+        let x1 = (center.x + r).ceil() as i32;
+        let y0 = (center.y - r).floor() as i32;
+        let y1 = (center.y + r).ceil() as i32;
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                let dx = x as f32 - center.x;
+                let dy = y as f32 - center.y;
+                if dx * dx + dy * dy <= r * r {
+                    self.blend_pixel(x, y, color);
+                }
+            }
+        }
+    }
+
+    fn draw_line(&mut self, from: Point, to: Point, thickness: f32, color: Color) {
+        let dx = to.x - from.x;
+        let dy = to.y - from.y;
+        let length = (dx * dx + dy * dy).sqrt();
+        let steps = (length * 2.0).ceil().max(1.0) as u32;
+        for i in 0..=steps {
+            let t = i as f32 / steps as f32;
+            self.stamp(
+                Point::new(from.x + dx * t, from.y + dy * t),
+                thickness / 2.0,
+                color,
+            );
+        }
+    }
+
+    fn draw_polyline(&mut self, points: &[Point], thickness: f32, color: Color) {
+        if points.len() == 1 {
+            self.stamp(points[0], thickness / 2.0, color);
+            return;
+        }
+        for pair in points.windows(2) {
+            self.draw_line(pair[0], pair[1], thickness, color);
+        }
+    }
+}
+
+fn draw_object(canvas: &mut Canvas, object: &EditorObject) {
+    let color = object.color;
+    let thickness = object.thickness;
+    match &object.shape {
+        Shape::Line { from, to } => canvas.draw_line(*from, *to, thickness, color),
+        Shape::Arrow { from, to } => {
+            canvas.draw_line(*from, *to, thickness, color);
+            let angle = (to.y - from.y).atan2(to.x - from.x);
+            let head = (thickness * 4.0).clamp(8.0, 48.0);
+            for spread in [2.65f32, -2.65] {
+                let end = Point::new(
+                    to.x + head * (angle + spread).cos(),
+                    to.y + head * (angle + spread).sin(),
+                );
+                canvas.draw_line(*to, end, thickness, color);
+            }
+        }
+        Shape::Rectangle { rect, filled } => {
+            if *filled {
+                canvas.fill_rect(*rect, color);
+            } else {
+                let r = rect.normalized();
+                let corners = [
+                    Point::new(r.x, r.y),
+                    Point::new(r.right(), r.y),
+                    Point::new(r.right(), r.bottom()),
+                    Point::new(r.x, r.bottom()),
+                ];
+                for i in 0..4 {
+                    canvas.draw_line(corners[i], corners[(i + 1) % 4], thickness, color);
+                }
+            }
+        }
+        Shape::Ellipse { rect, filled } => {
+            let r = rect.normalized();
+            let center = r.center();
+            let rx = (r.width / 2.0).max(0.5);
+            let ry = (r.height / 2.0).max(0.5);
+            if *filled {
+                let x0 = r.x.floor() as i32;
+                let x1 = r.right().ceil() as i32;
+                let y0 = r.y.floor() as i32;
+                let y1 = r.bottom().ceil() as i32;
+                for y in y0..=y1 {
+                    for x in x0..=x1 {
+                        let nx = (x as f32 - center.x) / rx;
+                        let ny = (y as f32 - center.y) / ry;
+                        if nx * nx + ny * ny <= 1.0 {
+                            canvas.blend_pixel(x, y, color);
+                        }
+                    }
+                }
+            } else {
+                let circumference = std::f32::consts::PI * (rx + ry);
+                let steps = (circumference * 2.0).ceil().max(16.0) as u32;
+                let mut previous: Option<Point> = None;
+                for i in 0..=steps {
+                    let t = i as f32 / steps as f32 * std::f32::consts::TAU;
+                    let p = Point::new(center.x + rx * t.cos(), center.y + ry * t.sin());
+                    if let Some(prev) = previous {
+                        canvas.draw_line(prev, p, thickness, color);
+                    }
+                    previous = Some(p);
+                }
+            }
+        }
+        Shape::Pen { points } => canvas.draw_polyline(points, thickness, color),
+        Shape::Highlighter { points } => {
+            // Force translucency so underlying text stays readable.
+            let translucent = color.with_alpha(color.a.min(96));
+            canvas.draw_polyline(points, thickness.max(6.0), translucent);
+        }
+        Shape::Text {
+            position,
+            text,
+            font_size,
+            background,
+        } => {
+            if let Some(bg) = background {
+                let (w, h) = text_extent(text, *font_size);
+                let pad = (*font_size * 0.25).max(2.0);
+                canvas.fill_rect(
+                    RectF::new(
+                        position.x - pad,
+                        position.y - pad,
+                        w + pad * 2.0,
+                        h + pad * 2.0,
+                    ),
+                    *bg,
+                );
+            }
+            draw_block_text(canvas, *position, text, *font_size, color);
+        }
+        Shape::NumberedStep {
+            center,
+            radius,
+            number,
+        } => {
+            canvas.stamp(*center, *radius, color);
+            // White ring for contrast on busy screenshots.
+            let ring_steps = 64;
+            let mut previous: Option<Point> = None;
+            for i in 0..=ring_steps {
+                let t = i as f32 / ring_steps as f32 * std::f32::consts::TAU;
+                let p = Point::new(center.x + radius * t.cos(), center.y + radius * t.sin());
+                if let Some(prev) = previous {
+                    canvas.draw_line(prev, p, 2.0, Color::WHITE);
+                }
+                previous = Some(p);
+            }
+            let label = number.to_string();
+            let font_size = (radius * 1.1).max(7.0);
+            let (w, h) = text_extent(&label, font_size);
+            let luminance =
+                0.299 * color.r as f32 + 0.587 * color.g as f32 + 0.114 * color.b as f32;
+            let fg = if luminance > 150.0 {
+                Color::BLACK
+            } else {
+                Color::WHITE
+            };
+            draw_block_text(
+                canvas,
+                Point::new(center.x - w / 2.0, center.y - h / 2.0),
+                &label,
+                font_size,
+                fg,
+            );
+        }
+        Shape::Blur { rect, radius } => blur_region(canvas, *rect, *radius),
+        Shape::Pixelate { rect, block_size } => pixelate_region(canvas, *rect, *block_size),
+    }
+}
+
+fn clamped_region(canvas: &Canvas, rect: RectF) -> Option<(i32, i32, i32, i32)> {
+    let r = rect.normalized();
+    let x0 = (r.x.floor() as i32).clamp(0, canvas.width as i32);
+    let y0 = (r.y.floor() as i32).clamp(0, canvas.height as i32);
+    let x1 = (r.right().ceil() as i32).clamp(0, canvas.width as i32);
+    let y1 = (r.bottom().ceil() as i32).clamp(0, canvas.height as i32);
+    if x1 <= x0 || y1 <= y0 {
+        None
+    } else {
+        Some((x0, y0, x1, y1))
+    }
+}
+
+/// Strong multi-pass box blur over a region (for hiding sensitive data).
+fn blur_region(canvas: &mut Canvas, rect: RectF, radius: u32) {
+    let Some((x0, y0, x1, y1)) = clamped_region(canvas, rect) else {
+        return;
+    };
+    let radius = radius.clamp(1, 64) as i32;
+    // Three passes approximate a gaussian and destroy fine detail.
+    for _ in 0..3 {
+        let source = canvas.pixels.clone();
+        let (cw, ch) = (canvas.width, canvas.height);
+        let sample = |x: i32, y: i32| -> [u32; 4] {
+            let sx = x.clamp(0, cw as i32 - 1) as usize;
+            let sy = y.clamp(0, ch as i32 - 1) as usize;
+            let idx = (sy * cw as usize + sx) * 4;
+            [
+                source[idx] as u32,
+                source[idx + 1] as u32,
+                source[idx + 2] as u32,
+                source[idx + 3] as u32,
+            ]
+        };
+        // Horizontal then vertical would need a second buffer; a direct
+        // (2r+1)^2 kernel is fine for screenshot-sized regions and simpler
+        // to reason about. Cap work by stepping when radius is large.
+        let step = if radius > 16 { 2 } else { 1 };
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let mut sum = [0u32; 4];
+                let mut count = 0u32;
+                let mut ky = -radius;
+                while ky <= radius {
+                    let mut kx = -radius;
+                    while kx <= radius {
+                        let px = sample(x + kx, y + ky);
+                        for c in 0..4 {
+                            sum[c] += px[c];
+                        }
+                        count += 1;
+                        kx += step;
+                    }
+                    ky += step;
+                }
+                canvas.set_pixel(
+                    x,
+                    y,
+                    Color::rgba(
+                        (sum[0] / count) as u8,
+                        (sum[1] / count) as u8,
+                        (sum[2] / count) as u8,
+                        (sum[3] / count) as u8,
+                    ),
+                );
+            }
+        }
+    }
+}
+
+/// Pixelate a region into solid averaged blocks.
+fn pixelate_region(canvas: &mut Canvas, rect: RectF, block_size: u32) {
+    let Some((x0, y0, x1, y1)) = clamped_region(canvas, rect) else {
+        return;
+    };
+    let block = block_size.clamp(2, 128) as i32;
+    let source = canvas.pixels.clone();
+    let mut by = y0;
+    while by < y1 {
+        let mut bx = x0;
+        while bx < x1 {
+            let ex = (bx + block).min(x1);
+            let ey = (by + block).min(y1);
+            let mut sum = [0u32; 4];
+            let mut count = 0u32;
+            for y in by..ey {
+                for x in bx..ex {
+                    let idx = (y as usize * canvas.width as usize + x as usize) * 4;
+                    for c in 0..4 {
+                        sum[c] += source[idx + c] as u32;
+                    }
+                    count += 1;
+                }
+            }
+            let avg = Color::rgba(
+                (sum[0] / count) as u8,
+                (sum[1] / count) as u8,
+                (sum[2] / count) as u8,
+                (sum[3] / count) as u8,
+            );
+            for y in by..ey {
+                for x in bx..ex {
+                    canvas.set_pixel(x, y, avg);
+                }
+            }
+            bx += block;
+        }
+        by += block;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Block-glyph text (3x5). Keeps export dependency-free and LTSC-safe; the
+// egui canvas may preview with a real font while export uses these glyphs.
+// ---------------------------------------------------------------------------
+
+fn draw_block_text(canvas: &mut Canvas, position: Point, text: &str, font_size: f32, color: Color) {
+    let scale = ((font_size / 7.0).round() as i32).max(1);
+    for (line_index, line) in text.lines().enumerate() {
+        let origin_y = position.y.round() as i32 + line_index as i32 * 7 * scale;
+        for (char_index, ch) in line.chars().enumerate() {
+            let glyph = glyph_rows(ch);
+            let origin_x = position.x.round() as i32 + char_index as i32 * 4 * scale;
+            for (row, bits) in glyph.iter().enumerate() {
+                for col in 0..3 {
+                    if bits & (0b100 >> col) != 0 {
+                        for dy in 0..scale {
+                            for dx in 0..scale {
+                                canvas.blend_pixel(
+                                    origin_x + col * scale + dx,
+                                    origin_y + row as i32 * scale + dy,
+                                    color,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// 3x5 glyph rows, bit 2 = left column. Lowercase folds to uppercase;
+/// unknown characters render as a hollow box.
+fn glyph_rows(ch: char) -> [u8; 5] {
+    match ch.to_ascii_uppercase() {
+        'A' => [0b010, 0b101, 0b111, 0b101, 0b101],
+        'B' => [0b110, 0b101, 0b110, 0b101, 0b110],
+        'C' => [0b011, 0b100, 0b100, 0b100, 0b011],
+        'D' => [0b110, 0b101, 0b101, 0b101, 0b110],
+        'E' => [0b111, 0b100, 0b110, 0b100, 0b111],
+        'F' => [0b111, 0b100, 0b110, 0b100, 0b100],
+        'G' => [0b011, 0b100, 0b101, 0b101, 0b011],
+        'H' => [0b101, 0b101, 0b111, 0b101, 0b101],
+        'I' => [0b111, 0b010, 0b010, 0b010, 0b111],
+        'J' => [0b001, 0b001, 0b001, 0b101, 0b010],
+        'K' => [0b101, 0b110, 0b100, 0b110, 0b101],
+        'L' => [0b100, 0b100, 0b100, 0b100, 0b111],
+        'M' => [0b101, 0b111, 0b111, 0b101, 0b101],
+        'N' => [0b101, 0b111, 0b111, 0b111, 0b101],
+        'O' => [0b010, 0b101, 0b101, 0b101, 0b010],
+        'P' => [0b110, 0b101, 0b110, 0b100, 0b100],
+        'Q' => [0b010, 0b101, 0b101, 0b110, 0b011],
+        'R' => [0b110, 0b101, 0b110, 0b101, 0b101],
+        'S' => [0b011, 0b100, 0b010, 0b001, 0b110],
+        'T' => [0b111, 0b010, 0b010, 0b010, 0b010],
+        'U' => [0b101, 0b101, 0b101, 0b101, 0b111],
+        'V' => [0b101, 0b101, 0b101, 0b101, 0b010],
+        'W' => [0b101, 0b101, 0b111, 0b111, 0b101],
+        'X' => [0b101, 0b101, 0b010, 0b101, 0b101],
+        'Y' => [0b101, 0b101, 0b010, 0b010, 0b010],
+        'Z' => [0b111, 0b001, 0b010, 0b100, 0b111],
+        '0' => [0b111, 0b101, 0b101, 0b101, 0b111],
+        '1' => [0b010, 0b110, 0b010, 0b010, 0b111],
+        '2' => [0b110, 0b001, 0b010, 0b100, 0b111],
+        '3' => [0b110, 0b001, 0b010, 0b001, 0b110],
+        '4' => [0b101, 0b101, 0b111, 0b001, 0b001],
+        '5' => [0b111, 0b100, 0b110, 0b001, 0b110],
+        '6' => [0b011, 0b100, 0b110, 0b101, 0b010],
+        '7' => [0b111, 0b001, 0b010, 0b010, 0b010],
+        '8' => [0b010, 0b101, 0b010, 0b101, 0b010],
+        '9' => [0b010, 0b101, 0b011, 0b001, 0b110],
+        ' ' => [0, 0, 0, 0, 0],
+        '.' => [0, 0, 0, 0, 0b010],
+        ',' => [0, 0, 0, 0b010, 0b100],
+        ':' => [0, 0b010, 0, 0b010, 0],
+        ';' => [0, 0b010, 0, 0b010, 0b100],
+        '!' => [0b010, 0b010, 0b010, 0, 0b010],
+        '?' => [0b110, 0b001, 0b010, 0, 0b010],
+        '-' => [0, 0, 0b111, 0, 0],
+        '_' => [0, 0, 0, 0, 0b111],
+        '/' => [0b001, 0b001, 0b010, 0b100, 0b100],
+        '\\' => [0b100, 0b100, 0b010, 0b001, 0b001],
+        '(' => [0b001, 0b010, 0b010, 0b010, 0b001],
+        ')' => [0b100, 0b010, 0b010, 0b010, 0b100],
+        '+' => [0, 0b010, 0b111, 0b010, 0],
+        '=' => [0, 0b111, 0, 0b111, 0],
+        '%' => [0b101, 0b001, 0b010, 0b100, 0b101],
+        '@' => [0b010, 0b101, 0b111, 0b100, 0b011],
+        '#' => [0b101, 0b111, 0b101, 0b111, 0b101],
+        '*' => [0b101, 0b010, 0b101, 0, 0],
+        '\'' => [0b010, 0b010, 0, 0, 0],
+        '"' => [0b101, 0b101, 0, 0, 0],
+        '<' => [0b001, 0b010, 0b100, 0b010, 0b001],
+        '>' => [0b100, 0b010, 0b001, 0b010, 0b100],
+        _ => [0b111, 0b101, 0b101, 0b101, 0b111],
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn solid_base(width: u32, height: u32, color: Color) -> ImageBuffer {
+        let mut rgba = Vec::new();
+        for _ in 0..width * height {
+            rgba.extend_from_slice(&[color.r, color.g, color.b, color.a]);
+        }
+        ImageBuffer::new(width, height, rgba).unwrap()
+    }
+
+    fn pixel(image: &ImageBuffer, x: u32, y: u32) -> Color {
+        let idx = (y as usize * image.width as usize + x as usize) * 4;
+        Color::rgba(
+            image.rgba[idx],
+            image.rgba[idx + 1],
+            image.rgba[idx + 2],
+            image.rgba[idx + 3],
+        )
+    }
+
+    #[test]
+    fn undo_redo_covers_objects_and_transform() {
+        let mut doc = EditorDocument::new(100, 80);
+        let id = doc.add_object(
+            Shape::Rectangle {
+                rect: RectF::new(10.0, 10.0, 20.0, 20.0),
+                filled: false,
+            },
+            Color::RED,
+            3.0,
+        );
+        assert!(doc.move_selected(5.0, 0.0));
+        assert!(doc.recolor_selected(Color::BLACK));
+        doc.rotate_cw();
+        assert_eq!(doc.document_dimensions(), (80, 100));
+
+        assert!(doc.undo()); // rotation
+        assert_eq!(doc.document_dimensions(), (100, 80));
+        assert!(doc.undo()); // recolor
+        assert_eq!(doc.selected_object().unwrap().color, Color::RED);
+        assert!(doc.undo()); // move
+        assert_eq!(doc.objects()[0].shape.bounds().x, 10.0);
+        assert!(doc.undo()); // add
+        assert!(doc.objects().is_empty());
+        assert!(!doc.can_undo());
+
+        assert!(doc.redo());
+        assert_eq!(doc.objects().len(), 1);
+        assert_eq!(doc.objects()[0].id, id);
+        // A fresh mutation clears the redo stack.
+        doc.set_scale(2.0);
+        assert!(!doc.can_redo());
+    }
+
+    #[test]
+    fn crop_flip_rotate_and_padding_dimensions() {
+        let mut doc = EditorDocument::new(100, 60);
+        doc.set_crop(Some(Rect::new(10, 5, 40, 20)));
+        assert_eq!(doc.document_dimensions(), (40, 20));
+        doc.rotate_cw();
+        assert_eq!(doc.document_dimensions(), (20, 40));
+        doc.set_scale(0.5);
+        doc.set_padding(Padding::uniform(4, Color::WHITE).with_frame(2, Color::BLACK));
+        assert_eq!(doc.output_dimensions(), (18, 28));
+
+        let base = solid_base(100, 60, Color::rgb(10, 20, 30));
+        let out = doc.render(&base).unwrap();
+        assert_eq!((out.width, out.height), (18, 28));
+        assert_eq!(pixel(&out, 0, 0), Color::BLACK); // frame
+        assert_eq!(pixel(&out, 9, 14), Color::rgb(10, 20, 30)); // image centre
+    }
+
+    #[test]
+    fn crop_is_clamped_to_base() {
+        let mut doc = EditorDocument::new(50, 50);
+        doc.set_crop(Some(Rect::new(40, 40, 100, 100)));
+        assert_eq!(doc.crop(), Some(Rect::new(40, 40, 10, 10)));
+        doc.set_crop(Some(Rect::new(500, 500, 10, 10)));
+        assert_eq!(doc.crop(), None);
+    }
+
+    #[test]
+    fn rotation_moves_pixels_clockwise() {
+        // 2x1: red, green -> rotated CW becomes 1x2: red on top, green below.
+        let base = ImageBuffer::new(2, 1, vec![255, 0, 0, 255, 0, 255, 0, 255]).unwrap();
+        let mut doc = EditorDocument::new(2, 1);
+        doc.rotate_cw();
+        let out = doc.render(&base).unwrap();
+        assert_eq!((out.width, out.height), (1, 2));
+        assert_eq!(pixel(&out, 0, 0), Color::rgb(255, 0, 0));
+        assert_eq!(pixel(&out, 0, 1), Color::rgb(0, 255, 0));
+
+        let mut flipped = EditorDocument::new(2, 1);
+        flipped.toggle_flip_horizontal();
+        let out = flipped.render(&base).unwrap();
+        assert_eq!(pixel(&out, 0, 0), Color::rgb(0, 255, 0));
+    }
+
+    #[test]
+    fn shapes_render_and_highlighter_stays_translucent() {
+        let base = solid_base(60, 40, Color::WHITE);
+        let mut doc = EditorDocument::new(60, 40);
+        doc.add_object(
+            Shape::Rectangle {
+                rect: RectF::new(5.0, 5.0, 20.0, 10.0),
+                filled: true,
+            },
+            Color::RED,
+            2.0,
+        );
+        doc.add_object(
+            Shape::Highlighter {
+                points: vec![Point::new(5.0, 30.0), Point::new(50.0, 30.0)],
+            },
+            Color::YELLOW,
+            8.0,
+        );
+        doc.add_object(
+            Shape::Arrow {
+                from: Point::new(35.0, 35.0),
+                to: Point::new(55.0, 5.0),
+            },
+            Color::BLACK,
+            2.0,
+        );
+        let out = doc.render(&base).unwrap();
+        assert_eq!(pixel(&out, 15, 10), Color::RED);
+        let highlighted = pixel(&out, 20, 30);
+        assert!(highlighted.r > 240 && highlighted.g > 200 && highlighted.b < 200);
+        assert_ne!(pixel(&out, 55, 5), Color::WHITE); // arrow tip
+    }
+
+    #[test]
+    fn blur_and_pixelate_destroy_detail() {
+        // Checkerboard 16x16.
+        let mut rgba = Vec::new();
+        for y in 0..16 {
+            for x in 0..16 {
+                let v = if (x + y) % 2 == 0 { 0 } else { 255 };
+                rgba.extend_from_slice(&[v, v, v, 255]);
+            }
+        }
+        let base = ImageBuffer::new(16, 16, rgba).unwrap();
+
+        let mut doc = EditorDocument::new(16, 16);
+        doc.add_object(
+            Shape::Pixelate {
+                rect: RectF::new(0.0, 0.0, 16.0, 16.0),
+                block_size: 8,
+            },
+            Color::BLACK,
+            1.0,
+        );
+        let out = doc.render(&base).unwrap();
+        let p = pixel(&out, 0, 0);
+        assert!(p.r > 100 && p.r < 160, "pixelate average, got {p:?}");
+        assert_eq!(pixel(&out, 7, 7), p);
+
+        let mut doc = EditorDocument::new(16, 16);
+        doc.add_object(
+            Shape::Blur {
+                rect: RectF::new(0.0, 0.0, 16.0, 16.0),
+                radius: 4,
+            },
+            Color::BLACK,
+            1.0,
+        );
+        let out = doc.render(&base).unwrap();
+        let p = pixel(&out, 8, 8);
+        assert!(p.r > 90 && p.r < 170, "blur average, got {p:?}");
+    }
+
+    #[test]
+    fn numbered_steps_auto_increment_and_render() {
+        let base = solid_base(80, 40, Color::WHITE);
+        let mut doc = EditorDocument::new(80, 40);
+        doc.add_numbered_step(Point::new(15.0, 20.0), 10.0, Color::RED);
+        doc.add_numbered_step(Point::new(45.0, 20.0), 10.0, Color::RED);
+        let numbers: Vec<u32> = doc
+            .objects()
+            .iter()
+            .map(|o| match o.shape {
+                Shape::NumberedStep { number, .. } => number,
+                _ => 0,
+            })
+            .collect();
+        assert_eq!(numbers, vec![1, 2]);
+        let out = doc.render(&base).unwrap();
+        assert_eq!(pixel(&out, 15, 12), Color::RED); // badge body above digit
+        // Undo removes step 2; adding again reuses number 2.
+        assert!(doc.undo());
+        doc.add_numbered_step(Point::new(65.0, 20.0), 10.0, Color::RED);
+        match doc.objects().last().unwrap().shape {
+            Shape::NumberedStep { number, .. } => assert_eq!(number, 2),
+            _ => panic!("expected numbered step"),
+        }
+    }
+
+    #[test]
+    fn text_renders_with_background() {
+        let base = solid_base(80, 40, Color::WHITE);
+        let mut doc = EditorDocument::new(80, 40);
+        doc.add_object(
+            Shape::Text {
+                position: Point::new(10.0, 10.0),
+                text: "OK 1".to_string(),
+                font_size: 14.0,
+                background: Some(Color::YELLOW),
+            },
+            Color::BLACK,
+            1.0,
+        );
+        let out = doc.render(&base).unwrap();
+        assert_eq!(pixel(&out, 8, 8), Color::YELLOW); // background pad
+        let mut dark = 0;
+        for y in 10..24 {
+            for x in 10..50 {
+                if pixel(&out, x, y) == Color::BLACK {
+                    dark += 1;
+                }
+            }
+        }
+        assert!(dark > 10, "glyph pixels drawn: {dark}");
+    }
+
+    #[test]
+    fn selection_hit_test_and_delete() {
+        let mut doc = EditorDocument::new(100, 100);
+        let first = doc.add_object(
+            Shape::Ellipse {
+                rect: RectF::new(10.0, 10.0, 40.0, 40.0),
+                filled: false,
+            },
+            Color::RED,
+            2.0,
+        );
+        let second = doc.add_object(
+            Shape::Pen {
+                points: vec![Point::new(20.0, 20.0), Point::new(30.0, 30.0)],
+            },
+            Color::BLACK,
+            2.0,
+        );
+        // Topmost (pen) wins inside the overlap.
+        assert_eq!(doc.select_at(Point::new(25.0, 25.0)), Some(second));
+        assert_eq!(doc.select_at(Point::new(90.0, 90.0)), None);
+        assert!(doc.select(Some(first)));
+        assert!(doc.set_selected_thickness(6.0));
+        assert_eq!(doc.selected_object().unwrap().thickness, 6.0);
+        assert!(doc.delete_selected());
+        assert_eq!(doc.objects().len(), 1);
+        assert!(doc.undo());
+        assert_eq!(doc.objects().len(), 2);
+    }
+
+    #[test]
+    fn render_rejects_mismatched_base() {
+        let doc = EditorDocument::new(10, 10);
+        let base = solid_base(8, 8, Color::WHITE);
+        assert!(matches!(
+            doc.render(&base),
+            Err(EditorError::BaseSizeMismatch { .. })
+        ));
+        assert!(matches!(
+            doc.render_rgba(10, 10, &[0u8; 12]),
+            Err(EditorError::InvalidBuffer { .. })
+        ));
+    }
+}
