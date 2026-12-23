@@ -280,6 +280,15 @@ fn run_record_inner() -> Result<(), String> {
         ));
     }
     std::fs::rename(&partial, &final_path).map_err(|error| error.to_string())?;
+    let telemetry = crate::telemetry::Telemetry {
+        width: resolved.width,
+        height: resolved.height,
+        events: Vec::new(),
+    };
+    let _ = std::fs::write(
+        final_path.with_extension("lcmeta.json"),
+        telemetry.to_json(),
+    );
     toast("Rekaman tersimpan", &final_path.display().to_string());
     Ok(())
 }

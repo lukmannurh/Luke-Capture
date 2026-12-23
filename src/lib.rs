@@ -12,3 +12,5 @@ pub mod logging;
 pub mod paths;
 pub mod self_check;
 pub mod utils;
+
+pub mod telemetry;

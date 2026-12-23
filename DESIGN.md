@@ -1,0 +1,2 @@
+# Luke Capture Design
+Calm professional Windows utility. Neutral light/dark, teal accent only for primary action, no gradients/neon/emoji icons. Segoe UI/system font, body 13-14, caption 11-12, title 16-18, tabular timer/dimensions. 4/8px spacing, contrast >=4.5:1, Indonesian UI, keyboard focus visible, tooltips with shortcuts. Compact hub, no empty maximized canvas, no clipped text at 1366x768 or 125/150% DPI.
