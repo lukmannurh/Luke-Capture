@@ -118,6 +118,7 @@ try {
 }
 "MSI_STATUS=$msiStatus" | Out-File -Encoding ascii (Join-Path $Root 'msi-status.txt')
 
+Get-ChildItem $Out -Filter '*.wixpdb' | Remove-Item -Force
 $checksumFile = Join-Path $Out "SHA256SUMS-v$Version.txt"
 $lines = Get-ChildItem $Out -File | Where-Object Name -ne (Split-Path $checksumFile -Leaf) | Sort-Object Name | ForEach-Object {
   "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant())  $($_.Name)"
