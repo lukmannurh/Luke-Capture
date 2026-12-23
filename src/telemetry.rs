@@ -1,4 +1,4 @@
-#![allow(clippy::items_after_test_module)]
+#![allow(clippy::items_after_test_module, clippy::manual_checked_ops)]
 use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct TelemetryEvent {
@@ -82,5 +82,32 @@ impl Telemetry {
             self.height,
             events.join(",")
         )
+    }
+}
+
+pub fn aspect_locked_height(width: u32, ratio_w: u32, ratio_h: u32) -> u32 {
+    if ratio_w == 0 {
+        0
+    } else {
+        width * ratio_h / ratio_w
+    }
+}
+pub fn zoom_scale_at(t_ms: u64, start_ms: u64, end_ms: u64, peak: f64) -> f64 {
+    if t_ms < start_ms || t_ms > end_ms || end_ms <= start_ms {
+        return 1.0;
+    }
+    let phase = (t_ms - start_ms) as f64 / (end_ms - start_ms) as f64;
+    1.0 + (peak - 1.0) * (phase * std::f64::consts::PI).sin()
+}
+#[cfg(test)]
+mod more_tests {
+    use super::*;
+    #[test]
+    fn aspect_16_9() {
+        assert_eq!(aspect_locked_height(1920, 16, 9), 1080);
+    }
+    #[test]
+    fn zoom_peak_mid() {
+        assert!((zoom_scale_at(500, 0, 1000, 2.0) - 2.0).abs() < 0.001);
     }
 }

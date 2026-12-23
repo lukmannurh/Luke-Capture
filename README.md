@@ -1,8 +1,8 @@
 # Luke Capture
 
-## [⬇ Download Luke Capture untuk Windows 10/11 (Installer — Direkomendasikan)](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc2/LukeCapture-v2.0.0-rc2-windows-x64-setup.exe)
+## [⬇ Download Luke Capture untuk Windows 10/11 (Installer — Direkomendasikan)](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc3/LukeCapture-v2.0.0-rc3-windows-x64-setup.exe)
 
-[Versi Portable langsung jalan tanpa install (.exe)](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc2/LukeCapture-v2.0.0-rc2-windows-x64.exe) · [Semua Format Download](https://github.com/lukmannurh/Luke-Capture/releases/tag/v2.0.0-rc2)
+[Versi Portable langsung jalan tanpa install (.exe)](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc3/LukeCapture-v2.0.0-rc3-windows-x64.exe) · [Semua Format Download](https://github.com/lukmannurh/Luke-Capture/releases/tag/v2.0.0-rc3)
 
 ### Cara Install & Pakai (Untuk Pemula)
 1. Klik tombol Download di atas, lalu buka file setup.
@@ -62,14 +62,14 @@ Tanpa FFmpeg, aplikasi tidak mengklaim lossless trim.
 
 MIT. Lihat `LICENSE`.
 
-## Unduh v2.0.0-rc2
+## Unduh v2.0.0-rc3
 
-- [Standalone portable langsung jalan (.exe)](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc2/LukeCapture-v2.0.0-rc2-windows-x64.exe)
-- [Installer Windows per-user tanpa UAC (setup.exe)](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc2/LukeCapture-v2.0.0-rc2-windows-x64-setup.exe)
-- [Portable lengkap (.zip)](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc2/LukeCapture-v2.0.0-rc2-windows-x64.zip)
-- [Portable hemat (.7z)](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc2/LukeCapture-v2.0.0-rc2-windows-x64.7z)
-- [Portable CLI (.tar.gz)](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc2/LukeCapture-v2.0.0-rc2-windows-x64.tar.gz)
-- [Checksum SHA256SUMS](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc2/SHA256SUMS-v2.0.0-rc2.txt)
+- [Standalone portable langsung jalan (.exe)](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc3/LukeCapture-v2.0.0-rc3-windows-x64.exe)
+- [Installer Windows per-user tanpa UAC (setup.exe)](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc3/LukeCapture-v2.0.0-rc3-windows-x64-setup.exe)
+- [Portable lengkap (.zip)](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc3/LukeCapture-v2.0.0-rc3-windows-x64.zip)
+- [Portable hemat (.7z)](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc3/LukeCapture-v2.0.0-rc3-windows-x64.7z)
+- [Portable CLI (.tar.gz)](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc3/LukeCapture-v2.0.0-rc3-windows-x64.tar.gz)
+- [Checksum SHA256SUMS](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc3/SHA256SUMS-v2.0.0-rc3.txt)
 
 Binary belum di-code-sign. Jika SmartScreen menampilkan "Windows protected your PC", klik **More info -> Run anyway**.
 

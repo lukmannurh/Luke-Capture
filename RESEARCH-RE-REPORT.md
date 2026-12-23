@@ -8,3 +8,5 @@ License: GPL/AGPL concept/UX/API compatibility only; MIT/Apache ideas rewritten 
 
 ## Source-tree audit addendum (23 Dec 2026)
 Verified recursive Git trees via GitHub API: OpenScreen 2,724 files (crates/compositor cursor/export/timeline), Vuoom 633 (DESIGN_SYSTEM/MOTION/PERFORMANCE, crates/vuoom-capture/audio/camera), ShareX 3,367 (concept only GPL), velvet-cast 23 (src/recorder.rs), Silq 152 (capture pacer/input_hook/region/session), Recordly 3,265 (concept only AGPL), capptivo 750, screenstudio-unpacked 40 (docs/architecture, verify_export), xcap 136 (WGC/window/monitor examples), Kiri 860, clipy 899, filmcraft 1,719 (engine export/timeline). This is architecture evidence, not a claim every source file was read line by line.
+
+Key source/docs read via GitHub contents API: Vuoom DESIGN_SYSTEM.md, MOTION.md, PERFORMANCE.md; OpenScreen architecture-overview.md; Silq capture/pacer.rs; xcap window_capture.rs. Concepts rewritten, no GPL/AGPL code copied.
