@@ -3589,6 +3589,27 @@ fn editor_inner_size() -> [f32; 2] {
     ]
 }
 
+/// Top-left position keeping the clamped editor fully on screen
+/// (eframe otherwise centers the pre-clamp size and the right edge
+/// can fall off a small screen, found by CI screenshot inspection).
+fn editor_position() -> [f32; 2] {
+    let work = list_monitors()
+        .ok()
+        .and_then(|monitors| {
+            monitors
+                .iter()
+                .find(|monitor| monitor.primary)
+                .or_else(|| monitors.first())
+                .map(|monitor| monitor.work_rect)
+        })
+        .unwrap_or(Rect::new(0, 0, 1280, 720));
+    let [width, height] = editor_inner_size();
+    [
+        work.x as f32 + ((work.width as f32 - width) / 2.0).max(0.0),
+        work.y as f32 + ((work.height as f32 - height) / 2.0).max(0.0),
+    ]
+}
+
 fn run_video_editor(argument: Option<PathBuf>) -> Result<(), String> {
     let Some(path) = argument else {
         return Err("Editor video membutuhkan file MP4. Buka dari Recent Captures.".to_string());
@@ -3598,6 +3619,7 @@ fn run_video_editor(argument: Option<PathBuf>) -> Result<(), String> {
         renderer: eframe::Renderer::Glow,
         viewport: eframe::egui::ViewportBuilder::default()
             .with_inner_size(editor_inner_size())
+            .with_position(editor_position())
             .with_min_inner_size([820.0, 560.0]),
         ..Default::default()
     };
@@ -3639,6 +3661,7 @@ fn run_editor(argument: Option<PathBuf>) -> Result<(), String> {
         renderer: eframe::Renderer::Glow,
         viewport: eframe::egui::ViewportBuilder::default()
             .with_inner_size(editor_inner_size())
+            .with_position(editor_position())
             .with_min_inner_size([760.0, 520.0]),
         ..Default::default()
     };

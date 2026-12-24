@@ -1483,11 +1483,11 @@ fn paint_toolbar(hwnd: HWND) {
                 ToolbarButton::Stop => ("Berhenti".to_string(), None),
                 ToolbarButton::Discard => ("Buang".to_string(), None),
                 ToolbarButton::Microphone => (
-                    format!("Mikrofon {}", if mic_on { "AKTIF" } else { "MATI" }),
+                    format!("Mic {}", if mic_on { "ON" } else { "OFF" }),
                     Some(mic_on),
                 ),
                 ToolbarButton::SystemAudio => (
-                    format!("Suara {}", if system_on { "AKTIF" } else { "MATI" }),
+                    format!("Suara {}", if system_on { "ON" } else { "OFF" }),
                     Some(system_on),
                 ),
                 ToolbarButton::Zoom => ("Zoom".to_string(), None),
@@ -1536,16 +1536,6 @@ fn paint_toolbar(hwnd: HWND) {
             let text_x = rect.left + (rect.right - rect.left - extent.cx) / 2;
             let text_y = rect.top + (rect.bottom - rect.top - extent.cy) / 2 - s(4);
             let _ = TextOutW(hdc, text_x, text_y, &wide);
-            // Struck-through for MATI.
-            if active == Some(false) {
-                let pen = CreatePen(PS_SOLID, s(2).max(1), COLORREF(0x0026_26DC));
-                let old_pen = SelectObject(hdc, pen.into());
-                let mid_y = text_y + extent.cy / 2;
-                let _ = MoveToEx(hdc, text_x - s(2), mid_y, None);
-                let _ = LineTo(hdc, text_x + extent.cx + s(2), mid_y);
-                SelectObject(hdc, old_pen);
-                let _ = DeleteObject(pen.into());
-            }
             // Level bar under Mic/Suara.
             let level = match button {
                 ToolbarButton::Microphone => f32::from_bits(state.mic_peak.load(Ordering::Relaxed)),
