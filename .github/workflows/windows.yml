@@ -379,16 +379,16 @@ jobs:
           $setup = "release-assets/LukeCapture-v$version-windows-x64-setup.exe"
           if (-not (Test-Path $setup)) { throw "Setup tidak terbuat: $setup" }
 
-          # Instal rilis sebelumnya (RC5) dulu, lalu timpa RC ini tanpa
+          # Instal rilis sebelumnya (RC6) dulu, lalu timpa RC ini tanpa
           # uninstall: persis jalur upgrade pengguna + updater senyap.
           $installDir = Join-Path $env:LOCALAPPDATA 'Programs\LukeCapture-CI-Upgrade'
           if (Test-Path $installDir) { Remove-Item $installDir -Recurse -Force }
           New-Item -ItemType Directory -Force incoming | Out-Null
-          gh release download v2.0.0-rc5 --repo lukmannurh/Luke-Capture --pattern 'LukeCapture-v2.0.0-rc5-windows-x64-setup.exe' --dir incoming
-          if ($LASTEXITCODE -ne 0) { throw 'Installer RC5 tidak dapat diunduh untuk uji upgrade' }
-          $oldSetup = 'incoming/LukeCapture-v2.0.0-rc5-windows-x64-setup.exe'
+          gh release download v2.0.0-rc6 --repo lukmannurh/Luke-Capture --pattern 'LukeCapture-v2.0.0-rc6-windows-x64-setup.exe' --dir incoming
+          if ($LASTEXITCODE -ne 0) { throw 'Installer RC6 tidak dapat diunduh untuk uji upgrade' }
+          $oldSetup = 'incoming/LukeCapture-v2.0.0-rc6-windows-x64-setup.exe'
           $process = Start-Process $oldSetup -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',"/DIR=$installDir" -Wait -PassThru
-          if ($process.ExitCode -ne 0) { throw "Install RC5 gagal: $($process.ExitCode)" }
+          if ($process.ExitCode -ne 0) { throw "Install RC6 gagal: $($process.ExitCode)" }
 
           $configMarker = Join-Path $installDir 'config.toml'
           $resultMarker = Join-Path $installDir 'hasil-pengguna.txt'
@@ -410,7 +410,7 @@ jobs:
             $p = Start-Process (Join-Path $installDir 'LukeCapture.exe') -ArgumentList $mode -Wait -PassThru -WindowStyle Hidden
             if ($p.ExitCode -ne 0) { throw "Hasil upgrade $mode gagal: $($p.ExitCode)" }
           }
-          Write-Host "In-place upgrade RC5 -> $version OK: config utuh, 1 entri uninstall, DisplayVersion $displayVersion"
+          Write-Host "In-place upgrade RC6 -> $version OK: config utuh, 1 entri uninstall, DisplayVersion $displayVersion"
 
           # Anti-background: installer tidak boleh membuat Startup Run,
           # Scheduled Task, atau Windows Service.
@@ -554,6 +554,26 @@ jobs:
           Add-Type -AssemblyName System.Drawing
           Add-Type -Namespace Win32 -Name Cursor -MemberDefinition @'
           [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+          [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+          [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+          [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr hWnd, System.Text.StringBuilder lpString, int nMaxCount);
+          [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+          [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
+          [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+          public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+          public static IntPtr FindVisibleWindow(int pid, string title) {
+            IntPtr found = IntPtr.Zero;
+            EnumWindows((hWnd, lParam) => {
+              uint owner; GetWindowThreadProcessId(hWnd, out owner);
+              if (owner == (uint)pid && IsWindowVisible(hWnd)) {
+                var sb = new System.Text.StringBuilder(256);
+                GetWindowText(hWnd, sb, 256);
+                if (sb.ToString() == title) { found = hWnd; return false; }
+              }
+              return true;
+            }, IntPtr.Zero);
+            return found;
+          }
           '@
           function Save-Screenshot([string]$Name) {
             $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
@@ -564,19 +584,27 @@ jobs:
             $graphics.Dispose(); $bitmap.Dispose()
             Write-Host "screenshot screenshots/$Name.png ($($bounds.Width)x$($bounds.Height))"
           }
-          function Write-CiConfig([string]$Theme) {
+          function Write-CiConfig($Shot) {
             $outDir = (Join-Path (Get-Location) 'record-out').Replace('\', '\\')
+            $language = if ($Shot.Language) { $Shot.Language } else { 'id' }
+            $fps = if ($Shot.Fps) { $Shot.Fps } else { 30 }
+            $micVol = if ($Shot.MicVolume) { $Shot.MicVolume } else { 100 }
+            $sysVol = if ($Shot.SystemVolume) { $Shot.SystemVolume } else { 100 }
+            $audio = if ($Shot.Audio) { 'true' } else { 'false' }
             @(
-              "theme = `"$Theme`""
+              "theme = `"$($Shot.Theme)`""
               'check_updates_auto = false'
               'close_to_tray = false'
               'run_at_startup = false'
               'auto_save_screenshots = false'
-              'language = "id"'
+              "language = `"$language`""
               "output_directory = `"$outDir`""
               '[recording]'
-              'system_audio = false'
-              'microphone = false'
+              "system_audio = $audio"
+              "microphone = $audio"
+              "fps = $fps"
+              "microphone_volume_percent = $micVol"
+              "system_volume_percent = $sysVol"
               'countdown_seconds = 0'
             ) | Out-File -Encoding ascii ci-app/config.toml
           }
@@ -593,24 +621,43 @@ jobs:
           $g.FillEllipse([System.Drawing.Brushes]::Orange, 360, 80, 180, 180)
           $g.Dispose(); $bmp.Save($testPng, [System.Drawing.Imaging.ImageFormat]::Png); $bmp.Dispose()
 
+          # Berkas MP4 hasil encode-test CI untuk Layar Review.
+          $reviewMp4 = Join-Path (Get-Location) 'encode-video-audio.mp4'
+          if (-not (Test-Path $reviewMp4)) { throw 'encode-video-audio.mp4 tidak ada untuk screenshot Review' }
           $shots = @(
-            @{ Name = '01-hub-terang';    Theme = 'light'; Args = @('--hub') },
-            @{ Name = '02-hub-gelap';     Theme = 'dark';  Args = @('--hub') },
-            @{ Name = '03-pengaturan';    Theme = 'light'; Args = @('--hub', '--settings') },
-            @{ Name = '04-pre-record';    Theme = 'light'; Args = @('--hub', '--record') },
-            @{ Name = '05-editor';        Theme = 'light'; Args = @('--editor', $testPng) },
-            @{ Name = '06-overlay-loupe'; Theme = 'light'; Args = @('--overlay') },
-            @{ Name = '07-toolbar-rekam'; Theme = 'light'; Args = @('--record', '0', '0', '640', '360') }
+            @{ Name = '01-hub-terang';      Theme = 'light'; Args = @('--hub') },
+            @{ Name = '02-hub-gelap';       Theme = 'dark';  Args = @('--hub') },
+            @{ Name = '03-pengaturan';      Theme = 'light'; Args = @('--hub', '--settings') },
+            @{ Name = '04-pre-record';      Theme = 'light'; Args = @('--hub', '--record'); Fps = 60; MicVolume = 80; SystemVolume = 65; Audio = $true },
+            @{ Name = '05-editor';          Theme = 'light'; Args = @('--editor', $testPng) },
+            @{ Name = '06-overlay-loupe';   Theme = 'light'; Args = @('--overlay') },
+            @{ Name = '07-toolbar-rekam';   Theme = 'light'; Args = @('--record', '0', '0', '640', '360') },
+            @{ Name = '08-hub-maximized';   Theme = 'light'; Args = @('--hub'); Maximize = $true },
+            @{ Name = '09-hub-en';          Theme = 'light'; Args = @('--hub'); Language = 'en' },
+            @{ Name = '10-dialog-review';   Theme = 'light'; Args = @('--review', $reviewMp4) }
           )
           foreach ($shot in $shots) {
             Stop-Luke
-            Write-CiConfig $shot.Theme
+            Write-CiConfig $shot
             $process = Start-Process -FilePath ci-app/LukeCapture.exe -ArgumentList $shot.Args -PassThru
             Start-Sleep -Seconds 4
             if ($shot.Name -eq '06-overlay-loupe') {
               $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
               [Win32.Cursor]::SetCursorPos([int]($bounds.Width / 2), [int]($bounds.Height / 2)) | Out-Null
               Start-Sleep -Seconds 1
+            }
+            if ($shot.Maximize) {
+              # RC7 3.1: Hub maximized (layar runner >= 1366x768)
+              # harus layout terpusat max-width, bukan melar penuh.
+              $hwnd = [IntPtr]::Zero
+              foreach ($proc in @(Get-Process LukeCapture -ErrorAction SilentlyContinue)) {
+                $hwnd = [Win32.Cursor]::FindVisibleWindow($proc.Id, 'Luke Capture')
+                if ($hwnd -ne [IntPtr]::Zero) { break }
+              }
+              if ($hwnd -eq [IntPtr]::Zero) { throw 'Jendela Hub tidak ditemukan untuk maximize' }
+              [Win32.Cursor]::ShowWindow($hwnd, 3) | Out-Null
+              [Win32.Cursor]::SetForegroundWindow($hwnd) | Out-Null
+              Start-Sleep -Seconds 2
             }
             Save-Screenshot $shot.Name
             Stop-Luke

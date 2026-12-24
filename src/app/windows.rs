@@ -297,6 +297,11 @@ fn run_inner(args: &[String]) -> Result<(), String> {
             }
         },
         Some("--video-editor") => run_video_editor(args.get(1).map(PathBuf::from)),
+        Some("--review") => super::record::run_review_file(
+            args.get(1)
+                .map(PathBuf::from)
+                .ok_or_else(|| "--review membutuhkan path berkas MP4".to_string())?,
+        ),
         Some("--list-monitors") => {
             let monitors = list_monitors()?;
             if monitors.is_empty() {

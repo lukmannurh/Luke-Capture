@@ -1,7 +1,7 @@
 //! Build script RC6 (T5): resource Windows digenerate dari versi Cargo
 //! agar tidak pernah basi.
 //! - `VS_FIXEDFILEINFO` FileVersion/ProductVersion + StringFileInfo
-//!   (2.0.0-rc.6 -> 2.0.0.6) lewat file .rc di OUT_DIR.
+//!   (2.0.0-rc.7 -> 2.0.0.7) lewat file .rc di OUT_DIR.
 //! - `assemblyIdentity` manifest disamakan ke versi numerik yang sama
 //!   (sebelumnya tertinggal "0.1.0.0"); isi manifest lain (Per-Monitor
 //!   DPI V2, Common Controls v6) diambil apa adanya dari

@@ -930,6 +930,48 @@ fn record_validation_failure_dialog(partial: &Path, error: &Mp4ValidationError) 
     }
 }
 
+/// Buka ulang Layar Review untuk berkas MP4 yang sudah ada
+/// (`--review <file.mp4>`, RC7 Tahap 5): validasi Source Reader
+/// dijalankan ulang dari berkasnya, jadi ringkasan/thumbnail sama
+/// seperti pasca-Stop. Berkas sumber tidak diubah sampai pengguna
+/// memilih Simpan/Simpan Sebagai/Buang di layar Review.
+pub fn run_review_file(path: PathBuf) -> Result<(), String> {
+    if !path.is_file() {
+        return Err(format!("Berkas rekaman tidak ditemukan: {}", path.display()));
+    }
+    let validation = validate_mp4(&path).map_err(|error| error.to_string())?;
+    let report = Mp4FinalizeReport {
+        validation,
+        encoder_mode: crate::encode::EncoderMode::Software,
+        video_frames_written: 0,
+        dropped_duplicate_video_frames: 0,
+        silence_frames_written: 0,
+        hardware_encoders_found: Vec::new(),
+    };
+    let config = Config::load_or_report(&default_config_path()).config_or_default_in_memory();
+    let output_dir = config.resolved_output_directory();
+    let _ = std::fs::create_dir_all(&output_dir);
+    let stem = path
+        .file_stem()
+        .map(|value| value.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "recording".to_string());
+    let default_path = output_dir.join(format!("{stem}.mp4"));
+    let telemetry = crate::telemetry::Telemetry {
+        width: report.validation.video_width,
+        height: report.validation.video_height,
+        events: Vec::new(),
+    };
+    review_recording(
+        path,
+        default_path,
+        output_dir,
+        load_ui_prefs().ask_save_location,
+        &telemetry,
+        &report,
+    );
+    Ok(())
+}
+
 /// Layar Review pasca-Stop (RC7 Tahap 2, master 3.2): rekaman
 /// berada di temp dan BELUM disimpan permanen. Pengguna memilih
 /// Putar / Edit-Trim / Simpan / Simpan Sebagai / Salin Path /

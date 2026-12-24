@@ -30,6 +30,7 @@ const KNOWN_MODES: &[&str] = &[
     "--record",
     "--record-area",
     "--video-editor",
+    "--review",
     "--list-monitors",
     "--list-windows",
     "--version",
@@ -63,6 +64,11 @@ pub fn validate_cli(args: &[String]) -> Result<(), String> {
             }
             _ => {}
         }
+    }
+    // --review membuka ulang Layar Review untuk satu berkas MP4
+    // (mis. sisa temp pasca-Stop); tanpa path jangan tebak berkas.
+    if mode == "--review" && args.get(1).is_none() {
+        return Err("--review membutuhkan path berkas MP4".to_string());
     }
     if mode == "--hub"
         && let Some(extra) = args.get(1)
@@ -216,5 +222,7 @@ mod tests {
         assert!(validate_cli(&args(&["--window", "0"])).is_ok());
         assert!(validate_cli(&args(&["--hub", "--settings"])).is_ok());
         assert!(validate_cli(&args(&["--check-update", "stable"])).is_ok());
+        assert!(validate_cli(&args(&["--review", "hasil.mp4"])).is_ok());
+        assert!(validate_cli(&args(&["--review"])).is_err());
     }
 }

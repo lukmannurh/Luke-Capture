@@ -1,11 +1,11 @@
 #ifndef AppVersion
-  #define AppVersion "2.0.0-rc6"
+  #define AppVersion "2.0.0-rc7"
 #endif
 ; Versi numerik x.x.x.x untuk VersionInfoVersion (AppVersion boleh
 ; mengandung suffix -rcN). build-release-assets.ps1 menghitungnya:
-; 2.0.0-rc6 -> 2.0.0.6.
+; 2.0.0-rc7 -> 2.0.0.7.
 #ifndef AppVersionNumeric
-  #define AppVersionNumeric "2.0.0.6"
+  #define AppVersionNumeric "2.0.0.7"
 #endif
 #ifndef SourceDir
   #define SourceDir "..\dist"

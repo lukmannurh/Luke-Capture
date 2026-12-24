@@ -6,7 +6,7 @@ on:
       tag:
         description: Release tag
         required: true
-        default: v2.0.0-rc6
+        default: v2.0.0-rc7
       expected_exe_sha256:
         description: Expected LukeCapture.exe SHA-256 (optional)
         required: false
@@ -98,12 +98,15 @@ jobs:
 
           Luke Capture $version - screenshot, perekam layar, editor gambar, dan editor video ringan native Rust untuk Windows 10/11, termasuk Windows 10 LTSC dan laptop lama sekelas Intel Core i3 Gen 2 / RAM 8 GB. Lokal/offline, tanpa telemetri, tanpa Electron/Tauri/WebView2, tanpa auto-download FFmpeg.
 
-          Yang baru di RC6:
-          - **Tidak berjalan di latar belakang secara default.** Tombol X menutup Luke Capture sepenuhnya (0 proses tersisa, terverifikasi CI). Mode tray untuk hotkey global hanya bila Anda mengaktifkan toggle-nya di Pengaturan; opsi "Jalankan saat Windows menyala" juga default mati.
-          - Hub kompak baru, navigasi Kembali/Menu Utama, Pre-Record 2 kolom, toolbar rekam pill rapi, overlay + loupe lebih jelas.
-          - Screenshot tidak lagi auto-simpan ke disk (clipboard/editor dulu; file ditulis saat Simpan), dialog Save As PNG/JPEG/WebP terpisah, nama file seragam.
-          - Perbaikan updater (error 0x80070057), config rusak tidak ditimpa diam-diam (cadangan .bak + dialog), hapus objek editor menyegarkan kanvas, toast hotkey tidak mematikan tray, timer rekam 00:01, drop counter, MP4 lebih aman, bahasa Indonesia/English, hotkey dari config benar-benar dipakai.
-          - Versi MSI dan FileVersion exe mengikuti versi rilis (2.0.0.6).
+          Yang baru di RC7:
+          - **Uninstall sekarang bersih total.** Entri autostart "Jalankan saat Windows menyala" ikut terhapus saat Luke Capture di-uninstall (installer setup maupun MSI), tidak tertinggal di Windows.
+          - **Selesai rekam tidak langsung tersimpan permanen.** Muncul layar Review: lihat pratinjau, Putar, Edit/Trim, Simpan Sebagai ke folder pilihan Anda, Salin Path, atau Buang.
+          - **Jendela bisa di-maximize** (Hub, Pengaturan, Pre-Record, Editor) dengan tampilan tetap rapi terpusat di layar 1366x768 maupun layar besar.
+          - **Volume mikrofon & suara sistem** kini slider 0-150% yang benar-benar diterapkan, tombol -/+ aktif, ada mute. Pilihan FPS 24/30/60 (hingga 90/120 bila layar mendukung) mengikuti kemampuan perangkat: laptop lama diarahkan Hemat 720p 30 FPS, PC modern Performa 1080p 60 FPS + encoder hardware bila tersedia.
+          - **Editor teks langsung di kanvas**: klik titik mana pun, ketik di tempat; Ctrl+Enter selesai, klik dua kali untuk edit ulang.
+          - Tombol Salin memberi umpan balik "Tersalin!", semua tombol punya efek hover/tekan/fokus, bahasa English menyeluruh (Editor, Overlay, Toolbar, status pembaruan), kanal pembaruan stable menampilkan pesan tenang selama belum ada rilis stabil.
+          - Installer menampilkan halaman pilih lokasi instalasi + opsi folder media (Pictures\\Luke Capture atau folder instalasi Captures); uninstall tidak pernah menghapus screenshot/rekaman Anda.
+          - Semua simpan membuka dialog Save As bebas pilih lokasi (default), termasuk selesai rekam dan export editor video.
 
           Jika layar biru SmartScreen muncul: klik **More info -> Run anyway** (file belum di-code-sign).
 
