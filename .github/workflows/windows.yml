@@ -137,9 +137,17 @@ jobs:
             @{ Flag = '--encode-test-video-audio'; File = 'encode-video-audio.mp4'; Audio = $true }
           )
           foreach ($scenario in $scenarios) {
-            $process = Start-Process -FilePath dist/LukeCapture.exe -ArgumentList @($scenario.Flag, $scenario.File) -PassThru -WindowStyle Hidden
+            # Path absolut + tangkap stdout/stderr: exe subsystem GUI tidak
+            # mewarisi konsol, jadi tanpa redirect pesan error hilang.
+            $outPath = Join-Path (Get-Location) $scenario.File
+            $process = Start-Process -FilePath dist/LukeCapture.exe -ArgumentList @($scenario.Flag, $outPath) -PassThru -WindowStyle Hidden -RedirectStandardOutput encode-out.txt -RedirectStandardError encode-err.txt
             if (-not $process.WaitForExit(60000)) { $process.Kill(); throw "Encode test $($scenario.Flag) timeout 60s" }
-            if ($process.ExitCode -ne 0) { throw "Encode test $($scenario.Flag) failed $($process.ExitCode)" }
+            Get-Content encode-out.txt, encode-err.txt -ErrorAction SilentlyContinue | Write-Host
+            if ($process.ExitCode -ne 0) {
+              $appLog = Join-Path $env:APPDATA 'LukeCapture\logs\luke-capture.log'
+              if (Test-Path $appLog) { Write-Host '--- app log (tail) ---'; Get-Content $appLog -Tail 20 | Write-Host }
+              throw "Encode test $($scenario.Flag) failed $($process.ExitCode)"
+            }
             if (-not (Test-Path $scenario.File)) { throw "Encode output missing: $($scenario.File)" }
 
             $probeJson = ffprobe -v error -show_entries stream=codec_type,codec_name,profile,pix_fmt,width,height,sample_rate,channels -show_entries format=duration,size -of json $scenario.File
