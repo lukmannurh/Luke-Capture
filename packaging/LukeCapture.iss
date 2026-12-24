@@ -211,7 +211,7 @@ begin
   if (not WizardSilent) and (MediaPage <> nil) and (MediaPage.SelectedValueIndex = 1) then
     MediaDir := ExpandConstant('{app}\Captures')
   else
-    { {userpictures} tidak ter-expand di runner CI (exception
+    { Konstanta userpictures tidak ter-expand di runner CI (exception
       senyap sebelum config ditulis, terbukti log Tahap 4);
       USERPROFILE\Pictures adalah lokasi FOLDERID_Pictures
       default, dan aplikasi sendiri tetap me-resolve Known
