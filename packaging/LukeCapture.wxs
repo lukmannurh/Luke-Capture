@@ -36,12 +36,23 @@
       <Shortcut Id="StartMenuShortcutFile" Name="Luke Capture" Target="[INSTALLFOLDER]LukeCapture.exe" WorkingDirectory="INSTALLFOLDER" />
       <RemoveFolder Id="RemoveAppProgramMenuFolder" On="uninstall" />
       <RegistryValue Root="HKCU" Key="Software\LukeCapture" Name="installed" Type="integer" Value="1" KeyPath="yes" />
-      <!-- RC7 Tahap 1 (audit RC6 1.1): MSI tidak pernah membuat nilai
-           Run\LukeCapture saat install (anti-background), tetapi wajib
-           mencabutnya saat uninstall bila pengguna pernah mengaktifkan
-           "Jalankan saat Windows menyala" sendiri di Pengaturan.
-           Dibuktikan langkah CI "dummy Run -> uninstall MSI". -->
-      <RemoveRegistryValue Root="HKCU" Key="Software\Microsoft\Windows\CurrentVersion\Run" Name="LukeCapture" Action="removeOnUninstall" />
     </Component>
+    <!-- RC7 Tahap 1 (audit RC6 1.1): MSI tidak pernah membuat nilai
+         Run\LukeCapture saat install (anti-background), tetapi wajib
+         mencabutnya saat uninstall bila pengguna pernah mengaktifkan
+         "Jalankan saat Windows menyala" sendiri di Pengaturan.
+         Catatan: elemen RemoveRegistryValue WiX v4 TIDAK bisa dipakai
+         untuk ini - elemen itu menghapus nilai saat INSTALL (tabel
+         RemoveRegistry; atribut Action gaya WiX v3 ditolak WIX0004,
+         terbukti CI 51532300499), dan tidak ada cara standar MSI
+         menghapus satu nilai saat uninstall tanpa memilikinya.
+         Karena itu dipakai custom action deferred khusus uninstall
+         (bukan major upgrade: UPGRADINGPRODUCTCODE kosong), jalan
+         sebagai pengguna (HKCU benar), Return=ignore karena nilai
+         boleh tidak ada. Dibuktikan CI "dummy Run -> uninstall MSI". -->
+    <CustomAction Id="RemoveRunValueOnUninstall" Directory="INSTALLFOLDER" ExeCommand="[SystemFolder]reg.exe delete &quot;HKCU\Software\Microsoft\Windows\CurrentVersion\Run&quot; /v LukeCapture /f" Execute="deferred" Impersonate="yes" Return="ignore" />
+    <InstallExecuteSequence>
+      <Custom Action="RemoveRunValueOnUninstall" After="InstallInitialize" Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+    </InstallExecuteSequence>
   </Package>
 </Wix>

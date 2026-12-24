@@ -486,7 +486,7 @@ jobs:
           if ($services.Count -gt 0) { throw 'MSI membuat Windows Service' }
           Write-Host 'MSI OK: tanpa Startup Run / Scheduled Task / Service'
           # RC7 Tahap 1 (1.1): dummy Run\LukeCapture WAJIB hilang saat
-          # uninstall MSI lewat RemoveRegistryValue removeOnUninstall.
+          # uninstall MSI lewat custom action deferred khusus uninstall.
           $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
           # Runner segar bisa belum punya kunci Run sama sekali.
           if (-not (Test-Path $runKey)) { New-Item -Path $runKey -Force | Out-Null }
@@ -500,7 +500,7 @@ jobs:
           if ($run -and $run.PSObject.Properties.Name -contains 'LukeCapture') {
             throw "Run\LukeCapture TERTINGGAL setelah uninstall MSI: $($run.LukeCapture)"
           }
-          Write-Host 'Run\LukeCapture hilang setelah uninstall MSI (RemoveRegistryValue terbukti)'
+          Write-Host 'Run\LukeCapture hilang setelah uninstall MSI (custom action uninstall terbukti)'
 
       - name: Screenshot UI wajib inspeksi visual (spec 9)
         shell: pwsh
