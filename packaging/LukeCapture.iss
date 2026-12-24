@@ -196,6 +196,8 @@ var
 begin
   if CurStep <> ssPostInstall then
     Exit;
+  Log('LukeCapture media config: WasUpgrade=' + IntToStr(Ord(WasUpgradeInstall)) +
+    ' Previous=' + PreviousInstallLocation + ' App=' + ExpandConstant('{app}'));
   ConfigPath := ExpandConstant('{app}\config.toml');
   { Upgrade folder yang sama / config yang sudah ada: jangan
     pernah ditimpa. Entri uninstall lama di folder LAIN (mis.
@@ -210,6 +212,7 @@ begin
     MediaDir := ExpandConstant('{app}\Captures')
   else
     MediaDir := ExpandConstant('{userpictures}\Luke Capture');
+  Log('LukeCapture media config: menulis ' + ConfigPath + ' -> ' + MediaDir);
   ForceDirectories(MediaDir);
   EscapedDir := MediaDir;
   StringChangeEx(EscapedDir, '\', '\\', True);

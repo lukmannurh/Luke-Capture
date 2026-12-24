@@ -469,7 +469,9 @@ jobs:
           # lalu media di Captures aman saat uninstall juga.
           $freshDir = Join-Path $env:LOCALAPPDATA 'Programs\LukeCapture-CI-Fresh'
           if (Test-Path $freshDir) { Remove-Item $freshDir -Recurse -Force }
-          $process = Start-Process $setup -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',"/DIR=$freshDir" -Wait -PassThru
+          $process = Start-Process $setup -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',"/DIR=$freshDir",'/LOG=fresh-setup.log' -Wait -PassThru
+          if (Test-Path fresh-setup.log) { Get-Content fresh-setup.log | Select-String 'LukeCapture media|CurStep|ssPostInstall' | ForEach-Object { Write-Host $_ } }
+          Get-ChildItem $freshDir -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "freshDir: $($_.Name)" }
           if ($process.ExitCode -ne 0) { throw "Fresh install gagal: $($process.ExitCode)" }
           $freshConfig = Join-Path $freshDir 'config.toml'
           if (-not (Test-Path $freshConfig)) { throw 'Instalasi baru tidak menulis config.toml awal' }
