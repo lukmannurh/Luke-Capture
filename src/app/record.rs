@@ -1018,7 +1018,11 @@ fn review_recording(
     // Thumbnail frame pertama dari Source Reader yang sama dengan
     // validasi; kegagalan thumbnail tidak menggagalkan Review.
     let thumbnail = crate::editor_video::windows_reader::SourceReader::open(&temp_path)
-        .and_then(|reader| reader.frame_at(std::time::Duration::ZERO))
+        .and_then(|reader| {
+            reader
+                .frame_at(std::time::Duration::ZERO)
+                .or_else(|_| reader.frame_at(std::time::Duration::from_millis(100)))
+        })
         .map(|frame| frame.downscale_max_width(560))
         .map_err(|error| {
             crate::logging::log(&format!(

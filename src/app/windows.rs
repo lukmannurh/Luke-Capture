@@ -2394,7 +2394,7 @@ impl eframe::App for HubApp {
             self.applied_view = Some(self.view);
             let size = match self.view {
                 HubView::Main => [560.0, 440.0],
-                HubView::Record => [760.0, 580.0],
+                HubView::Record => [760.0, 540.0],
                 HubView::Settings => [640.0, 600.0],
             };
             ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(
@@ -2525,7 +2525,11 @@ impl eframe::App for HubApp {
                         ui_text(&self.prefs.language.clone(), "record_screen"),
                         false,
                     );
-                    self.record_view(ui, dark);
+                    // Layar 768: isi Pre-Record bisa digulir, footer
+                    // sticky Kembali/Mulai Rekam selalu terlihat.
+                    eframe::egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| self.record_view(ui, dark));
                 }
                 HubView::Settings => {
                     self.back_header(
@@ -2691,7 +2695,7 @@ fn run_hub(initial_view: HubView) -> Result<(), String> {
     }
     let initial_size = match initial_view {
         HubView::Main => [560.0, 440.0],
-        HubView::Record => [760.0, 580.0],
+        HubView::Record => [760.0, 540.0],
         HubView::Settings => [640.0, 600.0],
     };
     let options = eframe::NativeOptions {

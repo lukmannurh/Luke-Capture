@@ -560,6 +560,17 @@ jobs:
           [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
           [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
           [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+          [DllImport("user32.dll")] public static extern void mouse_event(uint flags, uint dx, uint dy, uint data, IntPtr extra);
+          [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
+          public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
+          public static void ClickAt(int x, int y) {
+            SetCursorPos(x, y);
+            System.Threading.Thread.Sleep(300);
+            mouse_event(0x0002, 0, 0, 0, IntPtr.Zero);
+            System.Threading.Thread.Sleep(120);
+            mouse_event(0x0004, 0, 0, 0, IntPtr.Zero);
+            System.Threading.Thread.Sleep(600);
+          }
           public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
           public static IntPtr FindVisibleWindow(int pid, string title) {
             IntPtr found = IntPtr.Zero;
@@ -634,7 +645,8 @@ jobs:
             @{ Name = '07-toolbar-rekam';   Theme = 'light'; Args = @('--record', '0', '0', '640', '360') },
             @{ Name = '08-hub-maximized';   Theme = 'light'; Args = @('--hub'); Maximize = $true },
             @{ Name = '09-hub-en';          Theme = 'light'; Args = @('--hub'); Language = 'en' },
-            @{ Name = '10-dialog-review';   Theme = 'light'; Args = @('--review', $reviewMp4) }
+            @{ Name = '10-dialog-review';   Theme = 'light'; Args = @('--review', $reviewMp4) },
+            @{ Name = '11-editor-inline-text'; Theme = 'light'; Args = @('--editor', $testPng); InlineText = $true }
           )
           foreach ($shot in $shots) {
             Stop-Luke
@@ -658,6 +670,24 @@ jobs:
               [Win32.Cursor]::ShowWindow($hwnd, 3) | Out-Null
               [Win32.Cursor]::SetForegroundWindow($hwnd) | Out-Null
               Start-Sleep -Seconds 2
+            }
+            if ($shot.InlineText) {
+              # RC7 3.10: klik alat Teks (T) lalu klik kanvas dan
+              # ketik langsung di tempat (inline text editing).
+              $hwnd = [IntPtr]::Zero
+              foreach ($proc in @(Get-Process LukeCapture -ErrorAction SilentlyContinue)) {
+                $hwnd = [Win32.Cursor]::FindVisibleWindow($proc.Id, 'Luke Capture Editor')
+                if ($hwnd -ne [IntPtr]::Zero) { break }
+              }
+              if ($hwnd -eq [IntPtr]::Zero) { throw 'Jendela Editor tidak ditemukan untuk inline text' }
+              [Win32.Cursor]::SetForegroundWindow($hwnd) | Out-Null
+              $rect = New-Object Win32.Cursor+RECT
+              [Win32.Cursor]::GetWindowRect($hwnd, [ref]$rect) | Out-Null
+              Write-Host "Editor rect $($rect.Left),$($rect.Top)-$($rect.Right),$($rect.Bottom)"
+              [Win32.Cursor]::ClickAt($rect.Left + 588, $rect.Top + 64)
+              [Win32.Cursor]::ClickAt($rect.Left + 300, $rect.Top + 300)
+              [System.Windows.Forms.SendKeys]::SendWait('Halo inline')
+              Start-Sleep -Seconds 1
             }
             Save-Screenshot $shot.Name
             Stop-Luke
