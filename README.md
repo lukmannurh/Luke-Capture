@@ -1,8 +1,8 @@
 # Luke Capture
 
-## [⬇ Download Luke Capture untuk Windows 10/11 (Installer — Direkomendasikan)](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc4/LukeCapture-v2.0.0-rc4-windows-x64-setup.exe)
+## [⬇ Download Luke Capture untuk Windows 10/11 (Installer — Direkomendasikan)](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc5/LukeCapture-v2.0.0-rc5-windows-x64-setup.exe)
 
-[Versi Portable langsung jalan tanpa install (.exe)](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc4/LukeCapture-v2.0.0-rc4-windows-x64.exe) · [Semua Format Download](https://github.com/lukmannurh/Luke-Capture/releases/tag/v2.0.0-rc4)
+[Versi Portable langsung jalan tanpa install (.exe)](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc5/LukeCapture-v2.0.0-rc5-windows-x64.exe) · [Semua Format Download](https://github.com/lukmannurh/Luke-Capture/releases/tag/v2.0.0-rc5)
 
 ### Cara Install & Pakai (Untuk Pemula)
 1. Klik tombol Download di atas, lalu buka file setup.
@@ -37,7 +37,14 @@ Lokal/offline. Tanpa telemetri. Tanpa Electron/Tauri/WebView2. Tanpa auto-downlo
 3. Klik kanan ikon tray untuk screenshot, rekam, editor, Recent Captures, atau keluar.
 4. Salin `config.example.toml` menjadi `config.toml` di folder yang sama untuk mengubah folder output, format, hotkey PrintScreen, preset rekam, audio, countdown, dan kursor.
 
-Mode CLI: `--tray`, `--overlay`, `--fullscreen`, `--monitor N`, `--window N`, `--editor file`, `--record`, `--video-editor file.mp4`, `--list-monitors`, `--list-windows`, `--version`, `--self-check`.
+Mode CLI: `--tray`, `--overlay`, `--fullscreen`, `--monitor N`, `--window N`, `--editor file`, `--record`, `--video-editor file.mp4`, `--list-monitors`, `--list-windows`, `--version`, `--self-check`, `--check-update [stable|pre-release]` (hanya memeriksa pembaruan, tidak memasang).
+
+## Pembaruan dan penyimpanan
+
+- Aplikasi dapat memeriksa pembaruan dari GitHub Releases (kanal `stable`/`pre-release`, dapat dimatikan lewat `check_updates_auto = false`). Unduhan hanya dipasang bila SHA-256-nya cocok dengan `SHA256SUMS` rilis; hash tidak cocok berarti berkas dihapus dan tidak dijalankan.
+- Upgrade installer menimpa versi lama di folder yang sama (satu entri di Apps & features, tanpa UAC). `config.toml` dan hasil capture/rekaman tidak ditimpa.
+- Secara default setiap simpan menampilkan dialog Save As (`always_ask_save_location = true`) yang dibuka di folder terakhir (`last_save_folder`); matikan toggle itu untuk simpan langsung. Folder default adalah `%USERPROFILE%\Pictures\Luke Capture`.
+- Tema manual di Settings/config: `theme = "system" | "light" | "dark"`.
 
 ## FFmpeg opsional
 
@@ -62,14 +69,14 @@ Tanpa FFmpeg, aplikasi tidak mengklaim lossless trim.
 
 MIT. Lihat `LICENSE`.
 
-## Unduh v2.0.0-rc4
+## Unduh v2.0.0-rc5
 
-- [Standalone portable langsung jalan (.exe)](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc4/LukeCapture-v2.0.0-rc4-windows-x64.exe)
-- [Installer Windows per-user tanpa UAC (setup.exe)](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc4/LukeCapture-v2.0.0-rc4-windows-x64-setup.exe)
-- [Portable lengkap (.zip)](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc4/LukeCapture-v2.0.0-rc4-windows-x64.zip)
-- [Portable hemat (.7z)](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc4/LukeCapture-v2.0.0-rc4-windows-x64.7z)
-- [Portable CLI (.tar.gz)](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc4/LukeCapture-v2.0.0-rc4-windows-x64.tar.gz)
-- [Checksum SHA256SUMS](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc4/SHA256SUMS-v2.0.0-rc4.txt)
+- [Standalone portable langsung jalan (.exe)](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc5/LukeCapture-v2.0.0-rc5-windows-x64.exe)
+- [Installer Windows per-user tanpa UAC (setup.exe)](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc5/LukeCapture-v2.0.0-rc5-windows-x64-setup.exe)
+- [Portable lengkap (.zip)](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc5/LukeCapture-v2.0.0-rc5-windows-x64.zip)
+- [Portable hemat (.7z)](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc5/LukeCapture-v2.0.0-rc5-windows-x64.7z)
+- [Portable CLI (.tar.gz)](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc5/LukeCapture-v2.0.0-rc5-windows-x64.tar.gz)
+- [Checksum SHA256SUMS](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc5/SHA256SUMS-v2.0.0-rc5.txt)
 
 Binary belum di-code-sign. Jika SmartScreen menampilkan "Windows protected your PC", klik **More info -> Run anyway**.
 

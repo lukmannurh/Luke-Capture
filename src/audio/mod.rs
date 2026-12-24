@@ -278,6 +278,159 @@ pub fn frames_between_hns(start_hns: i64, end_hns: i64, sample_rate: u32) -> usi
     hns_to_frames(end_hns.saturating_sub(start_hns), sample_rate)
 }
 
+/// Batas pengisian silence sekali jalan (10 detik). Gap lebih besar dari
+/// ini dianggap timestamp rusak/pause yang tidak dilaporkan; writer mengisi
+/// sampai batas ini lalu melanjutkan, bukan menulis silence berjam-jam.
+pub const MAX_SILENCE_FILL_FRAMES: usize = TARGET_SAMPLE_RATE as usize * 10;
+
+/// Timestamp kanonis untuk posisi frame audio: `frame * 10.000.000 / 48.000`
+/// integer eksak, tanpa drift. Frame 48.000 tepat 1 detik.
+pub fn canonical_audio_timestamp_hns(total_frames: u64) -> i64 {
+    (total_frames as i128 * HNS_PER_SECOND as i128 / TARGET_SAMPLE_RATE as i128) as i64
+}
+
+/// Durasi eksak sample audio yang mulai di `start_frame`.
+pub fn audio_sample_duration_hns(start_frame: u64, frames: usize) -> i64 {
+    canonical_audio_timestamp_hns(start_frame + frames as u64)
+        - canonical_audio_timestamp_hns(start_frame)
+}
+
+/// Jumlah frame silence yang harus ditulis sebelum sample berikutnya agar
+/// timeline audio sinkron dengan timestamp yang diminta pemanggil.
+/// Timestamp yang mundur/tumpang tindih menghasilkan 0 (sample digeser ke
+/// akhir media yang sudah ditulis, tidak pernah mundur). Gap dibatasi
+/// [`MAX_SILENCE_FILL_FRAMES`].
+pub fn silence_frames_before(supplied_timestamp_hns: i64, written_frames: u64) -> usize {
+    if supplied_timestamp_hns <= 0 {
+        return 0;
+    }
+    // Frame tujuan dari timestamp: pembulatan terdekat.
+    let target_frame = ((supplied_timestamp_hns as i128 * TARGET_SAMPLE_RATE as i128
+        + (HNS_PER_SECOND as i128 / 2))
+        / HNS_PER_SECOND as i128) as u64;
+    target_frame
+        .saturating_sub(written_frames)
+        .min(MAX_SILENCE_FILL_FRAMES as u64) as usize
+}
+
+/// Format sample WASAPI yang benar-benar dapat didecode. Format lain harus
+/// membuat device dianggap tidak tersedia (writer mengisi silence), bukan
+/// menghasilkan stream setengah rusak/sunyi tanpa penjelasan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PcmSampleFormat {
+    IeeeFloat32,
+    Pcm16,
+    Pcm24,
+    Pcm32,
+}
+
+impl PcmSampleFormat {
+    pub fn bytes_per_sample(self) -> usize {
+        match self {
+            Self::IeeeFloat32 | Self::Pcm32 => 4,
+            Self::Pcm16 => 2,
+            Self::Pcm24 => 3,
+        }
+    }
+}
+
+/// Klasifikasi format dari `WAVEFORMATEX`/`WAVEFORMATEXTENSIBLE`.
+///
+/// `format_tag`: 1 = PCM, 3 = IEEE float, 0xFFFE = extensible (tag asli ada
+/// di `subformat_tag`, yaitu `Data1` GUID SubFormat). `container_bits`
+/// adalah `wBitsPerSample`; untuk extensible, `valid_bits` adalah
+/// `wValidBitsPerSample` (mis. 24 bit valid dalam kontainer 32 bit tetap
+/// didecode sebagai PCM32 karena bit valid rata kiri).
+pub fn classify_wasapi_format(
+    format_tag: u16,
+    subformat_tag: Option<u32>,
+    container_bits: u16,
+    valid_bits: u16,
+) -> Option<PcmSampleFormat> {
+    let effective_tag = if format_tag == 0xFFFE {
+        subformat_tag?
+    } else {
+        format_tag as u32
+    };
+    let _ = valid_bits;
+    match (effective_tag, container_bits) {
+        (3, 32) => Some(PcmSampleFormat::IeeeFloat32),
+        (1, 16) => Some(PcmSampleFormat::Pcm16),
+        (1, 24) => Some(PcmSampleFormat::Pcm24),
+        (1, 32) => Some(PcmSampleFormat::Pcm32),
+        _ => None,
+    }
+}
+
+/// Decode byte interleaved WASAPI menjadi f32 -1.0..=1.0 dengan pemeriksaan
+/// batas penuh. Mengembalikan `None` bila `block_align` tidak cukup untuk
+/// semua channel atau buffer terpotong; tidak pernah panic dan tidak pernah
+/// membaca melewati buffer. Nilai float non-finite menjadi 0.
+pub fn decode_pcm_bytes_to_f32(
+    bytes: &[u8],
+    format: PcmSampleFormat,
+    channels: u16,
+    block_align: u16,
+) -> Option<Vec<f32>> {
+    if channels == 0 {
+        return None;
+    }
+    let channels = channels as usize;
+    let sample_bytes = format.bytes_per_sample();
+    let block_align = block_align as usize;
+    if block_align < channels * sample_bytes {
+        return None;
+    }
+    let frames = bytes.len() / block_align;
+    let mut output = Vec::with_capacity(frames * channels);
+    for frame in 0..frames {
+        for channel in 0..channels {
+            let offset = frame * block_align + channel * sample_bytes;
+            let sample_bytes_slice = bytes.get(offset..offset + sample_bytes)?;
+            let value = match format {
+                PcmSampleFormat::IeeeFloat32 => {
+                    clamp_sample(f32::from_le_bytes(sample_bytes_slice.try_into().ok()?))
+                }
+                PcmSampleFormat::Pcm16 => {
+                    i16::from_le_bytes(sample_bytes_slice.try_into().ok()?) as f32 / 32_768.0
+                }
+                PcmSampleFormat::Pcm24 => {
+                    let raw = i32::from_le_bytes([
+                        sample_bytes_slice[0],
+                        sample_bytes_slice[1],
+                        sample_bytes_slice[2],
+                        if sample_bytes_slice[2] & 0x80 != 0 {
+                            0xFF
+                        } else {
+                            0
+                        },
+                    ]);
+                    raw as f32 / 8_388_608.0
+                }
+                PcmSampleFormat::Pcm32 => {
+                    i32::from_le_bytes(sample_bytes_slice.try_into().ok()?) as f32 / 2_147_483_648.0
+                }
+            };
+            output.push(clamp_sample(value));
+        }
+    }
+    Some(output)
+}
+
+/// Hasil baca WASAPI beserta status paket, agar pemanggil/log dapat
+/// membedakan "sunyi" (loopback tanpa suara), diskontinuitas device, dan
+/// benar-benar tidak ada paket. Timeline tetap dijaga pemanggil/writer
+/// dengan silence; status ini tidak mengubah sample.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AudioRead {
+    /// Sample ternormalisasi 48 kHz stereo f32.
+    pub samples: Vec<f32>,
+    pub packets: u32,
+    pub silent_packets: u32,
+    pub discontinuities: u32,
+    pub timestamp_errors: u32,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -352,5 +505,100 @@ mod tests {
         assert_eq!(frames_between_hns(200, 100, 48_000), 0);
         assert_eq!(duration_ms_to_frames(1_000, 48_000), 48_000);
         assert_eq!(frames_to_duration_ms(24_000, 48_000), 500);
+    }
+
+    #[test]
+    fn audio_timeline_canonical_and_silence_fill() {
+        assert_eq!(canonical_audio_timestamp_hns(0), 0);
+        assert_eq!(canonical_audio_timestamp_hns(48_000), HNS_PER_SECOND);
+        assert_eq!(canonical_audio_timestamp_hns(1_600), 333_333);
+        assert_eq!(audio_sample_duration_hns(0, 1_600), 333_333);
+        assert_eq!(audio_sample_duration_hns(1_600, 1_600), 333_333);
+        assert_eq!(audio_sample_duration_hns(3_200, 1_600), 333_334);
+
+        // Belum ada audio, sample diminta di 0,5 detik: isi 24.000 silence.
+        assert_eq!(silence_frames_before(HNS_PER_SECOND / 2, 0), 24_000);
+        // Tepat di akhir media: tidak ada silence.
+        assert_eq!(silence_frames_before(HNS_PER_SECOND, 48_000), 0);
+        // Timestamp mundur: tidak ada silence, sample digeser maju.
+        assert_eq!(silence_frames_before(0, 48_000), 0);
+        assert_eq!(silence_frames_before(-5, 0), 0);
+        // Gap absurd dibatasi 10 detik.
+        assert_eq!(
+            silence_frames_before(HNS_PER_SECOND * 3600, 0),
+            MAX_SILENCE_FILL_FRAMES
+        );
+    }
+
+    #[test]
+    fn wasapi_format_classification() {
+        assert_eq!(
+            classify_wasapi_format(3, None, 32, 32),
+            Some(PcmSampleFormat::IeeeFloat32)
+        );
+        assert_eq!(
+            classify_wasapi_format(1, None, 16, 16),
+            Some(PcmSampleFormat::Pcm16)
+        );
+        assert_eq!(
+            classify_wasapi_format(0xFFFE, Some(1), 24, 24),
+            Some(PcmSampleFormat::Pcm24)
+        );
+        // 24 bit valid dalam kontainer 32 bit: decode sebagai PCM32.
+        assert_eq!(
+            classify_wasapi_format(0xFFFE, Some(1), 32, 24),
+            Some(PcmSampleFormat::Pcm32)
+        );
+        assert_eq!(
+            classify_wasapi_format(0xFFFE, Some(3), 32, 32),
+            Some(PcmSampleFormat::IeeeFloat32)
+        );
+        // Format terkompresi/tidak dikenal: device dianggap tidak tersedia.
+        assert_eq!(classify_wasapi_format(0xFFFE, None, 32, 32), None);
+        assert_eq!(classify_wasapi_format(6, None, 8, 8), None);
+        assert_eq!(classify_wasapi_format(1, None, 8, 8), None);
+    }
+
+    #[test]
+    fn pcm_byte_decode_all_formats_bounds_checked() {
+        let pcm16 =
+            decode_pcm_bytes_to_f32(&[0x00, 0x40, 0x00, 0xC0], PcmSampleFormat::Pcm16, 2, 4)
+                .unwrap();
+        assert_eq!(pcm16, vec![0.5, -0.5]);
+
+        let pcm24 = decode_pcm_bytes_to_f32(
+            &[0xFF, 0xFF, 0x7F, 0x00, 0x00, 0x80],
+            PcmSampleFormat::Pcm24,
+            2,
+            6,
+        )
+        .unwrap();
+        assert!(pcm24[0] > 0.999);
+        assert_eq!(pcm24[1], -1.0);
+
+        let mut float_bytes = Vec::new();
+        float_bytes.extend_from_slice(&0.25f32.to_le_bytes());
+        float_bytes.extend_from_slice(&f32::NAN.to_le_bytes());
+        let floats =
+            decode_pcm_bytes_to_f32(&float_bytes, PcmSampleFormat::IeeeFloat32, 2, 8).unwrap();
+        assert_eq!(floats, vec![0.25, 0.0]);
+
+        let mut pcm32_bytes = Vec::new();
+        pcm32_bytes.extend_from_slice(&i32::MAX.to_le_bytes());
+        pcm32_bytes.extend_from_slice(&i32::MIN.to_le_bytes());
+        let pcm32 = decode_pcm_bytes_to_f32(&pcm32_bytes, PcmSampleFormat::Pcm32, 2, 8).unwrap();
+        assert!(pcm32[0] > 0.999);
+        assert_eq!(pcm32[1], -1.0);
+
+        // Block align terlalu kecil / channel nol: None, bukan panic.
+        assert!(decode_pcm_bytes_to_f32(&[0; 4], PcmSampleFormat::Pcm16, 2, 2).is_none());
+        assert!(decode_pcm_bytes_to_f32(&[0; 4], PcmSampleFormat::Pcm16, 0, 4).is_none());
+        // Frame terpotong diabaikan, frame utuh tetap didecode.
+        assert_eq!(
+            decode_pcm_bytes_to_f32(&[0, 0, 0], PcmSampleFormat::Pcm16, 1, 2)
+                .unwrap()
+                .len(),
+            1
+        );
     }
 }

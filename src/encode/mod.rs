@@ -1044,38 +1044,823 @@ mod tests {
     }
 }
 
-pub fn rgba_to_nv12(rgba: &[u8], width: u32, height: u32) -> Vec<u8> {
-    let width = width as usize;
-    let height = height as usize;
-    let mut out = vec![0u8; width * height * 3 / 2];
-    for y in 0..height {
-        for x in 0..width {
-            let i = (y * width + x) * 4;
-            let (r, g, b) = (rgba[i] as f32, rgba[i + 1] as f32, rgba[i + 2] as f32);
-            out[y * width + x] = (16.0 + 0.257 * r + 0.504 * g + 0.098 * b).clamp(0.0, 255.0) as u8;
+// ---------------------------------------------------------------------------
+// Logika murni pipeline rekam MP4 (rc5).
+//
+// Bagian ini tidak menyentuh COM/Media Foundation sama sekali: normalisasi
+// dimensi/fps/bitrate, timeline video 100 ns yang monotonik, konversi
+// BGRA/RGBA -> NV12 integer BT.709 limited-range tanpa alokasi ulang, cache
+// frame idle, dan tipe hasil validasi. Lapisan Windows
+// (`encode::windows::Mp4Writer`) memakai aturan yang sama persis, sehingga
+// perilaku timestamp/dimensi dapat diuji unit di Linux.
+// ---------------------------------------------------------------------------
+
+use std::sync::Arc;
+
+/// Satuan timestamp Media Foundation: 100 nanodetik.
+pub const HNS_PER_SECOND: i64 = 10_000_000;
+
+/// Dimensi encoder H.264 yang sudah aman: genap, minimal 2, stride NV12
+/// rapat sama dengan lebar (baris pertama adalah baris atas).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EncoderDimensions {
+    pub width: u32,
+    pub height: u32,
+    /// `MF_MT_DEFAULT_STRIDE` untuk input NV12. Selalu positif (top-down)
+    /// dan sama dengan `width`, jadi buffer NV12 rapat tanpa padding.
+    pub stride: u32,
+}
+
+impl EncoderDimensions {
+    /// Panjang buffer NV12 rapat: bidang Y `width*height` + bidang UV
+    /// interleaved `width*height/2`.
+    pub fn nv12_len(self) -> usize {
+        self.width as usize * self.height as usize * 3 / 2
+    }
+
+    /// Offset bidang UV di dalam buffer NV12 rapat.
+    pub fn uv_offset(self) -> usize {
+        self.width as usize * self.height as usize
+    }
+}
+
+/// Membulatkan dimensi ke bawah menjadi genap (syarat NV12 4:2:0/H.264).
+/// Mengembalikan `None` bila sumber lebih kecil dari 2x2 atau lebih besar
+/// dari batas wajar encoder (4096x2160); pemanggil wajib gagal terang,
+/// bukan menulis stream setengah rusak.
+pub fn normalize_encoder_dimensions(width: u32, height: u32) -> Option<EncoderDimensions> {
+    if width < 2 || height < 2 || width > 4096 || height > 2160 {
+        return None;
+    }
+    let width = width & !1;
+    let height = height & !1;
+    Some(EncoderDimensions {
+        width,
+        height,
+        stride: width,
+    })
+}
+
+/// FPS rekam yang didukung pipeline i3 lama: hanya 24/1 atau 30/1.
+/// Permintaan di atas 30 (mis. preset Tajam 60) diturunkan ke 30 dan frame
+/// berlebih dibuang oleh [`VideoTimeline`] berdasarkan timestamp, sehingga
+/// durasi dan sinkron audio tetap benar, bukan melambat dua kali.
+pub fn normalize_record_fps(requested_fps: u32) -> u32 {
+    if requested_fps <= 24 { 24 } else { 30 }
+}
+
+/// Bitrate video wajar: 0 berarti estimasi 0,08 bit/piksel/frame; nilai
+/// eksplisit dijepit ke 300 kbit/s..=20 Mbit/s agar `MF_MT_AVG_BITRATE`
+/// tidak pernah nol/absurd (encoder MF menolak bitrate nol).
+pub fn normalize_video_bitrate_bps(
+    requested_bps: u32,
+    dimensions: EncoderDimensions,
+    fps: u32,
+) -> u32 {
+    let estimate =
+        (dimensions.width as u64 * dimensions.height as u64 * fps.max(1) as u64 * 8 / 100) as u32;
+    let chosen = if requested_bps == 0 {
+        estimate
+    } else {
+        requested_bps
+    };
+    chosen.clamp(300_000, 20_000_000)
+}
+
+/// Bitrate AAC yang benar-benar diterima encoder AAC Microsoft untuk
+/// 48 kHz stereo: 96/128/160/192 kbit/s (12.000/16.000/20.000/24.000
+/// byte/detik). Nilai lain dibulatkan ke yang terdekat; `None` atau
+/// `Some(0)` berarti tanpa stream audio sama sekali (bersih, bukan stream
+/// audio kosong yang setengah rusak).
+pub fn normalize_aac_bitrate_bps(requested_bps: Option<u32>) -> Option<u32> {
+    let requested = requested_bps.filter(|bps| *bps > 0)?;
+    const SUPPORTED: [u32; 4] = [96_000, 128_000, 160_000, 192_000];
+    SUPPORTED
+        .into_iter()
+        .min_by_key(|bps| bps.abs_diff(requested))
+}
+
+/// Format HRESULT sebagai `0x80004005` untuk pesan error/dialog UI.
+pub fn format_hresult(code: i32) -> String {
+    format!("0x{:08X}", code as u32)
+}
+
+/// Slot frame untuk timestamp: pembulatan ke slot fps terdekat.
+/// Timestamp negatif dijepit ke slot 0.
+pub fn video_slot_for_timestamp(timestamp_hns: i64, fps: u32) -> u64 {
+    let fps = fps.max(1) as i128;
+    let timestamp = timestamp_hns.max(0) as i128;
+    ((timestamp * fps + (HNS_PER_SECOND as i128 / 2)) / HNS_PER_SECOND as i128) as u64
+}
+
+/// Timestamp kanonis awal slot: `slot * 10.000.000 / fps` (integer eksak,
+/// tanpa drift floating point). Untuk 30 fps: 0, 333.333, 666.666,
+/// 1.000.000, ... sehingga durasi bergantian 333.333/333.334 dan total
+/// satu detik tepat 10.000.000.
+pub fn video_timestamp_for_slot(slot: u64, fps: u32) -> i64 {
+    (slot as i128 * HNS_PER_SECOND as i128 / fps.max(1) as i128) as i64
+}
+
+/// Durasi eksak satu slot: selisih timestamp kanonis slot berikutnya.
+pub fn video_duration_for_slot(slot: u64, fps: u32) -> i64 {
+    video_timestamp_for_slot(slot + 1, fps) - video_timestamp_for_slot(slot, fps)
+}
+
+/// Hasil penugasan timestamp satu frame video.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VideoAssignment {
+    pub slot: u64,
+    pub timestamp_hns: i64,
+    pub duration_hns: i64,
+    /// Slot kosong sebelum frame ini (desktop idle / frame terbuang).
+    /// Pemanggil boleh mengisi ulang frame NV12 terakhir untuk slot ini.
+    pub gap_slots: u64,
+}
+
+/// Timeline video monotonik. Frame yang jatuh ke slot yang sama atau lebih
+/// awal dari frame sebelumnya (capture lebih cepat dari fps encoder, atau
+/// timestamp mundur) dibuang dengan `None`, tidak pernah ditulis dengan
+/// timestamp duplikat/mundur yang membuat MP4 tidak dapat diputar.
+#[derive(Debug, Clone)]
+pub struct VideoTimeline {
+    fps: u32,
+    last_slot: Option<u64>,
+    dropped_duplicates: u64,
+}
+
+impl VideoTimeline {
+    pub fn new(fps: u32) -> Self {
+        Self {
+            fps: normalize_record_fps(fps),
+            last_slot: None,
+            dropped_duplicates: 0,
         }
     }
-    let uv_offset = width * height;
+
+    pub fn fps(&self) -> u32 {
+        self.fps
+    }
+
+    pub fn dropped_duplicates(&self) -> u64 {
+        self.dropped_duplicates
+    }
+
+    pub fn last_slot(&self) -> Option<u64> {
+        self.last_slot
+    }
+
+    /// Akhir media video (timestamp + durasi frame terakhir), 0 bila kosong.
+    pub fn end_hns(&self) -> i64 {
+        self.last_slot
+            .map(|slot| video_timestamp_for_slot(slot + 1, self.fps))
+            .unwrap_or(0)
+    }
+
+    /// Menghitung penugasan tanpa mengubah state. Panggil
+    /// [`Self::commit`] hanya setelah `WriteSample` benar-benar sukses,
+    /// agar retry fallback software memakai slot yang sama.
+    pub fn plan(&self, timestamp_hns: i64) -> Option<VideoAssignment> {
+        let slot = video_slot_for_timestamp(timestamp_hns, self.fps);
+        if let Some(last) = self.last_slot
+            && slot <= last
+        {
+            return None;
+        }
+        let gap_slots = self
+            .last_slot
+            .map(|last| slot.saturating_sub(last + 1))
+            .unwrap_or(0);
+        Some(VideoAssignment {
+            slot,
+            timestamp_hns: video_timestamp_for_slot(slot, self.fps),
+            duration_hns: video_duration_for_slot(slot, self.fps),
+            gap_slots,
+        })
+    }
+
+    pub fn commit(&mut self, assignment: VideoAssignment) {
+        self.last_slot = Some(assignment.slot);
+    }
+
+    /// `plan` + `commit` sekaligus; frame duplikat dihitung sebagai drop.
+    pub fn assign(&mut self, timestamp_hns: i64) -> Option<VideoAssignment> {
+        match self.plan(timestamp_hns) {
+            Some(assignment) => {
+                self.commit(assignment);
+                Some(assignment)
+            }
+            None => {
+                self.dropped_duplicates = self.dropped_duplicates.saturating_add(1);
+                None
+            }
+        }
+    }
+
+    pub fn note_dropped_duplicate(&mut self) {
+        self.dropped_duplicates = self.dropped_duplicates.saturating_add(1);
+    }
+}
+
+/// Konversi satu piksel ke Y BT.709 limited-range (16..=235), integer
+/// fixed-point agar murah di i3 Gen2 (tanpa float per piksel).
+#[inline]
+fn bt709_y(r: u32, g: u32, b: u32) -> u8 {
+    ((47 * r + 157 * g + 16 * b + 128) >> 8) as u8 + 16
+}
+
+/// Konversi rata-rata 2x2 piksel ke pasangan UV BT.709 limited-range.
+#[inline]
+fn bt709_uv(r: u32, g: u32, b: u32) -> (u8, u8) {
+    // r/g/b adalah rata-rata 0..=255 dari blok 2x2.
+    let cb = 128 + ((-26 * r as i32 - 86 * g as i32 + 112 * b as i32 + 128) >> 8);
+    let cr = 128 + ((112 * r as i32 - 102 * g as i32 - 10 * b as i32 + 128) >> 8);
+    (cb.clamp(16, 240) as u8, cr.clamp(16, 240) as u8)
+}
+
+/// Inti konversi BGRA/RGBA (stride sumber eksplisit) ke NV12 rapat yang
+/// sudah dialokasikan pemanggil. `red_offset` 2 untuk BGRA, 0 untuk RGBA.
+/// Mengembalikan `false` tanpa menulis apa pun bila buffer tidak cukup.
+fn convert_to_nv12_into(
+    source: &[u8],
+    source_stride: usize,
+    dimensions: EncoderDimensions,
+    red_offset: usize,
+    out: &mut [u8],
+) -> bool {
+    let width = dimensions.width as usize;
+    let height = dimensions.height as usize;
+    if source_stride < width * 4
+        || source.len() < source_stride * (height - 1) + width * 4
+        || out.len() < dimensions.nv12_len()
+    {
+        return false;
+    }
+    let blue_offset = 2 - red_offset;
+    // Bidang Y.
+    for y in 0..height {
+        let row = &source[y * source_stride..y * source_stride + width * 4];
+        let y_row = &mut out[y * width..(y + 1) * width];
+        for (x, pixel) in row.as_chunks::<4>().0.iter().enumerate() {
+            y_row[x] = bt709_y(
+                pixel[red_offset] as u32,
+                pixel[1] as u32,
+                pixel[blue_offset] as u32,
+            );
+        }
+    }
+    // Bidang UV interleaved, chroma dirata-rata dari blok 2x2.
+    let uv_offset = dimensions.uv_offset();
     for y in (0..height).step_by(2) {
+        let row_a = &source[y * source_stride..y * source_stride + width * 4];
+        let row_b = &source[(y + 1) * source_stride..(y + 1) * source_stride + width * 4];
+        let uv_row_start = uv_offset + (y / 2) * width;
         for x in (0..width).step_by(2) {
-            let i = (y * width + x) * 4;
-            let (r, g, b) = (rgba[i] as f32, rgba[i + 1] as f32, rgba[i + 2] as f32);
-            let uv = uv_offset + (y / 2) * width + x;
-            out[uv] = (128.0 - 0.148 * r - 0.291 * g + 0.439 * b).clamp(0.0, 255.0) as u8;
-            out[uv + 1] = (128.0 + 0.439 * r - 0.368 * g - 0.071 * b).clamp(0.0, 255.0) as u8;
+            let mut sum = [0u32; 3];
+            for row in [row_a, row_b] {
+                for dx in [0usize, 4] {
+                    let pixel = &row[x * 4 + dx..x * 4 + dx + 4];
+                    sum[0] += pixel[red_offset] as u32;
+                    sum[1] += pixel[1] as u32;
+                    sum[2] += pixel[blue_offset] as u32;
+                }
+            }
+            let (cb, cr) = bt709_uv(sum[0] / 4, sum[1] / 4, sum[2] / 4);
+            out[uv_row_start + x] = cb;
+            out[uv_row_start + x + 1] = cr;
+        }
+    }
+    true
+}
+
+/// BGRA top-down (format native DXGI/WGC/GDI) langsung ke NV12 tanpa
+/// perantara RGBA: satu-satunya copy adalah baca tekstur staging, lalu
+/// konversi ini menulis langsung ke buffer NV12 milik pemanggil yang
+/// dipakai ulang antar-frame. Dimensi ganjil dibulatkan ke bawah genap.
+pub fn bgra_to_nv12_into(
+    bgra: &[u8],
+    source_stride: usize,
+    width: u32,
+    height: u32,
+    out: &mut Vec<u8>,
+) -> bool {
+    let Some(dimensions) = normalize_encoder_dimensions(width, height) else {
+        return false;
+    };
+    out.resize(dimensions.nv12_len(), 0);
+    convert_to_nv12_into(bgra, source_stride, dimensions, 2, out)
+}
+
+/// RGBA top-down rapat ke NV12 di buffer pemanggil yang dipakai ulang.
+pub fn rgba_to_nv12_into(rgba: &[u8], width: u32, height: u32, out: &mut Vec<u8>) -> bool {
+    let Some(dimensions) = normalize_encoder_dimensions(width, height) else {
+        return false;
+    };
+    out.resize(dimensions.nv12_len(), 0);
+    convert_to_nv12_into(rgba, dimensions.width as usize * 4, dimensions, 0, out)
+}
+
+/// Skala BGRA nearest-neighbour ke dimensi encoder di buffer pemanggil
+/// yang dipakai ulang. Dipakai thread rekam bila dimensi capture (mis.
+/// layar 1920x1080) berbeda dari dimensi encoder preset (mis. Hemat
+/// 1280x720); sesudahnya buffer hasil langsung masuk
+/// [`Nv12FrameCache::convert_bgra`]. Mengembalikan `false` tanpa menulis
+/// hasil valid bila dimensi/stride/buffer sumber tidak masuk akal.
+pub fn scale_bgra_nearest_into(
+    source: &[u8],
+    source_stride: usize,
+    source_width: u32,
+    source_height: u32,
+    target_width: u32,
+    target_height: u32,
+    out: &mut Vec<u8>,
+) -> bool {
+    if source_width == 0 || source_height == 0 || target_width == 0 || target_height == 0 {
+        return false;
+    }
+    let source_width = source_width as usize;
+    let source_height = source_height as usize;
+    let target_width = target_width as usize;
+    let target_height = target_height as usize;
+    if source_stride < source_width * 4
+        || source.len() < source_stride * (source_height - 1) + source_width * 4
+    {
+        return false;
+    }
+    out.resize(target_width * target_height * 4, 0);
+    for y in 0..target_height {
+        let source_y = y * source_height / target_height;
+        let source_row = &source[source_y * source_stride..];
+        let target_row = &mut out[y * target_width * 4..(y + 1) * target_width * 4];
+        for x in 0..target_width {
+            let source_x = x * source_width / target_width;
+            target_row[x * 4..x * 4 + 4]
+                .copy_from_slice(&source_row[source_x * 4..source_x * 4 + 4]);
+        }
+    }
+    true
+}
+
+/// Kompatibilitas API lama. Input yang terlalu pendek atau dimensi tidak
+/// valid menghasilkan buffer hitam berukuran benar, bukan panic.
+pub fn rgba_to_nv12(rgba: &[u8], width: u32, height: u32) -> Vec<u8> {
+    let mut out = Vec::new();
+    if !rgba_to_nv12_into(rgba, width, height, &mut out)
+        && let Some(dimensions) = normalize_encoder_dimensions(width, height)
+    {
+        out = vec![16u8; dimensions.nv12_len()];
+        for byte in &mut out[dimensions.uv_offset()..] {
+            *byte = 128;
         }
     }
     out
 }
 
+/// Cache frame NV12 terakhir yang sudah dikonversi. Saat desktop idle
+/// (capture mengembalikan `None`), thread rekam mengirim ulang `Arc` yang
+/// sama: tanpa konversi ulang, tanpa copy frame, hanya increment refcount.
+/// Frame baru dialokasikan sekali lalu dibagikan ke cache + antrean encoder.
+#[derive(Debug, Default)]
+pub struct Nv12FrameCache {
+    frame: Option<Arc<[u8]>>,
+    dimensions: Option<EncoderDimensions>,
+    conversions: u64,
+    reuses: u64,
+}
+
+impl Nv12FrameCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn conversions(&self) -> u64 {
+        self.conversions
+    }
+
+    pub fn reuses(&self) -> u64 {
+        self.reuses
+    }
+
+    pub fn dimensions(&self) -> Option<EncoderDimensions> {
+        self.dimensions
+    }
+
+    /// Mengonversi frame BGRA baru dan menyimpannya sebagai frame idle.
+    pub fn convert_bgra(
+        &mut self,
+        bgra: &[u8],
+        source_stride: usize,
+        width: u32,
+        height: u32,
+    ) -> Option<Arc<[u8]>> {
+        let dimensions = normalize_encoder_dimensions(width, height)?;
+        let mut buffer = vec![0u8; dimensions.nv12_len()];
+        if !convert_to_nv12_into(bgra, source_stride, dimensions, 2, &mut buffer) {
+            return None;
+        }
+        let frame: Arc<[u8]> = Arc::from(buffer);
+        self.frame = Some(frame.clone());
+        self.dimensions = Some(dimensions);
+        self.conversions = self.conversions.saturating_add(1);
+        Some(frame)
+    }
+
+    /// Frame terakhir untuk slot idle; `None` bila belum ada frame sama
+    /// sekali (pemanggil menunggu frame pertama, tidak menulis hitam).
+    pub fn reuse_idle(&mut self) -> Option<Arc<[u8]>> {
+        let frame = self.frame.clone()?;
+        self.reuses = self.reuses.saturating_add(1);
+        Some(frame)
+    }
+}
+
+/// Mode encoder yang akhirnya dipakai writer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EncoderMode {
+    /// Transform hardware (mis. Intel Quick Sync) diizinkan dan sample
+    /// video pertama diterima.
+    HardwarePreferred,
+    /// Encoder H.264 software Microsoft. Dipakai bila probe hardware
+    /// kosong atau sample pertama hardware gagal.
+    Software,
+}
+
+impl EncoderMode {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::HardwarePreferred => "hardware (Quick Sync/vendor)",
+            Self::Software => "software Microsoft H.264",
+        }
+    }
+}
+
+/// Hasil validasi pasca-Stop lewat MF Source Reader. UI dialog dapat
+/// menampilkan field ini apa adanya; semua nilai berasal dari file yang
+/// dibuka ulang, bukan dari state writer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mp4Validation {
+    pub path: PathBuf,
+    pub file_bytes: u64,
+    pub duration_hns: i64,
+    pub video_width: u32,
+    pub video_height: u32,
+    pub has_audio: bool,
+    pub audio_sample_rate: Option<u32>,
+    pub audio_channels: Option<u32>,
+    pub first_frame_timestamp_hns: i64,
+    pub first_frame_bytes: u32,
+}
+
+impl Mp4Validation {
+    pub fn duration_seconds(&self) -> f64 {
+        self.duration_hns as f64 / HNS_PER_SECOND as f64
+    }
+}
+
+/// Kegagalan finalisasi/validasi dengan tahap dan HRESULT bila ada, agar UI
+/// dialog tidak hanya menampilkan "gagal" tanpa sebab.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mp4ValidationError {
+    pub stage: &'static str,
+    pub message: String,
+    pub hresult: Option<i32>,
+}
+
+impl Mp4ValidationError {
+    pub fn new(stage: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            stage,
+            message: message.into(),
+            hresult: None,
+        }
+    }
+
+    pub fn with_hresult(stage: &'static str, message: impl Into<String>, hresult: i32) -> Self {
+        Self {
+            stage,
+            message: message.into(),
+            hresult: Some(hresult),
+        }
+    }
+}
+
+impl fmt::Display for Mp4ValidationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.hresult {
+            Some(code) => write!(
+                f,
+                "{}: {} (HRESULT {})",
+                self.stage,
+                self.message,
+                format_hresult(code)
+            ),
+            None => write!(f, "{}: {}", self.stage, self.message),
+        }
+    }
+}
+
+impl std::error::Error for Mp4ValidationError {}
+
+/// Laporan finalisasi lengkap untuk UI/log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mp4FinalizeReport {
+    pub validation: Mp4Validation,
+    pub encoder_mode: EncoderMode,
+    pub video_frames_written: u64,
+    pub dropped_duplicate_video_frames: u64,
+    pub silence_frames_written: u64,
+    pub hardware_encoders_found: Vec<String>,
+}
+
+/// Skenario `--encode-test`: video saja dan video+audio sintetis, keduanya
+/// lewat pipeline `IMFSinkWriter` yang sama dengan rekaman asli.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EncodeTestScenario {
+    VideoOnly,
+    VideoAudio,
+}
+
+impl EncodeTestScenario {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::VideoOnly => "video-only",
+            Self::VideoAudio => "video+audio",
+        }
+    }
+
+    pub fn suffix(self) -> &'static str {
+        match self {
+            Self::VideoOnly => "video-only",
+            Self::VideoAudio => "video-audio",
+        }
+    }
+}
+
+/// Permintaan CLI encode-test yang sudah diurai (logika murni, diuji unit).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EncodeTestRequest {
+    /// `--encode-test <path.mp4>`: dua skenario, file turunan
+    /// `<stem>.video-only.mp4` dan `<stem>.video-audio.mp4`.
+    Both(PathBuf),
+    VideoOnly(PathBuf),
+    VideoAudio(PathBuf),
+}
+
+impl EncodeTestRequest {
+    /// Pasangan (skenario, path output) yang harus dijalankan berurutan.
+    pub fn jobs(&self) -> Vec<(EncodeTestScenario, PathBuf)> {
+        match self {
+            Self::Both(base) => vec![
+                (
+                    EncodeTestScenario::VideoOnly,
+                    derived_encode_test_path(base, EncodeTestScenario::VideoOnly),
+                ),
+                (
+                    EncodeTestScenario::VideoAudio,
+                    derived_encode_test_path(base, EncodeTestScenario::VideoAudio),
+                ),
+            ],
+            Self::VideoOnly(path) => vec![(EncodeTestScenario::VideoOnly, path.clone())],
+            Self::VideoAudio(path) => vec![(EncodeTestScenario::VideoAudio, path.clone())],
+        }
+    }
+}
+
+/// `rekam.mp4` + video-only -> `rekam.video-only.mp4` di folder yang sama.
+pub fn derived_encode_test_path(base: &Path, scenario: EncodeTestScenario) -> PathBuf {
+    let stem = base
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .filter(|stem| !stem.is_empty())
+        .unwrap_or_else(|| "encode-test".to_string());
+    base.with_file_name(format!("{stem}.{}.mp4", scenario.suffix()))
+}
+
+/// Mengurai argumen CLI encode-test. Mengembalikan `None` bila argumen
+/// pertama bukan flag encode-test, `Some(Err(..))` bila flag dikenal tetapi
+/// path hilang. Pemanggil (app/main) cukup meneruskan `args` apa adanya.
+pub fn parse_encode_test_args(args: &[String]) -> Option<Result<EncodeTestRequest, String>> {
+    let flag = args.first()?.as_str();
+    let path = || {
+        args.get(1)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .ok_or_else(|| format!("{flag} membutuhkan path MP4"))
+    };
+    match flag {
+        "--encode-test" => Some(path().map(EncodeTestRequest::Both)),
+        "--encode-test-video-only" => Some(path().map(EncodeTestRequest::VideoOnly)),
+        "--encode-test-video-audio" => Some(path().map(EncodeTestRequest::VideoAudio)),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod nv12_tests {
-    use super::rgba_to_nv12;
+    use super::*;
 
     #[test]
-    fn nv12_size_and_black() {
-        let nv12 = rgba_to_nv12(&[0, 0, 0, 255].repeat(4), 2, 2);
-        assert_eq!(nv12.len(), 6);
-        assert_eq!(nv12[0], 16);
+    fn nv12_size_black_white_red() {
+        let black = rgba_to_nv12(&[0, 0, 0, 255].repeat(4), 2, 2);
+        assert_eq!(black.len(), 6);
+        assert_eq!(&black[..4], &[16, 16, 16, 16]);
+        assert_eq!(&black[4..], &[128, 128]);
+
+        let white = rgba_to_nv12(&[255, 255, 255, 255].repeat(4), 2, 2);
+        assert_eq!(white[0], 235);
+        assert_eq!(&white[4..], &[128, 128]);
+
+        // Merah BT.709 limited: Y=63, Cb=102, Cr=240.
+        let red = rgba_to_nv12(&[255, 0, 0, 255].repeat(4), 2, 2);
+        assert_eq!(red[0], 63);
+        assert_eq!(&red[4..], &[102, 240]);
+    }
+
+    #[test]
+    fn bgra_and_rgba_agree_and_stride_is_honoured() {
+        // Satu piksel merah + padding stride 8 byte per baris (2 piksel).
+        let mut bgra = vec![0u8; 8 * 2];
+        for y in 0..2 {
+            for x in 0..2 {
+                let i = y * 8 + x * 4;
+                bgra[i..i + 4].copy_from_slice(&[0, 0, 255, 255]);
+            }
+        }
+        let mut out = Vec::new();
+        assert!(bgra_to_nv12_into(&bgra, 8, 2, 2, &mut out));
+        assert_eq!(out, rgba_to_nv12(&[255, 0, 0, 255].repeat(4), 2, 2));
+        // Buffer sumber terlalu pendek: gagal, bukan panic.
+        assert!(!bgra_to_nv12_into(&bgra[..4], 8, 2, 2, &mut out));
+        // Input RGBA pendek menghasilkan hitam berukuran benar.
+        let fallback = rgba_to_nv12(&[255, 0, 0], 4, 4);
+        assert_eq!(fallback.len(), 24);
+        assert_eq!(fallback[0], 16);
+    }
+
+    #[test]
+    fn dimensions_are_even_and_bounded() {
+        let dims = normalize_encoder_dimensions(1365, 767).unwrap();
+        assert_eq!((dims.width, dims.height, dims.stride), (1364, 766, 1364));
+        assert_eq!(dims.nv12_len(), 1364 * 766 * 3 / 2);
+        assert_eq!(normalize_encoder_dimensions(1, 720), None);
+        assert_eq!(normalize_encoder_dimensions(0, 0), None);
+        assert_eq!(normalize_encoder_dimensions(7680, 4320), None);
+        assert_eq!(
+            normalize_encoder_dimensions(1920, 1080)
+                .unwrap()
+                .uv_offset(),
+            1920 * 1080
+        );
+    }
+
+    #[test]
+    fn fps_and_bitrates_are_normalized() {
+        assert_eq!(normalize_record_fps(24), 24);
+        assert_eq!(normalize_record_fps(30), 30);
+        assert_eq!(normalize_record_fps(60), 30);
+        assert_eq!(normalize_record_fps(0), 24);
+
+        let dims = normalize_encoder_dimensions(1280, 720).unwrap();
+        assert_eq!(normalize_video_bitrate_bps(0, dims, 30), 2_211_840);
+        assert_eq!(normalize_video_bitrate_bps(10, dims, 30), 300_000);
+        assert_eq!(
+            normalize_video_bitrate_bps(99_000_000, dims, 30),
+            20_000_000
+        );
+        assert_eq!(normalize_video_bitrate_bps(1_500_000, dims, 30), 1_500_000);
+
+        assert_eq!(normalize_aac_bitrate_bps(None), None);
+        assert_eq!(normalize_aac_bitrate_bps(Some(0)), None);
+        assert_eq!(normalize_aac_bitrate_bps(Some(96_000)), Some(96_000));
+        assert_eq!(normalize_aac_bitrate_bps(Some(100_000)), Some(96_000));
+        assert_eq!(normalize_aac_bitrate_bps(Some(128_000)), Some(128_000));
+        assert_eq!(normalize_aac_bitrate_bps(Some(500_000)), Some(192_000));
+    }
+
+    #[test]
+    fn video_timeline_is_monotonic_with_exact_durations() {
+        let mut timeline = VideoTimeline::new(30);
+        let first = timeline.assign(0).unwrap();
+        assert_eq!((first.timestamp_hns, first.duration_hns), (0, 333_333));
+        let second = timeline.assign(333_333).unwrap();
+        assert_eq!(
+            (second.timestamp_hns, second.duration_hns),
+            (333_333, 333_333)
+        );
+        let third = timeline.assign(666_667).unwrap();
+        assert_eq!(
+            (third.timestamp_hns, third.duration_hns),
+            (666_666, 333_334)
+        );
+        // Duplikat dan mundur dibuang, tidak ditulis.
+        assert_eq!(timeline.assign(666_666), None);
+        assert_eq!(timeline.assign(100), None);
+        assert_eq!(timeline.dropped_duplicates(), 2);
+        // Lompatan idle: slot kosong dilaporkan untuk reuse frame terakhir.
+        let after_idle = timeline.assign(2_000_000).unwrap();
+        assert_eq!(after_idle.slot, 6);
+        assert_eq!(after_idle.gap_slots, 3);
+        assert_eq!(timeline.end_hns(), video_timestamp_for_slot(7, 30));
+
+        // 24 fps: durasi eksak 416.666/416.667 bergantian, total 1 detik pas.
+        let total: i64 = (0..24).map(|slot| video_duration_for_slot(slot, 24)).sum();
+        assert_eq!(total, HNS_PER_SECOND);
+        let total30: i64 = (0..30).map(|slot| video_duration_for_slot(slot, 30)).sum();
+        assert_eq!(total30, HNS_PER_SECOND);
+    }
+
+    #[test]
+    fn plan_does_not_commit_until_success() {
+        let mut timeline = VideoTimeline::new(30);
+        let planned = timeline.plan(0).unwrap();
+        assert_eq!(timeline.last_slot(), None);
+        // Retry fallback memakai penugasan yang sama.
+        assert_eq!(timeline.plan(0), Some(planned));
+        timeline.commit(planned);
+        assert_eq!(timeline.plan(0), None);
+    }
+
+    #[test]
+    fn idle_cache_reuses_converted_frame_without_copy() {
+        let mut cache = Nv12FrameCache::new();
+        assert!(cache.reuse_idle().is_none());
+        let bgra = [0u8, 0, 255, 255].repeat(4);
+        let frame = cache.convert_bgra(&bgra, 8, 2, 2).unwrap();
+        let idle = cache.reuse_idle().unwrap();
+        assert!(Arc::ptr_eq(&frame, &idle));
+        assert_eq!(cache.conversions(), 1);
+        assert_eq!(cache.reuses(), 1);
+    }
+
+    #[test]
+    fn bgra_scaling_nearest_down_and_up() {
+        // 4x2: tiap piksel ditandai nilai B = indeks piksel.
+        let mut source = vec![0u8; 4 * 2 * 4];
+        for index in 0..8 {
+            source[index * 4] = index as u8;
+            source[index * 4 + 3] = 255;
+        }
+        let mut out = Vec::new();
+        // Turun 4x2 -> 2x2 mengambil kolom 0,2 dari kedua baris.
+        assert!(scale_bgra_nearest_into(&source, 16, 4, 2, 2, 2, &mut out));
+        let picked: Vec<u8> = out.as_chunks::<4>().0.iter().map(|px| px[0]).collect();
+        assert_eq!(picked, vec![0, 2, 4, 6]);
+        // Naik 2x2 hasil -> 4x2 menggandakan tiap piksel.
+        let small = out.clone();
+        assert!(scale_bgra_nearest_into(&small, 8, 2, 2, 4, 2, &mut out));
+        let picked: Vec<u8> = out.as_chunks::<4>().0.iter().map(|px| px[0]).collect();
+        assert_eq!(picked, vec![0, 0, 2, 2, 4, 4, 6, 6]);
+        // Stride/buffer tidak valid: gagal, bukan panic.
+        assert!(!scale_bgra_nearest_into(&source, 8, 4, 2, 2, 2, &mut out));
+        assert!(!scale_bgra_nearest_into(
+            &source[..8],
+            16,
+            4,
+            2,
+            2,
+            2,
+            &mut out
+        ));
+        assert!(!scale_bgra_nearest_into(&source, 16, 0, 2, 2, 2, &mut out));
+    }
+
+    #[test]
+    fn encode_test_args_parse_both_scenarios() {
+        let both = parse_encode_test_args(&[
+            "--encode-test".to_string(),
+            "Video Saya/rekam.mp4".to_string(),
+        ])
+        .unwrap()
+        .unwrap();
+        let jobs = both.jobs();
+        assert_eq!(jobs.len(), 2);
+        assert_eq!(jobs[0].0, EncodeTestScenario::VideoOnly);
+        assert!(jobs[0].1.ends_with("rekam.video-only.mp4"));
+        assert_eq!(jobs[1].0, EncodeTestScenario::VideoAudio);
+        assert!(jobs[1].1.ends_with("rekam.video-audio.mp4"));
+
+        let single = parse_encode_test_args(&[
+            "--encode-test-video-audio".to_string(),
+            "out.mp4".to_string(),
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(single.jobs().len(), 1);
+        assert!(parse_encode_test_args(&["--record".to_string()]).is_none());
+        assert!(
+            parse_encode_test_args(&["--encode-test".to_string()])
+                .unwrap()
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn hresult_formatting_and_validation_error_display() {
+        assert_eq!(format_hresult(0x8000_4005u32 as i32), "0x80004005");
+        let error = Mp4ValidationError::with_hresult(
+            "validasi MP4",
+            "frame pertama gagal decode",
+            0xC00D_36B3u32 as i32,
+        );
+        assert!(error.to_string().contains("0xC00D36B3"));
     }
 }

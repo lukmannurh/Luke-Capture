@@ -1,5 +1,9 @@
+use super::{
+    HOTKEY_FULLSCREEN, HOTKEY_PRINT_SCREEN, HOTKEY_RECORD, HOTKEY_REGION, HOTKEY_ZOOM, HOTKEYS,
+    UiPrefs, ZoomMarker,
+};
 use crate::capture::windows::capture_with_fallback;
-use crate::config::{Config, default_config_path};
+use crate::config::{Config, ThemeMode, UpdateChannel, app_data_directory, default_config_path};
 use crate::geometry::Rect;
 use crate::handoff::{Handoff, HandoffCleanup, HandoffKind, temp_handoff_path};
 use crate::image_buffer::ImageBuffer;
@@ -7,28 +11,32 @@ use crate::paths::unique_output_path;
 use crate::utils::timestamp_stem;
 use std::cell::RefCell;
 use std::ffi::c_void;
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree};
 use windows::Win32::System::DataExchange::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::*;
 use windows::Win32::System::Ole::CF_DIB;
-use windows::Win32::System::Threading::{CreateMutexW, EVENT_ALL_ACCESS, OpenEventW, SetEvent};
+use windows::Win32::System::Threading::{
+    CreateEventW, CreateMutexW, EVENT_ALL_ACCESS, INFINITE, OpenEventW, SetEvent,
+    WaitForSingleObject,
+};
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{BOOL, PCWSTR, w};
+use windows::core::{BOOL, PCWSTR, PWSTR, w};
 
 const TRAY_MESSAGE: u32 = WM_APP + 1;
 const TRAY_ID: u32 = 1;
-const HOTKEY_REGION: i32 = 1001;
-const HOTKEY_FULLSCREEN: i32 = 1002;
-const HOTKEY_RECORD: i32 = 1003;
-const HOTKEY_PRINT_SCREEN: i32 = 1004;
-const HOTKEY_ZOOM: i32 = 1005;
+// Hotkey ids/combinations live in `super::HOTKEYS` (single source of truth,
+// uniqueness unit-tested in mod.rs). Do not re-declare them here.
 const MENU_REGION: usize = 2001;
 const MENU_FULLSCREEN: usize = 2002;
 const MENU_RECORD: usize = 2003;
@@ -46,7 +54,17 @@ pub fn run(args: &[String]) -> Result<(), String> {
         crate::logging::log(&format!("ERROR mode={:?}: {error}", args.first()));
         if !matches!(
             args.first().map(String::as_str),
-            Some("--version" | "--self-check" | "--list-monitors" | "--list-windows")
+            Some(
+                "--version"
+                    | "--self-check"
+                    | "--list-monitors"
+                    | "--list-windows"
+                    // CI runs encode-test headless; a modal error box
+                    // would hang it instead of failing with an exit code.
+                    | "--encode-test"
+                    | "--encode-test-video-only"
+                    | "--encode-test-video-audio"
+            )
         ) {
             show_error_box(
                 "Luke Capture gagal",
@@ -73,6 +91,13 @@ fn show_error_box(title: &str, message: &str) {
 }
 
 fn run_inner(args: &[String]) -> Result<(), String> {
+    // Encode-test dispatch (RC5 contract, relied on by CI):
+    //   --encode-test <path.mp4>            both scenarios, derived paths
+    //   --encode-test-video-only <path>     video-only scenario
+    //   --encode-test-video-audio <path>    video+audio scenario
+    if let Some(request) = crate::encode::parse_encode_test_args(args) {
+        return run_encode_test_cli(&request?);
+    }
     match args.first().map(String::as_str) {
         Some("--version") => {
             println!("Luke Capture {}", env!("CARGO_PKG_VERSION"));
@@ -84,8 +109,20 @@ fn run_inner(args: &[String]) -> Result<(), String> {
             }
             Ok(())
         }
-        None => run_hub(),
-        Some("--hub") => run_hub(),
+        None => run_hub(HubView::Main),
+        Some("--hub") => run_hub(match args.get(1).map(String::as_str) {
+            Some("--settings") => HubView::Settings,
+            Some("--record") => HubView::Record,
+            _ => HubView::Main,
+        }),
+        Some("--toast") => {
+            // Detached toast so a closing Hub process can still notify.
+            toast(
+                args.get(1).map(String::as_str).unwrap_or("Luke Capture"),
+                args.get(2).map(String::as_str).unwrap_or(""),
+            );
+            Ok(())
+        }
         Some("--tray") => run_tray(),
         Some("--overlay") => run_overlay(),
         Some("--fullscreen") => capture_and_finish(virtual_screen_rect()?),
@@ -112,12 +149,29 @@ fn run_inner(args: &[String]) -> Result<(), String> {
             capture_and_finish(window.rect)
         }
         Some("--editor") => run_editor(args.get(1).map(PathBuf::from)),
-        Some("--pin") => {
-            unsafe { std::env::set_var("LUKE_CAPTURE_PIN", "1") };
-            run_editor(args.get(1).map(PathBuf::from))
-        }
-        Some("--record") => super::record::run_record(),
-        Some("--encode-test") => encode_test(args.get(1).map(PathBuf::from)),
+        // Sematkan: pin window is a real always-on-top Win32 window. Without
+        // a path it opens the native file picker (no env-var signalling).
+        Some("--pin") => run_pin(args.get(1).map(PathBuf::from)),
+        Some("--record") => super::record::run_record(&args[1..]),
+        Some("--record-area") => match run_overlay_select()? {
+            Some(rect) => {
+                let mut record_args = vec![
+                    rect.x.to_string(),
+                    rect.y.to_string(),
+                    rect.width.to_string(),
+                    rect.height.to_string(),
+                ];
+                if args.iter().any(|arg| arg == "--ask-save") {
+                    record_args.push("--ask-save".to_string());
+                }
+                super::record::run_record(&record_args)
+            }
+            None => {
+                // Esc/Batal: Hub comes back to the foreground.
+                spawn_mode("--hub");
+                Ok(())
+            }
+        },
         Some("--video-editor") => run_video_editor(args.get(1).map(PathBuf::from)),
         Some("--list-monitors") => {
             for monitor in list_monitors()? {
@@ -333,114 +387,1164 @@ enum HubView {
     Record,
 }
 
+/// Design tokens (RC5): neutral surfaces, teal only for the primary action,
+/// red only for REC/Stop/danger, green only for an active audio source.
+struct Palette {
+    bg: eframe::egui::Color32,
+    card: eframe::egui::Color32,
+    border: eframe::egui::Color32,
+    text: eframe::egui::Color32,
+    secondary: eframe::egui::Color32,
+    teal: eframe::egui::Color32,
+    red: eframe::egui::Color32,
+    green: eframe::egui::Color32,
+}
+
+fn palette(dark: bool) -> Palette {
+    use eframe::egui::Color32;
+    if dark {
+        Palette {
+            bg: Color32::from_rgb(0x11, 0x13, 0x17),
+            card: Color32::from_rgb(0x1B, 0x1F, 0x26),
+            border: Color32::from_rgb(0x30, 0x36, 0x3D),
+            text: Color32::from_rgb(0xF3, 0xF4, 0xF6),
+            secondary: Color32::from_rgb(0xCB, 0xD5, 0xE1),
+            teal: Color32::from_rgb(0x14, 0xB8, 0xA6),
+            red: Color32::from_rgb(0xDC, 0x26, 0x26),
+            green: Color32::from_rgb(0x22, 0xC5, 0x5E),
+        }
+    } else {
+        Palette {
+            bg: Color32::from_rgb(0xF5, 0xF6, 0xF8),
+            card: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+            border: Color32::from_rgb(0xD0, 0xD7, 0xDE),
+            text: Color32::from_rgb(0x11, 0x18, 0x27),
+            secondary: Color32::from_rgb(0x37, 0x41, 0x51),
+            teal: Color32::from_rgb(0x0F, 0x76, 0x6E),
+            red: Color32::from_rgb(0xDC, 0x26, 0x26),
+            green: Color32::from_rgb(0x16, 0x65, 0x2D),
+        }
+    }
+}
+
+/// Applies the RC5 type scale (title 19, body/button 14, primary 15
+/// semibold, caption 12 minimum — nothing below 12) and palette.
+/// Segoe UI is the Windows system sans egui picks up via `system_fonts`.
+fn apply_design(ctx: &eframe::egui::Context, dark: bool) {
+    use eframe::egui::{Color32, CornerRadius, FontFamily, FontId, Stroke, TextStyle, Visuals};
+    let colors = palette(dark);
+    let mut visuals = if dark {
+        Visuals::dark()
+    } else {
+        Visuals::light()
+    };
+    visuals.panel_fill = colors.bg;
+    visuals.window_fill = colors.card;
+    visuals.extreme_bg_color = colors.card;
+    visuals.faint_bg_color = colors.card;
+    visuals.override_text_color = Some(colors.text);
+    visuals.hyperlink_color = colors.teal;
+    visuals.selection.bg_fill = colors.teal;
+    visuals.widgets.noninteractive.bg_fill = colors.card;
+    visuals.widgets.noninteractive.weak_bg_fill = colors.card;
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, colors.border);
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, colors.text);
+    visuals.widgets.inactive.bg_fill = colors.card;
+    visuals.widgets.inactive.weak_bg_fill = colors.card;
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, colors.border);
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, colors.text);
+    visuals.widgets.hovered.bg_fill = colors.bg;
+    visuals.widgets.hovered.weak_bg_fill = colors.bg;
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, colors.teal);
+    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, colors.text);
+    visuals.widgets.active.bg_fill = colors.teal;
+    visuals.widgets.active.weak_bg_fill = colors.teal;
+    visuals.widgets.active.bg_stroke = Stroke::new(1.0, colors.teal);
+    visuals.widgets.active.fg_stroke = Stroke::new(1.0, Color32::WHITE);
+    for widget in [
+        &mut visuals.widgets.noninteractive,
+        &mut visuals.widgets.inactive,
+        &mut visuals.widgets.hovered,
+        &mut visuals.widgets.active,
+        &mut visuals.widgets.open,
+    ] {
+        widget.corner_radius = CornerRadius::same(7);
+    }
+    ctx.set_visuals(visuals);
+    ctx.all_styles_mut(|style| {
+        style.text_styles.insert(
+            TextStyle::Heading,
+            FontId::new(19.0, FontFamily::Proportional),
+        );
+        style
+            .text_styles
+            .insert(TextStyle::Body, FontId::new(14.0, FontFamily::Proportional));
+        style.text_styles.insert(
+            TextStyle::Button,
+            FontId::new(14.0, FontFamily::Proportional),
+        );
+        style.text_styles.insert(
+            TextStyle::Small,
+            FontId::new(12.0, FontFamily::Proportional),
+        );
+        style.text_styles.insert(
+            TextStyle::Monospace,
+            FontId::new(14.0, FontFamily::Monospace),
+        );
+        style.spacing.item_spacing = eframe::egui::vec2(8.0, 8.0);
+        style.spacing.button_padding = eframe::egui::vec2(14.0, 8.0);
+        style.spacing.interact_size = eframe::egui::vec2(40.0, 36.0);
+    });
+}
+
+static HUB_QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
+static HUB_SHOW_REQUESTED: AtomicBool = AtomicBool::new(false);
+
 struct HubApp {
     view: HubView,
     config: Config,
+    prefs: UiPrefs,
     status: String,
+    recent: Vec<PathBuf>,
+    intentional_close: bool,
+    system_dark: Option<bool>,
+    applied_dark: Option<bool>,
+    record_area_mode: String,
+    record_window_index: usize,
+    record_windows: Vec<WindowInfo>,
+    ask_save_record: bool,
+    countdown_ui: u32,
+    level_stop: Option<Arc<AtomicBool>>,
+    mic_level: Arc<AtomicU32>,
+    system_level: Arc<AtomicU32>,
+    /// Shared with the updater thread; polled every repaint (500 ms).
+    update_status: Arc<std::sync::Mutex<String>>,
+    update_busy: Arc<AtomicBool>,
+    /// Set after a verified update was applied: Hub must exit so the
+    /// helper can replace the exe / run setup.
+    update_exit: Arc<AtomicBool>,
+}
+
+/// Runs an update check on a background thread (never blocks the UI).
+/// `apply=false` is the automatic check on Hub open: report only.
+/// `apply=true` is the manual "Cek Pembaruan" button: check, then
+/// download+verify+apply via the updater, then ask the Hub to exit.
+fn spawn_update_check(
+    channel: UpdateChannel,
+    apply: bool,
+    status: Arc<std::sync::Mutex<String>>,
+    busy: Arc<AtomicBool>,
+    exit: Arc<AtomicBool>,
+) {
+    if busy.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let set_status = {
+        let status = status.clone();
+        move |text: String| {
+            if let Ok(mut slot) = status.lock() {
+                *slot = text;
+            }
+        }
+    };
+    std::thread::spawn(move || {
+        set_status("Memeriksa pembaruan...".to_string());
+        match crate::updater::check_for_update(channel) {
+            Ok(None) => set_status(format!(
+                "Sudah versi terbaru ({}, kanal {}).",
+                crate::updater::Version::current(),
+                channel.as_str()
+            )),
+            Ok(Some(release)) if !apply => {
+                set_status(format!(
+                    "Pembaruan tersedia: {}. Tekan Cek Pembaruan untuk memasang.",
+                    release.tag
+                ));
+                crate::logging::log(&format!("update available {}", release.tag));
+            }
+            Ok(Some(release)) => {
+                set_status(format!(
+                    "Mengunduh dan memverifikasi pembaruan {}...",
+                    release.tag
+                ));
+                match crate::updater::download_and_apply(&release) {
+                    Ok(kind) => {
+                        crate::logging::log(&format!(
+                            "update {} applied via {kind:?}; exiting",
+                            release.tag
+                        ));
+                        set_status(format!(
+                            "Pembaruan {} siap dipasang. Aplikasi akan ditutup dan dibuka lagi.",
+                            release.tag
+                        ));
+                        exit.store(true, Ordering::Relaxed);
+                    }
+                    Err(error) => {
+                        crate::logging::log(&format!("update apply failed: {error}"));
+                        set_status(format!("Pembaruan gagal: {error}"));
+                    }
+                }
+            }
+            Err(error) => {
+                crate::logging::log(&format!("update check failed: {error}"));
+                // Automatic check stays quiet in the UI; manual shows why.
+                if apply {
+                    set_status(format!("Cek pembaruan gagal: {error}"));
+                } else if let Ok(mut slot) = status.lock() {
+                    slot.clear();
+                }
+            }
+        }
+        busy.store(false, Ordering::Relaxed);
+    });
 }
 
 impl HubApp {
-    fn launch(&mut self, ctx: &eframe::egui::Context, mode: &str) {
-        // Close/hide hub first so it never appears in capture/recording.
+    /// Hide + close the Hub before spawning capture/record so it can never
+    /// appear in the shot; the spawned mode waits 150-250 ms for DWM to
+    /// remove the Hub before reading pixels. Esc/Batal and finished
+    /// actions spawn the Hub back to the foreground.
+    fn launch(&mut self, ctx: &eframe::egui::Context, mode: &str, args: &[&str]) {
+        self.stop_level_meter();
+        self.intentional_close = true;
         ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Visible(false));
         ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Close);
-        spawn_mode(mode);
+        spawn_mode_args_list(mode, args);
     }
+
+    /// "Keluar" closes everything: tray process, Hub, and any recording.
+    fn quit_all(&mut self, ctx: &eframe::egui::Context) {
+        self.stop_level_meter();
+        self.intentional_close = true;
+        signal_named_event(w!("Local\\LukeCapture.QuitTray"));
+        signal_named_event(w!("Local\\LukeCapture.RecordStop"));
+        ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Close);
+    }
+
+    fn start_level_meter(&mut self) {
+        if self.level_stop.is_some() {
+            return;
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        self.level_stop = Some(stop.clone());
+        let mic_level = self.mic_level.clone();
+        let system_level = self.system_level.clone();
+        std::thread::spawn(move || {
+            let microphone = crate::audio::windows::WasapiCapture::microphone().ok();
+            let system = crate::audio::windows::WasapiCapture::system_loopback().ok();
+            let mut mic_peak = 0.0f32;
+            let mut system_peak = 0.0f32;
+            while !stop.load(Ordering::Relaxed) {
+                if let Some(capture) = &microphone
+                    && let Ok(samples) = capture.read_normalized()
+                {
+                    mic_peak = peak_of(&samples).max(mic_peak * 0.82);
+                } else {
+                    mic_peak *= 0.82;
+                }
+                if let Some(capture) = &system
+                    && let Ok(samples) = capture.read_normalized()
+                {
+                    system_peak = peak_of(&samples).max(system_peak * 0.82);
+                } else {
+                    system_peak *= 0.82;
+                }
+                mic_level.store(mic_peak.to_bits(), Ordering::Relaxed);
+                system_level.store(system_peak.to_bits(), Ordering::Relaxed);
+                std::thread::sleep(std::time::Duration::from_millis(60));
+            }
+        });
+    }
+
+    fn stop_level_meter(&mut self) {
+        if let Some(stop) = self.level_stop.take() {
+            stop.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Manual "Cek Pembaruan": persist settings first (channel/toggle),
+    /// then check + download/apply on a thread; exit is polled in ui().
+    fn check_updates_now(&mut self) {
+        self.save_all();
+        spawn_update_check(
+            self.config.update_channel,
+            true,
+            self.update_status.clone(),
+            self.update_busy.clone(),
+            self.update_exit.clone(),
+        );
+    }
+
+    fn update_status_text(&self) -> String {
+        self.update_status
+            .lock()
+            .map(|slot| slot.clone())
+            .unwrap_or_default()
+    }
+
+    fn save_all(&mut self) {
+        self.config.recording.countdown_seconds = self.countdown_ui;
+        // A capture/record process may have recorded a newer Save-As
+        // folder while this Hub was open; never revert it from memory.
+        let fresh = load_ui_prefs();
+        if !fresh.last_save_dir.trim().is_empty() {
+            self.prefs.last_save_dir = fresh.last_save_dir;
+        }
+        // Mirrored prefs land in config.toml (primary) and ui-prefs.txt.
+        self.prefs.apply_to_config(&mut self.config);
+        let config_result = self.config.save(&default_config_path());
+        let prefs_result = save_ui_prefs(&self.prefs);
+        self.status = match (config_result, prefs_result) {
+            (Ok(()), Ok(())) => "Pengaturan tersimpan.".to_string(),
+            (Err(error), _) => format!("Gagal menyimpan: {error}"),
+            (_, Err(error)) => format!("Gagal menyimpan preferensi: {error}"),
+        };
+    }
+}
+
+fn peak_of(samples: &[f32]) -> f32 {
+    samples
+        .iter()
+        .fold(0.0f32, |peak, sample| peak.max(sample.abs()))
+        .clamp(0.0, 1.0)
+}
+
+fn badge(ui: &mut eframe::egui::Ui, dark: bool, active: bool) {
+    let colors = palette(dark);
+    let (label, color) = if active {
+        ("AKTIF", colors.green)
+    } else {
+        ("MATI", colors.red)
+    };
+    eframe::egui::Frame::group(ui.style())
+        .fill(colors.card)
+        .stroke(eframe::egui::Stroke::new(1.0, color))
+        .show(ui, |ui| {
+            ui.label(
+                eframe::egui::RichText::new(label)
+                    .size(12.0)
+                    .strong()
+                    .color(color),
+            );
+        });
+}
+
+fn primary_button(
+    ui: &mut eframe::egui::Ui,
+    dark: bool,
+    label: &str,
+    tooltip: &str,
+) -> eframe::egui::Response {
+    let colors = palette(dark);
+    ui.add_sized(
+        eframe::egui::vec2(ui.available_width(), 40.0),
+        eframe::egui::Button::new(
+            eframe::egui::RichText::new(label)
+                .size(15.0)
+                .strong()
+                .color(eframe::egui::Color32::WHITE),
+        )
+        .fill(colors.teal),
+    )
+    .on_hover_text(tooltip)
+}
+
+fn secondary_button(
+    ui: &mut eframe::egui::Ui,
+    label: &str,
+    tooltip: &str,
+) -> eframe::egui::Response {
+    ui.add_sized(
+        eframe::egui::vec2(ui.available_width(), 40.0),
+        eframe::egui::Button::new(eframe::egui::RichText::new(label).size(14.0)),
+    )
+    .on_hover_text(tooltip)
 }
 
 impl eframe::App for HubApp {
     fn ui(&mut self, root_ui: &mut eframe::egui::Ui, _frame: &mut eframe::Frame) {
         let ctx_owned = root_ui.ctx().clone();
         let ctx = &ctx_owned;
-        let dark = root_ui.visuals().dark_mode;
-        let accent = if dark {
-            eframe::egui::Color32::from_rgb(45, 212, 191)
-        } else {
-            eframe::egui::Color32::from_rgb(13, 148, 136)
-        };
+        // Poll lifecycle flags (tray Quit / Show Hub) without busy repaint.
+        ctx.request_repaint_after(std::time::Duration::from_millis(500));
+        if self.system_dark.is_none() {
+            self.system_dark = Some(root_ui.visuals().dark_mode);
+        }
+        let dark = ThemeMode::parse(&self.prefs.theme)
+            .unwrap_or_default()
+            .resolves_dark(self.system_dark.unwrap_or(false));
+        if self.applied_dark != Some(dark) {
+            apply_design(ctx, dark);
+            self.applied_dark = Some(dark);
+        }
+        if HUB_QUIT_REQUESTED.load(Ordering::Relaxed) {
+            self.intentional_close = true;
+            self.stop_level_meter();
+            ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Close);
+        }
+        if self.update_exit.load(Ordering::Relaxed) {
+            // Verified update helper is waiting: close Hub + tray so the
+            // exe can be replaced, then the helper reopens the app.
+            self.quit_all(ctx);
+        }
+        if HUB_SHOW_REQUESTED.swap(false, Ordering::Relaxed) {
+            ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Focus);
+        }
+        let close_requested = ctx.input(|input| input.viewport().close_requested());
+        if close_requested && !self.intentional_close {
+            // X on the Hub: the tray process keeps running. Tell the user
+            // once, from a detached process so the toast survives us.
+            self.stop_level_meter();
+            if !self.prefs.hub_tray_toast_shown {
+                self.prefs.hub_tray_toast_shown = true;
+                if let Err(error) = save_ui_prefs(&self.prefs) {
+                    crate::logging::log(&format!("Preferensi toast tray gagal disimpan: {error}"));
+                }
+                spawn_mode_args_list(
+                    "--toast",
+                    &["Luke Capture", "Luke Capture tetap aktif di system tray"],
+                );
+            }
+        }
+        let colors = palette(dark);
         eframe::egui::CentralPanel::default().show(root_ui, |ui| {
-            ui.spacing_mut().item_spacing = eframe::egui::vec2(8.0, 8.0);
             ui.horizontal(|ui| {
-                ui.heading("Luke Capture");
-                ui.label("Screenshot, rekam layar, dan editor ringan.");
+                ui.label(
+                    eframe::egui::RichText::new("Luke Capture")
+                        .size(19.0)
+                        .strong()
+                        .color(colors.text),
+                );
+                ui.label(
+                    eframe::egui::RichText::new("Screenshot, rekam layar, dan editor ringan.")
+                        .size(14.0)
+                        .color(colors.secondary),
+                );
             });
             ui.separator();
             match self.view {
                 HubView::Main => {
-                    let big = eframe::egui::vec2(ui.available_width(), 48.0);
-                    if ui.add_sized(big, eframe::egui::Button::new("Ambil Area  Ctrl+Shift+S").fill(accent)).clicked() { self.launch(ctx, "--overlay"); }
-                    if ui.add_sized(big, eframe::egui::Button::new("Layar Penuh  Ctrl+Shift+F")).clicked() { self.launch(ctx, "--fullscreen"); }
-                    if ui.add_sized(big, eframe::egui::Button::new("Rekam Layar  Ctrl+Shift+R")).clicked() { self.view = HubView::Record; }
+                    if primary_button(ui, dark, "Ambil Area", "Pilih area layar (Ctrl+Shift+S)")
+                        .clicked()
+                    {
+                        self.launch(ctx, "--overlay", &[]);
+                    }
+                    if secondary_button(ui, "Layar Penuh", "Ambil seluruh layar (Ctrl+Shift+F)")
+                        .clicked()
+                    {
+                        self.launch(ctx, "--fullscreen", &[]);
+                    }
+                    if secondary_button(ui, "Rekam Layar", "Atur dan mulai rekaman (Ctrl+Shift+R)")
+                        .clicked()
+                    {
+                        self.record_windows = list_windows().unwrap_or_default();
+                        self.view = HubView::Record;
+                        self.start_level_meter();
+                    }
                     ui.horizontal(|ui| {
-                        if ui.button("Buka Editor").clicked() { self.launch(ctx, "--editor"); }
-                        if ui.button("Sematkan").clicked() { self.launch(ctx, "--pin"); }
-                        if ui.button("Folder Hasil").clicked() { open_captures_folder(); }
-                        if ui.button("Pengaturan").clicked() { self.view = HubView::Settings; }
+                        let width = (ui.available_width() - 24.0) / 4.0;
+                        if ui
+                            .add_sized(
+                                eframe::egui::vec2(width, 36.0),
+                                eframe::egui::Button::new("Buka Editor"),
+                            )
+                            .on_hover_text("Buka gambar di editor")
+                            .clicked()
+                            && let Some(path) = open_image_dialog(&self.config)
+                        {
+                            let path = path.display().to_string();
+                            self.launch(ctx, "--editor", &[&path]);
+                        }
+                        if ui
+                            .add_sized(
+                                eframe::egui::vec2(width, 36.0),
+                                eframe::egui::Button::new("Sematkan"),
+                            )
+                            .on_hover_text("Sematkan gambar selalu di atas jendela lain")
+                            .clicked()
+                            && let Some(path) = open_image_dialog(&self.config)
+                        {
+                            let path = path.display().to_string();
+                            self.launch(ctx, "--pin", &[&path]);
+                        }
+                        if ui
+                            .add_sized(
+                                eframe::egui::vec2(width, 36.0),
+                                eframe::egui::Button::new("Folder Hasil"),
+                            )
+                            .on_hover_text("Buka folder hasil capture")
+                            .clicked()
+                        {
+                            open_captures_folder();
+                        }
+                        if ui
+                            .add_sized(
+                                eframe::egui::vec2(width, 36.0),
+                                eframe::egui::Button::new("Pengaturan"),
+                            )
+                            .on_hover_text("Folder, tema, dan perilaku simpan")
+                            .clicked()
+                        {
+                            self.view = HubView::Settings;
+                        }
                     });
-                    ui.label("Menutup jendela ini menyembunyikan hub. Aplikasi tetap berjalan di system tray.");
-                    if ui.button("Keluar").clicked() { ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Close); }
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            eframe::egui::RichText::new("Riwayat Terbaru")
+                                .size(15.0)
+                                .strong()
+                                .color(colors.text),
+                        );
+                        if ui
+                            .small_button("Muat ulang")
+                            .on_hover_text("Perbarui daftar file terbaru")
+                            .clicked()
+                        {
+                            self.recent = recent_captures();
+                        }
+                    });
+                    if self.recent.is_empty() {
+                        eframe::egui::Frame::group(ui.style())
+                            .fill(colors.card)
+                            .stroke(eframe::egui::Stroke::new(1.0, colors.border))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    eframe::egui::RichText::new(
+                                        "Belum ada hasil. Ambil screenshot atau rekam layar untuk mulai.",
+                                    )
+                                    .size(14.0)
+                                    .color(colors.secondary),
+                                );
+                            });
+                    } else {
+                        let recent = self.recent.clone();
+                        for path in recent.iter().take(5) {
+                            let name = path
+                                .file_name()
+                                .unwrap_or_default()
+                                .to_string_lossy()
+                                .to_string();
+                            let is_video = path
+                                .extension()
+                                .is_some_and(|ext| ext.eq_ignore_ascii_case("mp4"));
+                            eframe::egui::Frame::group(ui.style())
+                                .fill(colors.card)
+                                .stroke(eframe::egui::Stroke::new(1.0, colors.border))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            eframe::egui::RichText::new(&name)
+                                                .size(14.0)
+                                                .color(colors.text),
+                                        );
+                                        if ui
+                                            .add_sized(
+                                                eframe::egui::vec2(72.0, 36.0),
+                                                eframe::egui::Button::new("Buka"),
+                                            )
+                                            .on_hover_text(if is_video {
+                                                "Buka di editor video"
+                                            } else {
+                                                "Buka di editor gambar"
+                                            })
+                                            .clicked()
+                                        {
+                                            let mode = if is_video {
+                                                "--video-editor"
+                                            } else {
+                                                "--editor"
+                                            };
+                                            spawn_mode_args(mode, &path.display().to_string());
+                                        }
+                                        if !is_video
+                                            && ui
+                                                .add_sized(
+                                                    eframe::egui::vec2(72.0, 36.0),
+                                                    eframe::egui::Button::new("Salin"),
+                                                )
+                                                .on_hover_text("Salin gambar ke clipboard")
+                                                .clicked()
+                                        {
+                                            self.status = match ImageBuffer::load(path)
+                                                .map_err(|error| error.to_string())
+                                                .and_then(|image| {
+                                                    copy_image_to_clipboard(&image)
+                                                }) {
+                                                Ok(()) => {
+                                                    format!("{name} disalin ke clipboard.")
+                                                }
+                                                Err(error) => {
+                                                    format!("Gagal menyalin: {error}")
+                                                }
+                                            };
+                                        }
+                                        if !is_video
+                                            && ui
+                                                .add_sized(
+                                                    eframe::egui::vec2(96.0, 36.0),
+                                                    eframe::egui::Button::new("Sematkan"),
+                                                )
+                                                .on_hover_text(
+                                                    "Sematkan selalu di atas (scroll zoom, seret untuk pindah)",
+                                                )
+                                                .clicked()
+                                        {
+                                            spawn_mode_args(
+                                                "--pin",
+                                                &path.display().to_string(),
+                                            );
+                                        }
+                                    });
+                                });
+                        }
+                    }
+                    if !self.status.is_empty() {
+                        ui.label(
+                            eframe::egui::RichText::new(&self.status)
+                                .size(12.0)
+                                .color(colors.secondary),
+                        );
+                    }
+                    ui.label(
+                        eframe::egui::RichText::new(
+                            "Menutup jendela ini menyembunyikan Hub. Aplikasi tetap berjalan di system tray.",
+                        )
+                        .size(12.0)
+                        .color(colors.secondary),
+                    );
+                    if secondary_button(
+                        ui,
+                        if self.update_busy.load(Ordering::Relaxed) {
+                            "Memeriksa Pembaruan..."
+                        } else {
+                            "Cek Pembaruan"
+                        },
+                        "Periksa versi baru; bila ada, unduh, verifikasi, dan pasang",
+                    )
+                    .clicked()
+                    {
+                        self.check_updates_now();
+                    }
+                    let update_status = self.update_status_text();
+                    if !update_status.is_empty() {
+                        ui.label(
+                            eframe::egui::RichText::new(update_status)
+                                .size(12.0)
+                                .color(colors.secondary),
+                        );
+                    }
+                    if ui
+                        .add_sized(
+                            eframe::egui::vec2(ui.available_width(), 36.0),
+                            eframe::egui::Button::new(
+                                eframe::egui::RichText::new("Keluar").color(colors.red),
+                            ),
+                        )
+                        .on_hover_text("Tutup Luke Capture sepenuhnya, termasuk system tray")
+                        .clicked()
+                    {
+                        self.quit_all(ctx);
+                    }
                 }
                 HubView::Record => {
-                    ui.heading("Rekam Layar");
-                    ui.label("Preset");
-                    for (value, label) in [("hemat", "Hemat 720p30"), ("seimbang", "Seimbang 1080p30"), ("tajam", "Tajam native")] {
-                        ui.radio_value(&mut self.config.recording.preset, value.to_string(), label);
-                    }
-                    ui.checkbox(&mut self.config.recording.microphone, "Mikrofon");
-                    ui.checkbox(&mut self.config.recording.system_audio, "Suara sistem");
-                    ui.label(format!("Indikator: Mikrofon {}, Suara {}", if self.config.recording.microphone {"AKTIF"} else {"MATI"}, if self.config.recording.system_audio {"AKTIF"} else {"MATI"}));
-                    ui.label("Ctrl+Shift+Z saat rekam menandai momen zoom ke sidecar.");
+                    ui.label(
+                        eframe::egui::RichText::new("Rekam Layar")
+                            .size(19.0)
+                            .strong()
+                            .color(colors.text),
+                    );
+                    ui.label(
+                        eframe::egui::RichText::new("Area rekaman")
+                            .size(15.0)
+                            .strong()
+                            .color(colors.text),
+                    );
                     ui.horizontal(|ui| {
-                        ui.label("Countdown detik");
-                        ui.add(eframe::egui::DragValue::new(&mut self.config.recording.countdown_seconds).range(0..=10));
+                        ui.radio_value(
+                            &mut self.record_area_mode,
+                            "fullscreen".to_string(),
+                            "Layar Penuh",
+                        )
+                        .on_hover_text("Rekam seluruh layar");
+                        ui.radio_value(&mut self.record_area_mode, "area".to_string(), "Area")
+                            .on_hover_text("Pilih area dengan overlay sebelum merekam");
+                        ui.radio_value(
+                            &mut self.record_area_mode,
+                            "window".to_string(),
+                            "Jendela",
+                        )
+                        .on_hover_text("Rekam satu jendela yang dipilih");
                     });
-                    if ui.add_sized(eframe::egui::vec2(ui.available_width(), 48.0), eframe::egui::Button::new("Mulai Rekam").fill(accent)).clicked() {
-                        let _ = self.config.save(&default_config_path());
-                        self.launch(ctx, "--record");
+                    if self.record_area_mode == "window" {
+                        if self.record_windows.is_empty() {
+                            ui.label(
+                                eframe::egui::RichText::new(
+                                    "Tidak ada jendela yang dapat dipilih.",
+                                )
+                                .size(14.0)
+                                .color(colors.secondary),
+                            );
+                        } else {
+                            let titles: Vec<String> = self
+                                .record_windows
+                                .iter()
+                                .map(|window| {
+                                    let title: String =
+                                        window.title.chars().take(48).collect();
+                                    format!(
+                                        "{title} ({} x {})",
+                                        window.rect.width, window.rect.height
+                                    )
+                                })
+                                .collect();
+                            let selected = titles
+                                .get(self.record_window_index)
+                                .cloned()
+                                .unwrap_or_default();
+                            eframe::egui::ComboBox::from_label("Jendela")
+                                .selected_text(selected)
+                                .show_ui(ui, |ui| {
+                                    for (index, title) in titles.iter().enumerate() {
+                                        ui.selectable_value(
+                                            &mut self.record_window_index,
+                                            index,
+                                            title,
+                                        );
+                                    }
+                                });
+                        }
                     }
-                    if ui.button("Kembali").clicked() { self.view = HubView::Main; }
+                    ui.label(
+                        eframe::egui::RichText::new("Preset kualitas")
+                            .size(15.0)
+                            .strong()
+                            .color(colors.text),
+                    );
+                    for (value, label, tooltip) in [
+                        (
+                            "hemat",
+                            "Hemat 720p (disarankan)",
+                            "Paling ringan untuk CPU/iGPU lama, file kecil",
+                        ),
+                        (
+                            "seimbang",
+                            "Seimbang 1080p",
+                            "Keseimbangan kualitas dan beban",
+                        ),
+                        (
+                            "tajam",
+                            "Tajam native",
+                            "Resolusi penuh layar, beban paling berat",
+                        ),
+                    ] {
+                        ui.radio_value(
+                            &mut self.config.recording.preset,
+                            value.to_string(),
+                            label,
+                        )
+                        .on_hover_text(tooltip);
+                    }
+                    let allowed_fps: &[u32] = if self.config.recording.preset == "tajam" {
+                        &[30, 60]
+                    } else {
+                        &[24, 30]
+                    };
+                    if !allowed_fps.contains(&self.config.recording.fps) {
+                        self.config.recording.fps = 30;
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label("FPS");
+                        for fps in allowed_fps {
+                            ui.radio_value(
+                                &mut self.config.recording.fps,
+                                *fps,
+                                format!("{fps} FPS"),
+                            );
+                        }
+                    });
+                    if self.config.recording.preset == "tajam" {
+                        ui.label(
+                            eframe::egui::RichText::new(
+                                "Peringatan: Tajam merekam resolusi native. Pada CPU/iGPU lama rekaman bisa patah-patah atau drop frame; Hemat 720p jauh lebih ringan.",
+                            )
+                            .size(14.0)
+                            .color(colors.red),
+                        );
+                    }
+                    ui.label(
+                        eframe::egui::RichText::new("Perangkat audio")
+                            .size(15.0)
+                            .strong()
+                            .color(colors.text),
+                    );
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut self.config.recording.microphone, "Mikrofon");
+                        badge(ui, dark, self.config.recording.microphone);
+                        let level =
+                            f32::from_bits(self.mic_level.load(Ordering::Relaxed));
+                        ui.add(
+                            eframe::egui::ProgressBar::new(level)
+                                .desired_width(144.0)
+                                .text(format!("{:.0}%", level * 100.0)),
+                        )
+                        .on_hover_text("Level mikrofon saat ini");
+                    });
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut self.config.recording.system_audio, "Suara sistem");
+                        badge(ui, dark, self.config.recording.system_audio);
+                        let level =
+                            f32::from_bits(self.system_level.load(Ordering::Relaxed));
+                        ui.add(
+                            eframe::egui::ProgressBar::new(level)
+                                .desired_width(144.0)
+                                .text(format!("{:.0}%", level * 100.0)),
+                        )
+                        .on_hover_text("Level suara sistem saat ini");
+                    });
+                    ui.label(
+                        eframe::egui::RichText::new(
+                            "Perangkat: mikrofon dan suara default Windows. Pilihan perangkat lain belum didukung lapisan audio.",
+                        )
+                        .size(12.0)
+                        .color(colors.secondary),
+                    );
+                    ui.horizontal(|ui| {
+                        ui.label("Hitung mundur");
+                        ui.add(
+                            eframe::egui::DragValue::new(&mut self.countdown_ui)
+                                .range(0..=10)
+                                .suffix(" detik"),
+                        )
+                        .on_hover_text("Angka besar 5-4-3-2-1, Esc untuk batal");
+                    });
+                    ui.label(
+                        eframe::egui::RichText::new("Penyimpanan")
+                            .size(15.0)
+                            .strong()
+                            .color(colors.text),
+                    );
+                    ui.radio_value(
+                        &mut self.ask_save_record,
+                        false,
+                        "Simpan otomatis ke folder default",
+                    );
+                    ui.radio_value(
+                        &mut self.ask_save_record,
+                        true,
+                        "Tanya lokasi penyimpanan setelah rekam",
+                    );
+                    ui.label(
+                        eframe::egui::RichText::new(
+                            "Ctrl+Shift+Z saat rekam menandai momen zoom ke file .lcmeta.json.",
+                        )
+                        .size(12.0)
+                        .color(colors.secondary),
+                    );
+                    if primary_button(ui, dark, "Mulai Rekam", "Mulai setelah hitung mundur")
+                        .clicked()
+                    {
+                        self.prefs.ask_save_location = self.ask_save_record;
+                        self.save_all();
+                        let ask = self.ask_save_record;
+                        let area_mode = self.record_area_mode.clone();
+                        match area_mode.as_str() {
+                            "area" => {
+                                if ask {
+                                    self.launch(ctx, "--record-area", &["--ask-save"]);
+                                } else {
+                                    self.launch(ctx, "--record-area", &[]);
+                                }
+                            }
+                            "window" => {
+                                if let Some(window) =
+                                    self.record_windows.get(self.record_window_index)
+                                {
+                                    let rect = window.rect;
+                                    let args = [
+                                        rect.x.to_string(),
+                                        rect.y.to_string(),
+                                        rect.width.to_string(),
+                                        rect.height.to_string(),
+                                    ];
+                                    if ask {
+                                        self.launch(
+                                            ctx,
+                                            "--record",
+                                            &[&args[0], &args[1], &args[2], &args[3], "--ask-save"],
+                                        );
+                                    } else {
+                                        self.launch(
+                                            ctx,
+                                            "--record",
+                                            &[&args[0], &args[1], &args[2], &args[3]],
+                                        );
+                                    }
+                                } else {
+                                    self.status =
+                                        "Pilih jendela dulu sebelum merekam.".to_string();
+                                }
+                            }
+                            _ => {
+                                if ask {
+                                    self.launch(ctx, "--record", &["--ask-save"]);
+                                } else {
+                                    self.launch(ctx, "--record", &[]);
+                                }
+                            }
+                        }
+                    }
+                    if secondary_button(ui, "Kembali", "Kembali ke Hub").clicked() {
+                        self.stop_level_meter();
+                        self.view = HubView::Main;
+                    }
+                    if !self.status.is_empty() {
+                        ui.label(
+                            eframe::egui::RichText::new(&self.status)
+                                .size(12.0)
+                                .color(colors.secondary),
+                        );
+                    }
                 }
                 HubView::Settings => {
-                    ui.heading("Pengaturan");
-                    ui.label("Folder hasil");
-                    ui.text_edit_singleline(&mut self.config.output_directory);
-                    if ui.button("Buka Folder Hasil").clicked() { open_captures_folder(); }
-                    ui.checkbox(&mut self.config.open_editor_after_capture, "Buka editor setelah capture");
+                    ui.label(
+                        eframe::egui::RichText::new("Pengaturan")
+                            .size(19.0)
+                            .strong()
+                            .color(colors.text),
+                    );
+                    ui.label(
+                        eframe::egui::RichText::new("Folder hasil")
+                            .size(15.0)
+                            .strong()
+                            .color(colors.text),
+                    );
+                    // Always the actual resolved path, never the empty RC4 field.
+                    ui.add_sized(
+                        eframe::egui::vec2(ui.available_width(), 36.0),
+                        eframe::egui::TextEdit::singleline(&mut self.config.output_directory),
+                    )
+                    .on_hover_text("Folder tujuan screenshot dan rekaman");
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_sized(
+                                eframe::egui::vec2(160.0, 36.0),
+                                eframe::egui::Button::new("Pilih Folder..."),
+                            )
+                            .on_hover_text("Pilih folder hasil dengan dialog Windows")
+                            .clicked()
+                            && let Some(folder) = pick_folder_dialog(
+                                &self.config.resolved_output_directory(),
+                            )
+                        {
+                            self.config.output_directory = folder.display().to_string();
+                        }
+                        if ui
+                            .add_sized(
+                                eframe::egui::vec2(160.0, 36.0),
+                                eframe::egui::Button::new("Buka Folder Hasil"),
+                            )
+                            .clicked()
+                        {
+                            open_captures_folder();
+                        }
+                    });
+                    ui.checkbox(
+                        &mut self.prefs.ask_save_location,
+                        "Selalu tanya lokasi penyimpanan setiap kali menyimpan",
+                    )
+                    .on_hover_text("Dialog Simpan Sebagai muncul setiap screenshot/rekaman selesai");
+                    ui.checkbox(
+                        &mut self.prefs.auto_update_check,
+                        "Cek pembaruan otomatis",
+                    )
+                    .on_hover_text("Matikan untuk tidak memeriksa versi baru secara otomatis");
+                    ui.horizontal(|ui| {
+                        ui.label("Kanal pembaruan");
+                        ui.radio_value(
+                            &mut self.config.update_channel,
+                            UpdateChannel::Stable,
+                            "Stable",
+                        );
+                        ui.radio_value(
+                            &mut self.config.update_channel,
+                            UpdateChannel::PreRelease,
+                            "Pre-release",
+                        );
+                    });
+                    if secondary_button(
+                        ui,
+                        if self.update_busy.load(Ordering::Relaxed) {
+                            "Memeriksa Pembaruan..."
+                        } else {
+                            "Cek Pembaruan"
+                        },
+                        "Periksa versi baru; bila ada, unduh, verifikasi, dan pasang",
+                    )
+                    .clicked()
+                    {
+                        self.check_updates_now();
+                    }
+                    let update_status = self.update_status_text();
+                    if !update_status.is_empty() {
+                        ui.label(
+                            eframe::egui::RichText::new(update_status)
+                                .size(12.0)
+                                .color(colors.secondary),
+                        );
+                    }
+                    ui.label(
+                        eframe::egui::RichText::new(format!(
+                            "Versi terpasang: {}",
+                            env!("CARGO_PKG_VERSION")
+                        ))
+                        .size(12.0)
+                        .color(colors.secondary),
+                    );
+                    ui.horizontal(|ui| {
+                        ui.label("Tema");
+                        for (value, label) in
+                            [("system", "Sistem"), ("light", "Terang"), ("dark", "Gelap")]
+                        {
+                            if ui
+                                .radio_value(&mut self.prefs.theme, value.to_string(), label)
+                                .clicked()
+                            {
+                                self.applied_dark = None;
+                            }
+                        }
+                    });
+                    ui.checkbox(
+                        &mut self.config.open_editor_after_capture,
+                        "Buka editor setelah capture",
+                    );
                     ui.checkbox(&mut self.config.copy_to_clipboard, "Salin ke clipboard");
                     ui.horizontal(|ui| {
                         ui.label("Klik kiri tray");
-                        ui.radio_value(&mut self.config.tray_left_click, "hub".to_string(), "Control Hub");
-                        ui.radio_value(&mut self.config.tray_left_click, "snip".to_string(), "Ambil Area");
+                        ui.radio_value(
+                            &mut self.config.tray_left_click,
+                            "hub".to_string(),
+                            "Control Hub",
+                        );
+                        ui.radio_value(
+                            &mut self.config.tray_left_click,
+                            "snip".to_string(),
+                            "Ambil Area",
+                        );
                     });
-                    ui.label(format!("FFmpeg opsional: {}", if std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("ffmpeg.exe").exists())).unwrap_or(false) { "Ada" } else { "Belum dipasang" }));
-                    ui.label("Hotkey: Ctrl+Shift+S area, Ctrl+Shift+F layar penuh, Ctrl+Shift+R rekam.");
-                    if ui.button("Simpan Pengaturan").clicked() {
-                        self.status = match self.config.save(&default_config_path()) {
-                            Ok(()) => "Pengaturan tersimpan.".to_string(),
-                            Err(error) => format!("Gagal menyimpan: {error}"),
-                        };
+                    ui.label(
+                        eframe::egui::RichText::new(format!(
+                            "FFmpeg opsional: {}",
+                            if std::env::current_exe()
+                                .ok()
+                                .and_then(|p| p.parent().map(|d| d.join("ffmpeg.exe").exists()))
+                                .unwrap_or(false)
+                            {
+                                "Ada"
+                            } else {
+                                "Belum dipasang"
+                            }
+                        ))
+                        .size(12.0)
+                        .color(colors.secondary),
+                    );
+                    ui.label(
+                        eframe::egui::RichText::new(
+                            "Hotkey: Ctrl+Shift+S area, Ctrl+Shift+F layar penuh, Ctrl+Shift+R rekam, Ctrl+Shift+Z penanda zoom.",
+                        )
+                        .size(12.0)
+                        .color(colors.secondary),
+                    );
+                    if primary_button(ui, dark, "Simpan Pengaturan", "Simpan semua pengaturan")
+                        .clicked()
+                    {
+                        self.ask_save_record = self.prefs.ask_save_location;
+                        self.save_all();
                     }
-                    if ui.button("Buka config.toml (lanjutan)").clicked() { open_settings(); }
-                    if ui.button("Kembali").clicked() { self.view = HubView::Main; }
-                    if !self.status.is_empty() { ui.label(&self.status); }
+                    if secondary_button(ui, "Buka config.toml (lanjutan)", "Edit konfigurasi mentah")
+                        .clicked()
+                    {
+                        open_settings();
+                    }
+                    if secondary_button(ui, "Kembali", "Kembali ke Hub").clicked() {
+                        self.view = HubView::Main;
+                    }
+                    if !self.status.is_empty() {
+                        ui.label(
+                            eframe::egui::RichText::new(&self.status)
+                                .size(12.0)
+                                .color(colors.secondary),
+                        );
+                    }
                 }
             }
         });
     }
 }
 
-fn run_hub() -> Result<(), String> {
+fn run_hub(initial_view: HubView) -> Result<(), String> {
     spawn_mode("--tray");
     if signal_existing_hub() {
         return Ok(());
     }
-    let config = Config::load(&default_config_path()).unwrap_or_default();
+    // Lifecycle events: tray "Keluar" asks the Hub to close; a second
+    // launch asks the existing Hub to come to the foreground.
+    std::thread::spawn(|| unsafe {
+        if let Ok(event) = CreateEventW(None, true, false, w!("Local\\LukeCapture.QuitHub")) {
+            let _ = WaitForSingleObject(event, INFINITE);
+            HUB_QUIT_REQUESTED.store(true, Ordering::Relaxed);
+            let _ = CloseHandle(event);
+        }
+    });
+    std::thread::spawn(|| unsafe {
+        if let Ok(event) = CreateEventW(None, false, false, w!("Local\\LukeCapture.ShowHub")) {
+            loop {
+                let _ = WaitForSingleObject(event, INFINITE);
+                HUB_SHOW_REQUESTED.store(true, Ordering::Relaxed);
+            }
+        }
+    });
+    let mut config = Config::load(&default_config_path()).unwrap_or_default();
+    if config.output_directory.trim().is_empty() {
+        // RC4 bug: the Settings field showed the empty config value instead
+        // of the folder actually used.
+        config.output_directory = config.resolved_output_directory().display().to_string();
+    }
+    if crate::capture::RecordingPreset::parse(&config.recording.preset).is_none() {
+        config.recording.preset = "hemat".to_string();
+    }
+    let prefs = load_ui_prefs();
+    // Merged prefs (config primary, legacy fallback) become the config
+    // values the Hub shows and the auto-update toggle obeys.
+    prefs.apply_to_config(&mut config);
+    let countdown_ui = if config.recording.countdown_seconds == 0 {
+        5
+    } else {
+        config.recording.countdown_seconds.min(10)
+    };
+    let ask_save_record = prefs.ask_save_location;
+    let update_status = Arc::new(std::sync::Mutex::new(String::new()));
+    let update_busy = Arc::new(AtomicBool::new(false));
+    let update_exit = Arc::new(AtomicBool::new(false));
+    if config.check_updates_auto {
+        // Automatic check on Hub open: background thread, report only,
+        // never blocks or delays the window.
+        spawn_update_check(
+            config.update_channel,
+            false,
+            update_status.clone(),
+            update_busy.clone(),
+            update_exit.clone(),
+        );
+    }
+    let recent = recent_captures();
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Glow,
         viewport: eframe::egui::ViewportBuilder::default()
-            .with_inner_size([520.0, 520.0])
-            .with_min_inner_size([440.0, 440.0])
-            .with_max_inner_size([760.0, 760.0])
+            .with_inner_size([560.0, 680.0])
+            .with_min_inner_size([480.0, 600.0])
+            .with_max_inner_size([760.0, 900.0])
             .with_resizable(true),
         ..Default::default()
     };
@@ -448,11 +1552,31 @@ fn run_hub() -> Result<(), String> {
         "Luke Capture",
         options,
         Box::new(move |_cc| {
-            Ok(Box::new(HubApp {
-                view: HubView::Main,
+            let mut app = HubApp {
+                view: initial_view,
                 config,
+                prefs,
                 status: String::new(),
-            }))
+                recent,
+                intentional_close: false,
+                system_dark: None,
+                applied_dark: None,
+                record_area_mode: "fullscreen".to_string(),
+                record_window_index: 0,
+                record_windows: list_windows().unwrap_or_default(),
+                ask_save_record,
+                countdown_ui,
+                level_stop: None,
+                mic_level: Arc::new(AtomicU32::new(0)),
+                system_level: Arc::new(AtomicU32::new(0)),
+                update_status,
+                update_busy,
+                update_exit,
+            };
+            if initial_view == HubView::Record {
+                app.start_level_meter();
+            }
+            Ok(Box::new(app))
         }),
     )
     .map_err(|error| format!("Control Hub OpenGL gagal dibuka: {error}"))
@@ -509,6 +1633,20 @@ fn run_tray() -> Result<(), String> {
 
         add_tray_icon(hwnd)?;
         register_hotkeys(hwnd);
+        // Hub "Keluar" asks the tray to close everything via this event.
+        let tray_hwnd = hwnd.0 as isize;
+        std::thread::spawn(move || {
+            if let Ok(event) = CreateEventW(None, true, false, w!("Local\\LukeCapture.QuitTray")) {
+                let _ = WaitForSingleObject(event, INFINITE);
+                let _ = PostMessageW(
+                    Some(HWND(tray_hwnd as *mut c_void)),
+                    WM_COMMAND,
+                    WPARAM(MENU_QUIT),
+                    LPARAM(0),
+                );
+                let _ = CloseHandle(event);
+            }
+        });
 
         let mut message = MSG::default();
         loop {
@@ -531,15 +1669,16 @@ fn run_tray() -> Result<(), String> {
 fn register_hotkeys(hwnd: HWND) {
     let mut failed = Vec::new();
     unsafe {
-        for (id, key, label) in [
-            (HOTKEY_REGION, 'S', "Ctrl+Shift+S"),
-            (HOTKEY_FULLSCREEN, 'F', "Ctrl+Shift+F"),
-            (HOTKEY_RECORD, 'R', "Ctrl+Shift+R"),
-            (HOTKEY_ZOOM, 'Z', "Ctrl+Shift+Z"),
-            (HOTKEY_ZOOM, 'Z', "Ctrl+Shift+Z"),
-        ] {
-            if RegisterHotKey(Some(hwnd), id, MOD_CONTROL | MOD_SHIFT, key as u32).is_err() {
-                failed.push(label);
+        for hotkey in HOTKEYS {
+            if RegisterHotKey(
+                Some(hwnd),
+                hotkey.id,
+                MOD_CONTROL | MOD_SHIFT,
+                hotkey.key as u32,
+            )
+            .is_err()
+            {
+                failed.push(hotkey.label);
             }
         }
         let print_screen = TRAY_STATE.with(|state| {
@@ -635,13 +1774,25 @@ unsafe extern "system" fn tray_window_proc(
                 match wparam.0 as i32 {
                     HOTKEY_REGION | HOTKEY_PRINT_SCREEN => spawn_mode("--overlay"),
                     HOTKEY_FULLSCREEN => spawn_mode("--fullscreen"),
-                    HOTKEY_RECORD => spawn_mode("--record"),
+                    HOTKEY_RECORD => toggle_recording(),
                     HOTKEY_ZOOM => {
-                        let _ = std::fs::write(
-                            std::env::temp_dir().join("luke-capture-zoom-marker.txt"),
-                            "zoom",
-                        );
-                        toast("Luke Capture", "Penanda zoom dicatat.");
+                        // Append (never overwrite): many markers per recording,
+                        // merged into .lcmeta.json by the record process.
+                        match append_zoom_marker() {
+                            Ok(()) => {
+                                std::thread::spawn(|| {
+                                    toast("Luke Capture", "Penanda zoom dicatat.")
+                                });
+                            }
+                            Err(error) => {
+                                crate::logging::log(&format!(
+                                    "Penanda zoom gagal dicatat: {error}"
+                                ));
+                                std::thread::spawn(|| {
+                                    toast("Luke Capture", "Penanda zoom gagal dicatat.")
+                                });
+                            }
+                        }
                     }
                     _ => {}
                 }
@@ -659,12 +1810,15 @@ unsafe extern "system" fn tray_window_proc(
                 match command {
                     MENU_REGION => spawn_mode("--overlay"),
                     MENU_FULLSCREEN => spawn_mode("--fullscreen"),
-                    MENU_RECORD => spawn_mode("--record"),
+                    MENU_RECORD => toggle_recording(),
                     MENU_EDITOR => spawn_mode("--editor"),
                     MENU_HUB => spawn_mode("--hub"),
                     MENU_FOLDER => open_captures_folder(),
-                    MENU_SETTINGS => spawn_mode("--hub"),
+                    MENU_SETTINGS => spawn_mode_args_list("--hub", &["--settings"]),
                     MENU_QUIT => {
+                        // Keluar = tutup total: Hub, recording, and tray.
+                        signal_named_event(w!("Local\\LukeCapture.QuitHub"));
+                        signal_named_event(w!("Local\\LukeCapture.RecordStop"));
                         remove_tray_icon(hwnd);
                         PostQuitMessage(0);
                     }
@@ -750,18 +1904,24 @@ fn show_tray_menu(hwnd: HWND) {
     }
 }
 
-fn spawn_mode(mode: &str) {
-    spawn_mode_args(mode, "");
+pub fn spawn_mode(mode: &str) {
+    spawn_mode_args_list(mode, &[]);
 }
 
 fn spawn_mode_args(mode: &str, argument: &str) {
+    spawn_mode_args_list(mode, &[argument]);
+}
+
+pub fn spawn_mode_args_list(mode: &str, arguments: &[&str]) {
     let result = std::env::current_exe()
         .map_err(|e| e.to_string())
         .and_then(|exe| {
             let mut command = Command::new(exe);
             command.arg(mode);
-            if !argument.is_empty() {
-                command.arg(argument);
+            for argument in arguments {
+                if !argument.is_empty() {
+                    command.arg(argument);
+                }
             }
             command.spawn().map_err(|e| e.to_string())
         });
@@ -979,6 +2139,9 @@ fn capture_and_finish(rect: Rect) -> Result<(), String> {
     if config.delay_seconds > 0 {
         std::thread::sleep(std::time::Duration::from_secs(config.delay_seconds as u64));
     }
+    // Hub/overlay was just hidden or closed; give DWM 200 ms to remove it
+    // from the composited desktop before reading pixels.
+    std::thread::sleep(std::time::Duration::from_millis(200));
     let (image, _backend) = capture_with_fallback(rect, config.include_cursor, |area| {
         capture_gdi_cursor(area, config.include_cursor)
     })?;
@@ -993,7 +2156,34 @@ fn capture_and_finish(rect: Rect) -> Result<(), String> {
     std::fs::create_dir_all(&directory)
         .map_err(|error| format!("Folder output tidak dapat dibuat: {error}"))?;
     let stem = timestamp_stem(&config.filename_pattern);
-    let path = unique_output_path(&directory, &stem, config.image_format.extension());
+    let default_path = unique_output_path(&directory, &stem, config.image_format.extension());
+    let prefs = load_ui_prefs();
+    let path = if prefs.ask_save_location {
+        let default_name = default_path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string();
+        let initial = last_save_dir_or(&directory);
+        match save_as_dialog(
+            "Simpan Screenshot Sebagai",
+            &initial,
+            &default_name,
+            "Gambar",
+            &format!("*.{}", config.image_format.extension()),
+            config.image_format.extension(),
+        ) {
+            Some(chosen) => chosen,
+            None => {
+                // Cancel is not an error: nothing is written, Hub returns.
+                toast("Luke Capture", "Penyimpanan dibatalkan.");
+                spawn_mode("--hub");
+                return Ok(());
+            }
+        }
+    } else {
+        default_path
+    };
     image
         .save(&path, config.image_format)
         .map_err(|error| error.to_string())?;
@@ -1006,20 +2196,83 @@ fn capture_and_finish(rect: Rect) -> Result<(), String> {
             clipboard_note
         ),
     );
-    if config.open_editor_after_capture
-        && let Err(error) = open_editor_with_handoff(path.clone(), false)
-    {
-        crate::logging::log(&format!("Editor gagal dibuka: {error}"));
-        show_error_box(
-            "Luke Capture - Editor gagal dibuka",
-            &format!(
-                "{error}\n\nScreenshot aman di {}. Folder akan dibuka.",
-                path.display()
-            ),
-        );
-        open_path(path.parent().unwrap_or(&path));
+    if config.open_editor_after_capture {
+        match open_editor_with_handoff(path.clone(), false) {
+            Ok(()) => bring_window_to_foreground(w!("Luke Capture Editor")),
+            Err(error) => {
+                crate::logging::log(&format!("Editor gagal dibuka: {error}"));
+                show_error_box(
+                    "Luke Capture - Editor gagal dibuka",
+                    &format!(
+                        "{error}\n\nScreenshot aman di {}. Folder akan dibuka.",
+                        path.display()
+                    ),
+                );
+                open_path(path.parent().unwrap_or(&path));
+            }
+        }
+    } else {
+        quick_action_bar(&path, &image);
     }
     Ok(())
+}
+
+/// Polls briefly for a just-spawned window and brings it to the foreground.
+fn bring_window_to_foreground(title: PCWSTR) {
+    for _ in 0..30 {
+        unsafe {
+            if let Ok(hwnd) = FindWindowW(None, title)
+                && !hwnd.is_invalid()
+            {
+                let _ = SetForegroundWindow(hwnd);
+                return;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+/// Screenshot finished without auto-editor: Quick Action Bar with a way
+/// back to the Hub.
+fn quick_action_bar(path: &Path, image: &ImageBuffer) {
+    loop {
+        let body = format!("Screenshot tersimpan:\n{}", path.display());
+        match action_dialog(
+            "Screenshot Tersimpan",
+            &body,
+            &[
+                "Buka Editor",
+                "Salin ke Clipboard",
+                "Sematkan",
+                "Buka Folder",
+                "Kembali ke Hub",
+            ],
+        ) {
+            Some(0) => {
+                if let Err(error) = open_editor_with_handoff(path.to_path_buf(), false) {
+                    crate::logging::log(&format!("Editor gagal dibuka: {error}"));
+                    show_error_box("Luke Capture", &format!("Editor gagal dibuka: {error}"));
+                } else {
+                    bring_window_to_foreground(w!("Luke Capture Editor"));
+                }
+                return;
+            }
+            Some(1) => match copy_image_to_clipboard(image) {
+                Ok(()) => toast("Luke Capture", "Screenshot disalin ke clipboard."),
+                Err(error) => {
+                    crate::logging::log(&format!("Clipboard gagal: {error}"));
+                    toast("Luke Capture", "Gagal menyalin ke clipboard.");
+                }
+            },
+            Some(2) => spawn_mode_args("--pin", &path.display().to_string()),
+            Some(3) => open_path(path.parent().unwrap_or(path)),
+            Some(4) => {
+                spawn_mode("--hub");
+                return;
+            }
+            _ => return,
+        }
+    }
 }
 
 fn open_editor_with_handoff(media_path: PathBuf, temporary: bool) -> Result<(), String> {
@@ -1094,6 +2347,14 @@ pub fn copy_image_to_clipboard(image: &ImageBuffer) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Default, Clone, Copy, PartialEq)]
+enum OverlayMode {
+    #[default]
+    Area,
+    Window,
+    Fullscreen,
+}
+
 #[derive(Default)]
 struct OverlayState {
     virtual_rect: Rect,
@@ -1103,17 +2364,79 @@ struct OverlayState {
     selected: Option<Rect>,
     cancelled: bool,
     background: Option<ImageBuffer>,
+    dimmed_bgra: Vec<u8>,
+    clean_bgra: Vec<u8>,
     window_edges: Vec<Rect>,
+    mode: OverlayMode,
+    hover_window: Option<Rect>,
 }
 
 thread_local! {
     static OVERLAY_STATE: RefCell<OverlayState> = RefCell::new(OverlayState::default());
 }
 
+/// Mode bar segments: (label, mode). `None` mode = Batal.
+const OVERLAY_SEGMENTS: [(&str, Option<OverlayMode>); 4] = [
+    ("Area", Some(OverlayMode::Area)),
+    ("Jendela", Some(OverlayMode::Window)),
+    ("Layar Penuh", Some(OverlayMode::Fullscreen)),
+    ("Batal (Esc)", None),
+];
+
+fn overlay_segment_rects(width: i32) -> Vec<RECT> {
+    let widths = [88, 112, 144, 128];
+    let total: i32 = widths.iter().sum();
+    let mut x = (width - total) / 2;
+    widths
+        .iter()
+        .map(|segment_width| {
+            let rect = RECT {
+                left: x,
+                top: 16,
+                right: x + segment_width,
+                bottom: 16 + 40,
+            };
+            x += segment_width;
+            rect
+        })
+        .collect()
+}
+
 fn run_overlay() -> Result<(), String> {
+    match run_overlay_select()? {
+        Some(rect) => capture_and_finish(rect),
+        None => {
+            // Esc/Batal: Hub foreground lagi.
+            spawn_mode("--hub");
+            Ok(())
+        }
+    }
+}
+
+/// Shows the selection overlay and returns the chosen rectangle, or `None`
+/// on Esc/Batal/right-click. Shared by screenshot and record-area.
+pub fn run_overlay_select() -> Result<Option<Rect>, String> {
     let virtual_rect = virtual_screen_rect()?;
-    std::thread::sleep(std::time::Duration::from_millis(250));
+    // Hub was just hidden/closed: wait for DWM before the background shot.
+    std::thread::sleep(std::time::Duration::from_millis(200));
     let background = capture_gdi(virtual_rect).ok();
+    let (dimmed_bgra, clean_bgra) = match &background {
+        Some(image) => {
+            let mut clean = image.rgba.clone();
+            for pixel in clean.as_chunks_mut::<4>().0 {
+                pixel.swap(0, 2);
+                pixel[3] = 255;
+            }
+            let mut dimmed = clean.clone();
+            for pixel in dimmed.as_chunks_mut::<4>().0 {
+                pixel[0] = (pixel[0] as u16 * 45 / 100) as u8;
+                pixel[1] = (pixel[1] as u16 * 45 / 100) as u8;
+                pixel[2] = (pixel[2] as u16 * 45 / 100) as u8;
+            }
+            (dimmed, clean)
+        }
+        None => (Vec::new(), Vec::new()),
+    };
     let window_edges = list_windows()
         .map(|windows| windows.into_iter().map(|window| window.rect).collect())
         .unwrap_or_default();
@@ -1121,6 +2444,8 @@ fn run_overlay() -> Result<(), String> {
         *state.borrow_mut() = OverlayState {
             virtual_rect,
             background,
+            dimmed_bgra,
+            clean_bgra,
             window_edges,
             ..Default::default()
         }
@@ -1179,15 +2504,19 @@ fn run_overlay() -> Result<(), String> {
         (state.selected, state.cancelled)
     });
     if cancelled {
-        return Ok(());
+        return Ok(None);
     }
-    let selected = selected.ok_or_else(|| "Area screenshot belum dipilih.".to_string())?;
-    if selected.width < 2 || selected.height < 2 {
-        return Ok(());
+    match selected {
+        Some(rect) if rect.width >= 2 && rect.height >= 2 => Ok(Some(rect)),
+        _ => Ok(None),
     }
-    // Give DWM one frame to remove the overlay before GDI reads pixels.
-    std::thread::sleep(std::time::Duration::from_millis(80));
-    capture_and_finish(selected)
+}
+
+fn overlay_local_point(lparam: LPARAM) -> (i32, i32) {
+    (
+        (lparam.0 & 0xffff) as i16 as i32,
+        ((lparam.0 >> 16) & 0xffff) as i16 as i32,
+    )
 }
 
 unsafe extern "system" fn overlay_window_proc(
@@ -1199,22 +2528,74 @@ unsafe extern "system" fn overlay_window_proc(
     unsafe {
         match message {
             WM_LBUTTONDOWN => {
+                let local = overlay_local_point(lparam);
                 let point = overlay_point(lparam);
+                let mut finished = false;
                 OVERLAY_STATE.with(|state| {
                     let mut state = state.borrow_mut();
-                    state.start = Some(point);
-                    state.current = Some(point);
-                    state.dragging = true;
+                    // Mode bar first: Area | Jendela | Layar Penuh | Batal.
+                    let segments = overlay_segment_rects(state.virtual_rect.width as i32);
+                    for (index, segment) in segments.iter().enumerate() {
+                        if local.0 >= segment.left
+                            && local.0 < segment.right
+                            && local.1 >= segment.top
+                            && local.1 < segment.bottom
+                        {
+                            match OVERLAY_SEGMENTS[index].1 {
+                                Some(OverlayMode::Fullscreen) => {
+                                    state.selected = Some(state.virtual_rect);
+                                    finished = true;
+                                }
+                                Some(mode) => state.mode = mode,
+                                None => {
+                                    state.cancelled = true;
+                                    finished = true;
+                                }
+                            }
+                            return;
+                        }
+                    }
+                    match state.mode {
+                        OverlayMode::Window => {
+                            if let Some(rect) = state.hover_window {
+                                state.selected = Some(rect);
+                                finished = true;
+                            }
+                        }
+                        _ => {
+                            state.start = Some(point);
+                            state.current = Some(point);
+                            state.dragging = true;
+                        }
+                    }
                 });
-                SetCapture(hwnd);
+                if finished {
+                    PostQuitMessage(0);
+                } else {
+                    SetCapture(hwnd);
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
                 LRESULT(0)
             }
             WM_MOUSEMOVE => {
                 let point = overlay_point(lparam);
                 OVERLAY_STATE.with(|state| {
                     let mut state = state.borrow_mut();
-                    if state.dragging {
-                        state.current = Some(point);
+                    state.current = Some(point);
+                    if state.mode == OverlayMode::Window {
+                        state.hover_window = state
+                            .window_edges
+                            .iter()
+                            .filter(|rect| {
+                                point.0 >= rect.x
+                                    && point.0 < rect.right()
+                                    && point.1 >= rect.y
+                                    && point.1 < rect.bottom()
+                                    && rect.width >= 40
+                                    && rect.height >= 40
+                            })
+                            .min_by_key(|rect| rect.width as u64 * rect.height as u64)
+                            .copied();
                     }
                 });
                 let _ = InvalidateRect(Some(hwnd), None, false);
@@ -1222,16 +2603,22 @@ unsafe extern "system" fn overlay_window_proc(
             }
             WM_LBUTTONUP => {
                 let point = overlay_point(lparam);
+                let mut finished = false;
                 OVERLAY_STATE.with(|state| {
                     let mut state = state.borrow_mut();
-                    if let Some(start) = state.start {
-                        state.selected =
-                            Some(Rect::from_corners(start.0, start.1, point.0, point.1));
+                    if state.dragging {
+                        if let Some(start) = state.start {
+                            state.selected =
+                                Some(Rect::from_corners(start.0, start.1, point.0, point.1));
+                        }
+                        state.dragging = false;
+                        finished = true;
                     }
-                    state.dragging = false;
                 });
                 let _ = ReleaseCapture();
-                PostQuitMessage(0);
+                if finished {
+                    PostQuitMessage(0);
+                }
                 LRESULT(0)
             }
             WM_KEYDOWN if wparam.0 == VK_ESCAPE.0 as usize => {
@@ -1259,20 +2646,21 @@ unsafe extern "system" fn overlay_window_proc(
 }
 
 fn overlay_point(lparam: LPARAM) -> (i32, i32) {
-    let x = (lparam.0 & 0xffff) as i16 as i32;
-    let y = ((lparam.0 >> 16) & 0xffff) as i16 as i32;
+    let (x, y) = overlay_local_point(lparam);
     OVERLAY_STATE.with(|state| {
         let state = state.borrow();
         let mut point = (state.virtual_rect.x + x, state.virtual_rect.y + y);
-        for rect in &state.window_edges {
-            for edge in [rect.x, rect.right()] {
-                if (point.0 - edge).abs() <= 8 {
-                    point.0 = edge;
+        if state.mode == OverlayMode::Area {
+            for rect in &state.window_edges {
+                for edge in [rect.x, rect.right()] {
+                    if (point.0 - edge).abs() <= 8 {
+                        point.0 = edge;
+                    }
                 }
-            }
-            for edge in [rect.y, rect.bottom()] {
-                if (point.1 - edge).abs() <= 8 {
-                    point.1 = edge;
+                for edge in [rect.y, rect.bottom()] {
+                    if (point.1 - edge).abs() <= 8 {
+                        point.1 = edge;
+                    }
                 }
             }
         }
@@ -1284,37 +2672,40 @@ fn paint_overlay(hwnd: HWND) {
     unsafe {
         let mut paint = PAINTSTRUCT::default();
         let hdc = BeginPaint(hwnd, &mut paint);
-        let (virtual_rect, selection, background, current) = OVERLAY_STATE.with(|state| {
+        let snapshot = OVERLAY_STATE.with(|state| {
             let state = state.borrow();
-            let selection = match (state.start, state.current) {
-                (Some(start), Some(current)) => {
-                    Some(Rect::from_corners(start.0, start.1, current.0, current.1))
-                }
-                _ => None,
+            let selection = match state.mode {
+                OverlayMode::Window => state.hover_window,
+                _ => match (state.start, state.current) {
+                    (Some(start), Some(current)) if state.dragging => {
+                        Some(Rect::from_corners(start.0, start.1, current.0, current.1))
+                    }
+                    _ => None,
+                },
             };
             (
                 state.virtual_rect,
                 selection,
                 state.background.clone(),
+                state.dimmed_bgra.clone(),
+                state.clean_bgra.clone(),
                 state.current,
+                state.mode,
             )
         });
+        let (virtual_rect, selection, background, dimmed, clean, current, mode) = snapshot;
         let width = virtual_rect.width as i32;
         let height = virtual_rect.height as i32;
         let memory_dc = CreateCompatibleDC(Some(hdc));
         let bitmap = CreateCompatibleBitmap(hdc, width, height);
         let old_bitmap = SelectObject(memory_dc, bitmap.into());
+        let scale = dpi_scale();
+        let font = segoe_font(14, 600, scale, false);
+        let small_font = segoe_font(12, 400, scale, true);
+        let old_font = SelectObject(memory_dc, font.into());
+        let _ = SetBkMode(memory_dc, TRANSPARENT);
 
-        // Clean snapshot every frame: dimmed full screen, bright selection.
         if let Some(background) = &background {
-            let mut dimmed = background.rgba.clone();
-            for pixel in dimmed.as_chunks_mut::<4>().0 {
-                pixel.swap(0, 2);
-                pixel[0] = (pixel[0] as u16 * 45 / 100) as u8;
-                pixel[1] = (pixel[1] as u16 * 45 / 100) as u8;
-                pixel[2] = (pixel[2] as u16 * 45 / 100) as u8;
-                pixel[3] = 255;
-            }
             let mut info = BITMAPINFO::default();
             info.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
             info.bmiHeader.biWidth = background.width as i32;
@@ -1332,17 +2723,12 @@ fn paint_overlay(hwnd: HWND) {
                 0,
                 background.width as i32,
                 background.height as i32,
-                Some(dimmed.as_ptr() as *const _),
+                Some(dimmed.as_ptr() as *const c_void),
                 &info,
                 DIB_RGB_COLORS,
                 SRCCOPY,
             );
             if let Some(selection) = selection {
-                let mut clean = background.rgba.clone();
-                for pixel in clean.as_chunks_mut::<4>().0 {
-                    pixel.swap(0, 2);
-                    pixel[3] = 255;
-                }
                 let left = selection.x - virtual_rect.x;
                 let top = selection.y - virtual_rect.y;
                 let _ = StretchDIBits(
@@ -1355,7 +2741,7 @@ fn paint_overlay(hwnd: HWND) {
                     top,
                     selection.width as i32,
                     selection.height as i32,
-                    Some(clean.as_ptr() as *const _),
+                    Some(clean.as_ptr() as *const c_void),
                     &info,
                     DIB_RGB_COLORS,
                     SRCCOPY,
@@ -1363,70 +2749,179 @@ fn paint_overlay(hwnd: HWND) {
             }
         }
 
+        // Mode bar: Area | Jendela | Layar Penuh | Batal (Esc).
+        // White on near-black (contrast > 14:1); active segment teal.
+        let segments = overlay_segment_rects(width);
+        for (index, segment) in segments.iter().enumerate() {
+            let active = OVERLAY_SEGMENTS[index].1 == Some(mode);
+            let brush = CreateSolidBrush(if active {
+                COLORREF(0x006E_760F) // teal #0F766E in BGR
+            } else {
+                COLORREF(0x0017_1311)
+            });
+            let _ = FillRect(memory_dc, segment, brush);
+            let _ = DeleteObject(brush.into());
+            let label: Vec<u16> = OVERLAY_SEGMENTS[index].0.encode_utf16().collect();
+            let mut extent = SIZE::default();
+            let _ = GetTextExtentPoint32W(memory_dc, &label, &mut extent);
+            let _ = SetTextColor(memory_dc, COLORREF(0x00FF_FFFF));
+            let _ = TextOutW(
+                memory_dc,
+                segment.left + (segment.right - segment.left - extent.cx) / 2,
+                segment.top + (segment.bottom - segment.top - extent.cy) / 2,
+                &label,
+            );
+        }
+
         if let Some(selection) = selection {
             let left = selection.x - virtual_rect.x;
             let top = selection.y - virtual_rect.y;
             let right = left + selection.width as i32;
             let bottom = top + selection.height as i32;
-            let pen = CreatePen(PS_SOLID, 2, COLORREF(0x00ff_8000));
+            let pen = CreatePen(PS_SOLID, 2, COLORREF(0x00A6_B814)); // teal #14B8A6
             let old_pen = SelectObject(memory_dc, pen.into());
             let old_brush = SelectObject(memory_dc, GetStockObject(NULL_BRUSH));
             let _ = Rectangle(memory_dc, left, top, right, bottom);
-            let mode: Vec<u16> = "Area  |  Jendela  |  Layar Penuh  |  Batal (Esc)"
-                .encode_utf16()
-                .collect();
-            let _ = SetBkMode(memory_dc, OPAQUE);
-            let _ = TextOutW(memory_dc, (width / 2 - 220).max(0), 16, &mode);
-            let label = format!("{} x {}", selection.width, selection.height);
-            let wide: Vec<u16> = label.encode_utf16().collect();
-            let _ = SetBkMode(memory_dc, OPAQUE);
-            let _ = TextOutW(memory_dc, left, (top - 22).max(0), &wide);
             SelectObject(memory_dc, old_brush);
             SelectObject(memory_dc, old_pen);
             let _ = DeleteObject(pen.into());
+            // W x H label: white on black = 21:1 contrast.
+            let label = format!("{} x {}", selection.width, selection.height);
+            let wide: Vec<u16> = label.encode_utf16().collect();
+            let mut extent = SIZE::default();
+            let _ = GetTextExtentPoint32W(memory_dc, &wide, &mut extent);
+            let label_rect = RECT {
+                left,
+                top: (top - extent.cy - 12).max(64),
+                right: left + extent.cx + 16,
+                bottom: (top - 4).max(64 + extent.cy + 8),
+            };
+            let brush = CreateSolidBrush(COLORREF(0x0000_0000));
+            let _ = FillRect(memory_dc, &label_rect, brush);
+            let _ = DeleteObject(brush.into());
+            let _ = SetTextColor(memory_dc, COLORREF(0x00FF_FFFF));
+            let _ = TextOutW(memory_dc, label_rect.left + 8, label_rect.top + 4, &wide);
         }
 
+        // Loupe 8x: nearest-neighbour, pixel grid, crosshair, XY/WxH/HEX.
         if let (Some(background), Some(current)) = (&background, current) {
             let local_x = current.0 - virtual_rect.x;
             let local_y = current.1 - virtual_rect.y;
-            let source_size = 31;
-            let source_x = (local_x - source_size / 2)
-                .clamp(0, (background.width as i32 - source_size).max(0));
-            let source_y = (local_y - source_size / 2)
-                .clamp(0, (background.height as i32 - source_size).max(0));
-            let mut info = BITMAPINFO::default();
-            info.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
-            info.bmiHeader.biWidth = background.width as i32;
-            info.bmiHeader.biHeight = -(background.height as i32);
-            info.bmiHeader.biPlanes = 1;
-            info.bmiHeader.biBitCount = 32;
-            info.bmiHeader.biCompression = BI_RGB.0;
-            let mut bgra = background.rgba.clone();
-            for pixel in bgra.as_chunks_mut::<4>().0 {
-                pixel.swap(0, 2);
+            if local_x >= 0
+                && local_y >= 0
+                && local_x < background.width as i32
+                && local_y < background.height as i32
+            {
+                let source_size = 21;
+                let loupe_size = source_size * 8;
+                let source_x = (local_x - source_size / 2)
+                    .clamp(0, (background.width as i32 - source_size).max(0));
+                let source_y = (local_y - source_size / 2)
+                    .clamp(0, (background.height as i32 - source_size).max(0));
+                let dest_x = if local_x + 32 + loupe_size < width {
+                    local_x + 32
+                } else {
+                    (local_x - 32 - loupe_size).max(0)
+                };
+                let dest_y = if local_y + 32 + loupe_size + 56 < height {
+                    local_y + 32
+                } else {
+                    (local_y - 32 - loupe_size - 56).max(64)
+                };
+                let mut info = BITMAPINFO::default();
+                info.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+                info.bmiHeader.biWidth = background.width as i32;
+                info.bmiHeader.biHeight = -(background.height as i32);
+                info.bmiHeader.biPlanes = 1;
+                info.bmiHeader.biBitCount = 32;
+                info.bmiHeader.biCompression = BI_RGB.0;
+                let _ = SetStretchBltMode(memory_dc, COLORONCOLOR);
+                let _ = StretchDIBits(
+                    memory_dc,
+                    dest_x,
+                    dest_y,
+                    loupe_size,
+                    loupe_size,
+                    source_x,
+                    source_y,
+                    source_size,
+                    source_size,
+                    Some(clean.as_ptr() as *const c_void),
+                    &info,
+                    DIB_RGB_COLORS,
+                    SRCCOPY,
+                );
+                // Pixel grid every 8 px.
+                let grid_pen = CreatePen(PS_SOLID, 1, COLORREF(0x0080_8080));
+                let old_pen = SelectObject(memory_dc, grid_pen.into());
+                for step in 0..=source_size {
+                    let offset = step * 8;
+                    let _ = MoveToEx(memory_dc, dest_x + offset, dest_y, None);
+                    let _ = LineTo(memory_dc, dest_x + offset, dest_y + loupe_size);
+                    let _ = MoveToEx(memory_dc, dest_x, dest_y + offset, None);
+                    let _ = LineTo(memory_dc, dest_x + loupe_size, dest_y + offset);
+                }
+                // Crosshair on the centre pixel.
+                let cross_pen = CreatePen(PS_SOLID, 1, COLORREF(0x0026_26DC));
+                SelectObject(memory_dc, cross_pen.into());
+                let centre = loupe_size / 2;
+                let _ = MoveToEx(memory_dc, dest_x + centre, dest_y, None);
+                let _ = LineTo(memory_dc, dest_x + centre, dest_y + loupe_size);
+                let _ = MoveToEx(memory_dc, dest_x, dest_y + centre, None);
+                let _ = LineTo(memory_dc, dest_x + loupe_size, dest_y + centre);
+                let old_brush = SelectObject(memory_dc, GetStockObject(NULL_BRUSH));
+                let _ = Rectangle(
+                    memory_dc,
+                    dest_x,
+                    dest_y,
+                    dest_x + loupe_size,
+                    dest_y + loupe_size,
+                );
+                SelectObject(memory_dc, old_brush);
+                SelectObject(memory_dc, old_pen);
+                let _ = DeleteObject(grid_pen.into());
+                let _ = DeleteObject(cross_pen.into());
+                // Info strip under the loupe: XY, selection WxH, centre HEX.
+                let pixel_index =
+                    (local_y as usize * background.width as usize + local_x as usize) * 4;
+                let (red, green, blue) = if pixel_index + 2 < background.rgba.len() {
+                    (
+                        background.rgba[pixel_index],
+                        background.rgba[pixel_index + 1],
+                        background.rgba[pixel_index + 2],
+                    )
+                } else {
+                    (0, 0, 0)
+                };
+                let size_text = match selection {
+                    Some(selection) => format!("{} x {}", selection.width, selection.height),
+                    None => "- x -".to_string(),
+                };
+                let info_text = format!(
+                    "X {}  Y {}   {}   #{:02X}{:02X}{:02X}",
+                    current.0, current.1, size_text, red, green, blue
+                );
+                SelectObject(memory_dc, small_font.into());
+                let wide: Vec<u16> = info_text.encode_utf16().collect();
+                let mut extent = SIZE::default();
+                let _ = GetTextExtentPoint32W(memory_dc, &wide, &mut extent);
+                let strip = RECT {
+                    left: dest_x,
+                    top: dest_y + loupe_size,
+                    right: dest_x + loupe_size.max(extent.cx + 16),
+                    bottom: dest_y + loupe_size + extent.cy + 12,
+                };
+                let brush = CreateSolidBrush(COLORREF(0x0000_0000));
+                let _ = FillRect(memory_dc, &strip, brush);
+                let _ = DeleteObject(brush.into());
+                let _ = SetTextColor(memory_dc, COLORREF(0x00FF_FFFF));
+                let _ = TextOutW(memory_dc, strip.left + 8, strip.top + 6, &wide);
             }
-            let dest_x = (local_x + 24).min((width - 170).max(0));
-            let dest_y = (local_y + 24).min((height - 170).max(0));
-            let _ = StretchDIBits(
-                memory_dc,
-                dest_x,
-                dest_y,
-                155,
-                155,
-                source_x,
-                source_y,
-                source_size,
-                source_size,
-                Some(bgra.as_ptr() as *const _),
-                &info,
-                DIB_RGB_COLORS,
-                SRCCOPY,
-            );
-            let old_brush = SelectObject(memory_dc, GetStockObject(NULL_BRUSH));
-            let _ = Rectangle(memory_dc, dest_x, dest_y, dest_x + 155, dest_y + 155);
-            SelectObject(memory_dc, old_brush);
         }
 
+        SelectObject(memory_dc, old_font);
+        let _ = DeleteObject(font.into());
+        let _ = DeleteObject(small_font.into());
         let _ = BitBlt(hdc, 0, 0, width, height, Some(memory_dc), 0, 0, SRCCOPY);
         SelectObject(memory_dc, old_bitmap);
         let _ = DeleteObject(bitmap.into());
@@ -1467,8 +2962,15 @@ fn run_editor(argument: Option<PathBuf>) -> Result<(), String> {
             media_path = Some(path);
         }
     }
-    let Some(media_path) = media_path else {
-        return Err("Editor membutuhkan file gambar. Ambil screenshot dulu atau buka file dari Recent Captures.".to_string());
+    let media_path = match media_path {
+        Some(path) => path,
+        None => {
+            let config = Config::load(&default_config_path()).unwrap_or_default();
+            match open_image_dialog(&config) {
+                Some(path) => path,
+                None => return Ok(()),
+            }
+        }
     };
     let base = ImageBuffer::load(&media_path).map_err(|error| error.to_string())?;
     let fallback_base = base.clone();
@@ -1512,26 +3014,1198 @@ fn run_editor(argument: Option<PathBuf>) -> Result<(), String> {
     Ok(())
 }
 
-fn encode_test(path: Option<PathBuf>) -> Result<(), String> {
-    let path = path.ok_or_else(|| "encode-test membutuhkan path MP4".to_string())?;
-    let writer =
-        crate::encode::windows::Mp4Writer::new(&path, 640, 360, 30, 1_500_000, Some(96_000))?;
-    for frame in 0..90i64 {
-        let mut nv12 = vec![16u8; 640 * 360 * 3 / 2];
-        for y in 0..360usize {
-            for x in 0..640usize {
-                nv12[y * 640 + x] = ((x + frame as usize * 4 + y) % 235 + 16) as u8;
-            }
-        }
-        writer.write_video_nv12(&nv12, frame * 10_000_000 / 30)?;
-        let pcm = vec![0u8; 48_000 / 30 * 4];
-        writer.write_audio_pcm16(&pcm, frame * 10_000_000 / 30)?;
+/// Runs the encode-test request through the same MF pipeline as a real
+/// recording and prints one report line per scenario. Exit status is the
+/// contract CI checks; the printed report is for humans/log capture.
+fn run_encode_test_cli(request: &crate::encode::EncodeTestRequest) -> Result<(), String> {
+    let reports = crate::encode::windows::run_encode_test_request(request)?;
+    for entry in &reports {
+        let report = &entry.report;
+        let validation = &report.validation;
+        println!(
+            "Encode test {} OK: {} ({} byte, {:.2} detik, {}x{}, audio={}, encoder={}, frame={}, drop={}, silence={}, hardware=[{}])",
+            entry.scenario.name(),
+            validation.path.display(),
+            validation.file_bytes,
+            validation.duration_seconds(),
+            validation.video_width,
+            validation.video_height,
+            if validation.has_audio {
+                match (validation.audio_sample_rate, validation.audio_channels) {
+                    (Some(rate), Some(channels)) => format!("AAC {rate} Hz {channels} kanal"),
+                    _ => "ada".to_string(),
+                }
+            } else {
+                "tidak ada".to_string()
+            },
+            report.encoder_mode.name(),
+            report.video_frames_written,
+            report.dropped_duplicate_video_frames,
+            report.silence_frames_written,
+            report.hardware_encoders_found.join(", "),
+        );
+        crate::logging::log(&format!(
+            "encode-test {} ok path={} bytes={} duration_hns={} encoder={}",
+            entry.scenario.name(),
+            validation.path.display(),
+            validation.file_bytes,
+            validation.duration_hns,
+            report.encoder_mode.name(),
+        ));
     }
-    writer.finalize()?;
-    let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-    if size < 10_000 {
-        return Err(format!("Encode test MP4 terlalu kecil: {size} byte"));
-    }
-    println!("Encode test OK {} byte", size);
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// RC5 shared helpers: UI prefs, lifecycle events, zoom markers, native
+// dialogs (Save As / Open / folder), action dialog, countdown, pin window.
+// ---------------------------------------------------------------------------
+
+pub fn unix_ms_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+fn ui_prefs_path() -> PathBuf {
+    app_data_directory().join("ui-prefs.txt")
+}
+
+/// True when `config.toml` text carries `key = ...` at top level (before
+/// any `[section]`). Distinguishes "user/config set this RC5 field" from
+/// "serde default because the config predates the field".
+fn config_has_top_level_key(text: &str, key: &str) -> bool {
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            break;
+        }
+        if let Some((name, _)) = line.split_once('=')
+            && name.trim() == key
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Merged preferences, `config.toml` first (RC5 primary source):
+/// per mirrored field the config value wins when its key is present in
+/// the file; otherwise the legacy `ui-prefs.txt` value wins over the
+/// serde default, so an RC4 install keeps its ask-save/theme/update
+/// choices. When a legacy file exists and the config file exists but
+/// lacks RC5 keys, the merged values are written back into the config
+/// once (migration); failures only log, never block the caller.
+pub fn load_ui_prefs() -> UiPrefs {
+    let legacy_text = std::fs::read_to_string(ui_prefs_path()).ok();
+    let legacy = legacy_text
+        .as_deref()
+        .map(UiPrefs::parse)
+        .unwrap_or_default();
+    let config_path = default_config_path();
+    let config_text = std::fs::read_to_string(&config_path).ok();
+    let Some(config_text) = config_text else {
+        // No config file yet: legacy prefs (or defaults) are the truth
+        // until Settings/save creates the config and syncs both ways.
+        return legacy;
+    };
+    let config = match toml_config_from_text(&config_text) {
+        Some(config) => config,
+        None => return legacy,
+    };
+    let mut prefs = UiPrefs::from_config(&config, legacy.hub_tray_toast_shown);
+    let mut migrated = false;
+    if legacy_text.is_some() {
+        if !config_has_top_level_key(&config_text, "always_ask_save_location") {
+            prefs.ask_save_location = legacy.ask_save_location;
+            migrated = true;
+        }
+        if !config_has_top_level_key(&config_text, "check_updates_auto") {
+            prefs.auto_update_check = legacy.auto_update_check;
+            migrated = true;
+        }
+        if !config_has_top_level_key(&config_text, "theme") {
+            prefs.theme = legacy.theme.clone();
+            migrated = true;
+        }
+        if !config_has_top_level_key(&config_text, "last_save_folder")
+            && !legacy.last_save_dir.trim().is_empty()
+        {
+            prefs.last_save_dir = legacy.last_save_dir.clone();
+            migrated = true;
+        }
+    }
+    if migrated {
+        let mut migrated_config = config;
+        prefs.apply_to_config(&mut migrated_config);
+        if let Err(error) = migrated_config.save(&config_path) {
+            crate::logging::log(&format!("Migrasi preferensi ke config.toml gagal: {error}"));
+        }
+    }
+    prefs
+}
+
+fn toml_config_from_text(text: &str) -> Option<Config> {
+    // A broken config must not break prefs: fall back to legacy/default.
+    match Config::parse(text) {
+        Ok(config) => Some(config),
+        Err(error) => {
+            crate::logging::log(&format!(
+                "config.toml tidak terbaca saat memuat preferensi: {error}"
+            ));
+            None
+        }
+    }
+}
+
+/// Saves preferences to BOTH stores: the legacy `ui-prefs.txt` (toast
+/// flag + fallback) and the mirrored fields in `config.toml` (primary).
+/// The config is reloaded first so unrelated fields (update channel,
+/// hotkeys, recording) are preserved exactly.
+pub fn save_ui_prefs(prefs: &UiPrefs) -> Result<(), String> {
+    let path = ui_prefs_path();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    std::fs::write(&path, prefs.serialize()).map_err(|error| error.to_string())?;
+    let config_path = default_config_path();
+    let mut config = Config::load(&config_path).unwrap_or_default();
+    prefs.apply_to_config(&mut config);
+    config.save(&config_path).map_err(|error| error.to_string())
+}
+
+/// Sets a named event if it exists (the owning process created it).
+pub fn signal_named_event(name: PCWSTR) {
+    unsafe {
+        if let Ok(event) = OpenEventW(EVENT_ALL_ACCESS, false, name) {
+            let _ = SetEvent(event);
+            let _ = CloseHandle(event);
+        }
+    }
+}
+
+pub fn recording_active() -> bool {
+    unsafe {
+        match OpenEventW(EVENT_ALL_ACCESS, false, w!("Local\\LukeCapture.RecordStop")) {
+            Ok(event) => {
+                let _ = CloseHandle(event);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+}
+
+/// Ctrl+Shift+R / tray Rekam: stop when recording, otherwise open the
+/// Pre-Record screen in the Hub.
+fn toggle_recording() {
+    if recording_active() {
+        spawn_mode("--record");
+    } else {
+        spawn_mode_args_list("--hub", &["--record"]);
+    }
+}
+
+pub fn zoom_marker_path() -> PathBuf {
+    std::env::temp_dir().join("luke-capture-zoom-markers.txt")
+}
+
+/// Appends one zoom marker (tray hotkey and toolbar button share this).
+/// Errors are returned to the caller to log — never silently dropped.
+pub fn append_zoom_marker() -> Result<(), String> {
+    let mut point = POINT::default();
+    unsafe {
+        let _ = GetCursorPos(&mut point);
+    }
+    let marker = ZoomMarker {
+        unix_ms: unix_ms_now(),
+        x: point.x,
+        y: point.y,
+    };
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(zoom_marker_path())
+        .map_err(|error| error.to_string())?;
+    writeln!(file, "{}", marker.to_line()).map_err(|error| error.to_string())
+}
+
+pub fn read_zoom_markers() -> Vec<ZoomMarker> {
+    std::fs::read_to_string(zoom_marker_path())
+        .map(|text| {
+            text.lines()
+                .filter_map(ZoomMarker::parse_line)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default()
+}
+
+pub fn clear_zoom_markers() {
+    if let Err(error) = std::fs::remove_file(zoom_marker_path())
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        crate::logging::log(&format!("File penanda zoom gagal dibersihkan: {error}"));
+    }
+}
+
+/// DPI scale of the system (1.0 = 100%, 1.5 = 150%) for Win32 surfaces
+/// that are laid out in logical pixels.
+pub fn dpi_scale() -> f32 {
+    let dpi = unsafe { GetDpiForSystem() };
+    (dpi as f32 / 96.0).clamp(1.0, 2.5)
+}
+
+pub fn scaled(value: i32, scale: f32) -> i32 {
+    (value as f32 * scale).round() as i32
+}
+
+/// Segoe UI font at a point size; caller deletes it after the window dies.
+///
+/// # Safety
+/// The returned `HFONT` is a raw GDI handle: the caller must delete it
+/// exactly once with `DeleteObject` and must not use it afterwards.
+pub unsafe fn segoe_font(point_size: i32, weight: i32, scale: f32, monospace: bool) -> HFONT {
+    let height = -((point_size as f32 * scale * 96.0 / 72.0).round() as i32);
+    unsafe {
+        CreateFontW(
+            height,
+            0,
+            0,
+            0,
+            weight,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS,
+            CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY,
+            (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
+            if monospace {
+                w!("Consolas")
+            } else {
+                w!("Segoe UI")
+            },
+        )
+    }
+}
+
+pub fn wide_null(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain([0]).collect()
+}
+
+// --- Native file dialogs ---------------------------------------------------
+// GetSaveFileNameW/GetOpenFileNameW live in comdlg32; the `windows` crate
+// feature for them (Win32_UI_Controls) is not enabled in Cargo.toml, so the
+// two functions and OPENFILENAMEW are declared directly. Layout is the
+// documented x64 OPENFILENAMEW (152 bytes).
+
+#[repr(C)]
+struct OpenFileNameW {
+    l_struct_size: u32,
+    hwnd_owner: HWND,
+    h_instance: HINSTANCE,
+    lpstr_filter: PCWSTR,
+    lpstr_custom_filter: PWSTR,
+    n_max_cust_filter: u32,
+    n_filter_index: u32,
+    lpstr_file: PWSTR,
+    n_max_file: u32,
+    lpstr_file_title: PWSTR,
+    n_max_file_title: u32,
+    lpstr_initial_dir: PCWSTR,
+    lpstr_title: PCWSTR,
+    flags: u32,
+    n_file_offset: u16,
+    n_file_extension: u16,
+    lpstr_def_ext: PCWSTR,
+    l_cust_data: isize,
+    lpfn_hook: *mut c_void,
+    lp_template_name: PCWSTR,
+    pv_reserved: *mut c_void,
+    dw_reserved: u32,
+    flags_ex: u32,
+}
+
+#[link(name = "comdlg32")]
+unsafe extern "system" {
+    fn GetSaveFileNameW(ofn: *mut OpenFileNameW) -> i32;
+    fn GetOpenFileNameW(ofn: *mut OpenFileNameW) -> i32;
+    fn CommDlgExtendedError() -> u32;
+}
+
+const OFN_OVERWRITEPROMPT: u32 = 0x0000_0002;
+const OFN_HIDEREADONLY: u32 = 0x0000_0004;
+const OFN_NOCHANGEDIR: u32 = 0x0000_0008;
+const OFN_PATHMUSTEXIST: u32 = 0x0000_0800;
+const OFN_FILEMUSTEXIST: u32 = 0x0000_1000;
+const OFN_EXPLORER: u32 = 0x0008_0000;
+
+fn file_dialog(
+    save: bool,
+    title: &str,
+    initial_dir: &Path,
+    default_name: &str,
+    filter_label: &str,
+    filter_pattern: &str,
+    default_extension: &str,
+) -> Option<PathBuf> {
+    debug_assert_eq!(std::mem::size_of::<OpenFileNameW>(), 152);
+    let mut filter: Vec<u16> = Vec::new();
+    filter.extend(filter_label.encode_utf16());
+    filter.push(0);
+    filter.extend(filter_pattern.encode_utf16());
+    filter.push(0);
+    filter.push(0);
+    let mut file_buffer = vec![0u16; 32_768];
+    let name_wide: Vec<u16> = default_name.encode_utf16().collect();
+    let copy_len = name_wide.len().min(file_buffer.len() - 1);
+    file_buffer[..copy_len].copy_from_slice(&name_wide[..copy_len]);
+    let initial_wide = wide_null(&initial_dir.display().to_string());
+    let title_wide = wide_null(title);
+    let extension_wide = wide_null(default_extension);
+    let mut ofn = OpenFileNameW {
+        l_struct_size: std::mem::size_of::<OpenFileNameW>() as u32,
+        hwnd_owner: HWND::default(),
+        h_instance: HINSTANCE::default(),
+        lpstr_filter: PCWSTR(filter.as_ptr()),
+        lpstr_custom_filter: PWSTR::null(),
+        n_max_cust_filter: 0,
+        n_filter_index: 1,
+        lpstr_file: PWSTR(file_buffer.as_mut_ptr()),
+        n_max_file: file_buffer.len() as u32,
+        lpstr_file_title: PWSTR::null(),
+        n_max_file_title: 0,
+        lpstr_initial_dir: PCWSTR(initial_wide.as_ptr()),
+        lpstr_title: PCWSTR(title_wide.as_ptr()),
+        flags: OFN_EXPLORER
+            | OFN_NOCHANGEDIR
+            | OFN_PATHMUSTEXIST
+            | OFN_HIDEREADONLY
+            | if save {
+                OFN_OVERWRITEPROMPT
+            } else {
+                OFN_FILEMUSTEXIST
+            },
+        n_file_offset: 0,
+        n_file_extension: 0,
+        lpstr_def_ext: PCWSTR(extension_wide.as_ptr()),
+        l_cust_data: 0,
+        lpfn_hook: std::ptr::null_mut(),
+        lp_template_name: PCWSTR::null(),
+        pv_reserved: std::ptr::null_mut(),
+        dw_reserved: 0,
+        flags_ex: 0,
+    };
+    let accepted = unsafe {
+        if save {
+            GetSaveFileNameW(&mut ofn)
+        } else {
+            GetOpenFileNameW(&mut ofn)
+        }
+    };
+    if accepted == 0 {
+        let error = unsafe { CommDlgExtendedError() };
+        if error != 0 {
+            // 0 means the user pressed Cancel — not an error.
+            crate::logging::log(&format!("Dialog file gagal (CommDlgExtendedError {error})"));
+        }
+        return None;
+    }
+    let path = wide_to_string(&file_buffer);
+    if path.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(path))
+    }
+}
+
+/// Native "Simpan Sebagai..." dialog. `None` = user cancelled (not an error).
+/// Remembers the chosen folder as the last Save-As folder.
+pub fn save_as_dialog(
+    title: &str,
+    initial_dir: &Path,
+    default_name: &str,
+    filter_label: &str,
+    filter_pattern: &str,
+    default_extension: &str,
+) -> Option<PathBuf> {
+    let chosen = file_dialog(
+        true,
+        title,
+        initial_dir,
+        default_name,
+        filter_label,
+        filter_pattern,
+        default_extension,
+    )?;
+    if let Some(parent) = chosen.parent() {
+        let mut prefs = load_ui_prefs();
+        prefs.last_save_dir = parent.display().to_string();
+        if let Err(error) = save_ui_prefs(&prefs) {
+            crate::logging::log(&format!("Folder terakhir gagal diingat: {error}"));
+        }
+    }
+    Some(chosen)
+}
+
+/// Folder the next Save-As should start in: last chosen, else `fallback`.
+pub fn last_save_dir_or(fallback: &Path) -> PathBuf {
+    let prefs = load_ui_prefs();
+    if prefs.last_save_dir.trim().is_empty() {
+        fallback.to_path_buf()
+    } else {
+        PathBuf::from(prefs.last_save_dir)
+    }
+}
+
+pub fn open_image_dialog(config: &Config) -> Option<PathBuf> {
+    let initial = last_save_dir_or(&config.resolved_output_directory());
+    file_dialog(
+        false,
+        "Buka Gambar",
+        &initial,
+        "",
+        "Gambar (*.png;*.jpg;*.jpeg;*.webp)",
+        "*.png;*.jpg;*.jpeg;*.webp",
+        "png",
+    )
+}
+
+/// Native folder picker for Settings "Pilih Folder...".
+/// BROWSEINFOW/SHBrowseForFolderW need the Win32_UI_Shell_Common crate
+/// feature (not enabled in Cargo.toml), so they are declared directly
+/// against shell32, like the comdlg32 dialogs above.
+#[repr(C)]
+struct BrowseInfoW {
+    hwnd_owner: HWND,
+    pidl_root: *mut c_void,
+    psz_display_name: PWSTR,
+    lpsz_title: PCWSTR,
+    ul_flags: u32,
+    lpfn: Option<unsafe extern "system" fn(HWND, u32, LPARAM, LPARAM) -> i32>,
+    l_param: LPARAM,
+    i_image: i32,
+}
+
+#[link(name = "shell32")]
+unsafe extern "system" {
+    fn SHBrowseForFolderW(browse: *const BrowseInfoW) -> *mut c_void;
+    fn SHGetPathFromIDListW(pidl: *const c_void, path: PWSTR) -> i32;
+}
+
+const BIF_RETURNONLYFSDIRS: u32 = 0x0001;
+const BIF_EDITBOX: u32 = 0x0010;
+const BIF_NEWDIALOGSTYLE: u32 = 0x0040;
+
+pub fn pick_folder_dialog(initial_dir: &Path) -> Option<PathBuf> {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let mut display_name = vec![0u16; 260];
+        let title = wide_null("Pilih folder hasil Luke Capture");
+        let browse = BrowseInfoW {
+            hwnd_owner: HWND::default(),
+            pidl_root: std::ptr::null_mut(),
+            psz_display_name: PWSTR(display_name.as_mut_ptr()),
+            lpsz_title: PCWSTR(title.as_ptr()),
+            ul_flags: BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE | BIF_EDITBOX,
+            lpfn: None,
+            l_param: LPARAM(0),
+            i_image: 0,
+        };
+        let pidl = SHBrowseForFolderW(&browse);
+        if pidl.is_null() {
+            return None;
+        }
+        let mut path_buffer = vec![0u16; 32_768];
+        let ok = SHGetPathFromIDListW(pidl, PWSTR(path_buffer.as_mut_ptr()));
+        CoTaskMemFree(Some(pidl as *const c_void));
+        if ok == 0 {
+            crate::logging::log("Folder pilihan tidak dapat dibaca jalurnya.");
+            return None;
+        }
+        let path = wide_to_string(&path_buffer);
+        let _ = initial_dir; // SHBrowse starts at Desktop; kept for API symmetry.
+        if path.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(path))
+        }
+    }
+}
+
+/// Moves a file, falling back to copy+delete across volumes.
+pub fn move_file_with_fallback(from: &Path, to: &Path) -> Result<(), String> {
+    if let Some(parent) = to.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    match std::fs::rename(from, to) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            std::fs::copy(from, to).map_err(|error| error.to_string())?;
+            std::fs::remove_file(from).map_err(|error| error.to_string())
+        }
+    }
+}
+
+// --- Action dialog (Quick Action Bar + record result) ----------------------
+
+thread_local! {
+    static ACTION_RESULT: RefCell<Option<usize>> = const { RefCell::new(None) };
+    static ACTION_DARK: RefCell<bool> = const { RefCell::new(false) };
+}
+
+fn dialog_is_dark() -> bool {
+    // Merged prefs: config.toml theme is primary. "system" stays light
+    // here; native dialogs have no egui visuals to ask.
+    ThemeMode::parse(&load_ui_prefs().theme)
+        .unwrap_or_default()
+        .resolves_dark(false)
+}
+
+/// Small native dialog with stacked full-width buttons (40 px logical,
+/// Segoe UI 14, DPI-scaled). Returns the chosen button index, or `None`
+/// for Esc/X. Used for the screenshot Quick Action Bar and the record
+/// result dialog so both share one lifecycle surface.
+pub fn action_dialog(title: &str, body: &str, buttons: &[&str]) -> Option<usize> {
+    ACTION_RESULT.with(|result| *result.borrow_mut() = None);
+    ACTION_DARK.with(|dark| *dark.borrow_mut() = dialog_is_dark());
+    let scale = dpi_scale();
+    let width = scaled(480, scale);
+    let padding = scaled(24, scale);
+    let button_height = scaled(40, scale);
+    let gap = scaled(8, scale);
+    // Estimate wrapped lines per explicit line (~52 chars at 14 pt in
+    // the 432 px text column); underestimating clips the report text.
+    let body_lines = body
+        .lines()
+        .map(|line| (line.chars().count() / 52 + 1) as i32)
+        .sum::<i32>()
+        .max(1);
+    let heading_height = scaled(28, scale);
+    let body_height = scaled(20, scale) * body_lines;
+    let height = padding * 2
+        + heading_height
+        + gap
+        + body_height
+        + gap * 2
+        + (button_height + gap) * buttons.len() as i32;
+    let monitors = list_monitors().unwrap_or_default();
+    let work = monitors
+        .iter()
+        .find(|monitor| monitor.primary)
+        .or_else(|| monitors.first())
+        .map(|monitor| monitor.work_rect)
+        .unwrap_or(Rect::new(0, 0, 1280, 720));
+    let x = work.x + (work.width as i32 - width) / 2;
+    let y = work.y + (work.height as i32 - height) / 2;
+    unsafe {
+        let instance = GetModuleHandleW(None).unwrap_or_default();
+        let class_name = w!("LukeCaptureActionDialog");
+        let class = WNDCLASSW {
+            lpfnWndProc: Some(action_dialog_proc),
+            hInstance: instance.into(),
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            hbrBackground: HBRUSH((COLOR_WINDOW.0 + 1) as *mut c_void),
+            lpszClassName: class_name,
+            ..Default::default()
+        };
+        let _ = RegisterClassW(&class);
+        let title_wide = wide_null(title);
+        let Ok(hwnd) = CreateWindowExW(
+            WS_EX_TOPMOST,
+            class_name,
+            PCWSTR(title_wide.as_ptr()),
+            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+            x,
+            y,
+            width,
+            height,
+            None,
+            None,
+            Some(instance.into()),
+            None,
+        ) else {
+            return None;
+        };
+        let font = segoe_font(14, 400, scale, false);
+        let heading_font = segoe_font(16, 600, scale, false);
+        let mut cursor_y = padding;
+        let heading_wide = wide_null(title);
+        if let Ok(heading) = CreateWindowExW(
+            WINDOW_EX_STYLE::default(),
+            w!("STATIC"),
+            PCWSTR(heading_wide.as_ptr()),
+            WS_CHILD | WS_VISIBLE,
+            padding,
+            cursor_y,
+            width - padding * 2,
+            heading_height,
+            Some(hwnd),
+            None,
+            Some(instance.into()),
+            None,
+        ) {
+            let _ = SendMessageW(
+                heading,
+                WM_SETFONT,
+                Some(WPARAM(heading_font.0 as usize)),
+                Some(LPARAM(1)),
+            );
+        }
+        cursor_y += heading_height + gap;
+        let body_wide = wide_null(body);
+        if let Ok(body_control) = CreateWindowExW(
+            WINDOW_EX_STYLE::default(),
+            w!("STATIC"),
+            PCWSTR(body_wide.as_ptr()),
+            WS_CHILD | WS_VISIBLE,
+            padding,
+            cursor_y,
+            width - padding * 2,
+            body_height,
+            Some(hwnd),
+            None,
+            Some(instance.into()),
+            None,
+        ) {
+            let _ = SendMessageW(
+                body_control,
+                WM_SETFONT,
+                Some(WPARAM(font.0 as usize)),
+                Some(LPARAM(1)),
+            );
+        }
+        cursor_y += body_height + gap * 2;
+        for (index, label) in buttons.iter().enumerate() {
+            let label_wide = wide_null(label);
+            if let Ok(button) = CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("BUTTON"),
+                PCWSTR(label_wide.as_ptr()),
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
+                padding,
+                cursor_y,
+                width - padding * 2,
+                button_height,
+                Some(hwnd),
+                Some(HMENU((100 + index) as *mut c_void)),
+                Some(instance.into()),
+                None,
+            ) {
+                let _ = SendMessageW(
+                    button,
+                    WM_SETFONT,
+                    Some(WPARAM(font.0 as usize)),
+                    Some(LPARAM(1)),
+                );
+                if index == 0 {
+                    let _ = SetFocus(Some(button));
+                }
+            }
+            cursor_y += button_height + gap;
+        }
+        let _ = SetForegroundWindow(hwnd);
+        let mut message = MSG::default();
+        loop {
+            let result = GetMessageW(&mut message, None, 0, 0);
+            if result.0 <= 0 {
+                break;
+            }
+            if IsDialogMessageW(hwnd, &message).as_bool() {
+                continue;
+            }
+            let _ = TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+        let _ = DeleteObject(font.into());
+        let _ = DeleteObject(heading_font.into());
+    }
+    ACTION_RESULT.with(|result| *result.borrow())
+}
+
+unsafe extern "system" fn action_dialog_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    unsafe {
+        match message {
+            WM_COMMAND => {
+                let command = wparam.0 & 0xffff;
+                if (100..200).contains(&command) {
+                    ACTION_RESULT.with(|result| *result.borrow_mut() = Some(command - 100));
+                    let _ = DestroyWindow(hwnd);
+                } else if command == 2 {
+                    // IDCANCEL from Esc via IsDialogMessage.
+                    let _ = DestroyWindow(hwnd);
+                }
+                LRESULT(0)
+            }
+            WM_CTLCOLORSTATIC => {
+                let dark = ACTION_DARK.with(|dark| *dark.borrow());
+                let hdc = HDC(wparam.0 as *mut c_void);
+                if dark {
+                    let _ = SetTextColor(hdc, COLORREF(0x00F6_F4F3));
+                    let _ = SetBkColor(hdc, COLORREF(0x0026_1F1B));
+                    LRESULT(CreateSolidBrush(COLORREF(0x0026_1F1B)).0 as isize)
+                } else {
+                    let _ = SetTextColor(hdc, COLORREF(0x0027_1811));
+                    let _ = SetBkColor(hdc, COLORREF(0x00FF_FFFF));
+                    LRESULT(CreateSolidBrush(COLORREF(0x00FF_FFFF)).0 as isize)
+                }
+            }
+            WM_CLOSE => {
+                let _ = DestroyWindow(hwnd);
+                LRESULT(0)
+            }
+            WM_DESTROY => {
+                PostQuitMessage(0);
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(hwnd, message, wparam, lparam),
+        }
+    }
+}
+
+// --- Countdown overlay ------------------------------------------------------
+
+thread_local! {
+    static COUNTDOWN_STATE: RefCell<(u32, bool)> = const { RefCell::new((0, false)) };
+}
+
+/// Big-number countdown (5-4-3-2-1) with a Batal button and Esc. Capture,
+/// encoder, and WASAPI are initialised by the record threads while this
+/// runs. Returns false when the user cancels.
+pub fn run_countdown(seconds: u32) -> bool {
+    let sequence = super::countdown_sequence(seconds);
+    if sequence.is_empty() {
+        return true;
+    }
+    COUNTDOWN_STATE.with(|state| *state.borrow_mut() = (sequence[0], false));
+    let scale = dpi_scale();
+    let size = scaled(320, scale);
+    let monitors = list_monitors().unwrap_or_default();
+    let work = monitors
+        .iter()
+        .find(|monitor| monitor.primary)
+        .or_else(|| monitors.first())
+        .map(|monitor| monitor.work_rect)
+        .unwrap_or(Rect::new(0, 0, 1280, 720));
+    let x = work.x + (work.width as i32 - size) / 2;
+    let y = work.y + (work.height as i32 - size) / 2;
+    unsafe {
+        let instance = GetModuleHandleW(None).unwrap_or_default();
+        let class_name = w!("LukeCaptureCountdown");
+        let class = WNDCLASSW {
+            lpfnWndProc: Some(countdown_proc),
+            hInstance: instance.into(),
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            hbrBackground: CreateSolidBrush(COLORREF(0x0017_1311)),
+            lpszClassName: class_name,
+            ..Default::default()
+        };
+        let _ = RegisterClassW(&class);
+        let Ok(hwnd) = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+            class_name,
+            w!("Luke Capture - Hitung Mundur"),
+            WS_POPUP | WS_VISIBLE,
+            x,
+            y,
+            size,
+            size,
+            None,
+            None,
+            Some(instance.into()),
+            None,
+        ) else {
+            return true;
+        };
+        let radius = scaled(16, scale);
+        let region = CreateRoundRectRgn(0, 0, size + 1, size + 1, radius, radius);
+        let _ = SetWindowRgn(hwnd, Some(region), true);
+        if crate::capture::supports_exclude_from_capture(
+            crate::capture::windows::windows_build_number(),
+        ) {
+            let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+        }
+        let font = segoe_font(14, 600, scale, false);
+        let button_width = scaled(160, scale);
+        let button_height = scaled(40, scale);
+        if let Ok(button) = CreateWindowExW(
+            WINDOW_EX_STYLE::default(),
+            w!("BUTTON"),
+            w!("Batal (Esc)"),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
+            (size - button_width) / 2,
+            size - button_height - scaled(24, scale),
+            button_width,
+            button_height,
+            Some(hwnd),
+            // Child-window control ID 1, carried in the HMENU slot.
+            Some(HMENU(std::ptr::dangling_mut::<c_void>())),
+            Some(instance.into()),
+            None,
+        ) {
+            let _ = SendMessageW(
+                button,
+                WM_SETFONT,
+                Some(WPARAM(font.0 as usize)),
+                Some(LPARAM(1)),
+            );
+        }
+        let _ = SetForegroundWindow(hwnd);
+        let _ = SetFocus(Some(hwnd));
+        let _ = SetTimer(Some(hwnd), 1, 50, None);
+        let started = std::time::Instant::now();
+        let total = std::time::Duration::from_secs(seconds.min(10) as u64);
+        let mut message = MSG::default();
+        loop {
+            while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+                let _ = TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
+            let cancelled = COUNTDOWN_STATE.with(|state| state.borrow().1);
+            if cancelled {
+                break;
+            }
+            let elapsed = started.elapsed();
+            if elapsed >= total {
+                break;
+            }
+            let remaining = (total - elapsed).as_secs() as u32 + 1;
+            let shown = remaining.min(sequence[0]);
+            let changed = COUNTDOWN_STATE.with(|state| {
+                let mut state = state.borrow_mut();
+                if state.0 != shown {
+                    state.0 = shown;
+                    true
+                } else {
+                    false
+                }
+            });
+            if changed {
+                let _ = InvalidateRect(Some(hwnd), None, true);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+        let _ = KillTimer(Some(hwnd), 1);
+        let _ = DestroyWindow(hwnd);
+        let _ = DeleteObject(font.into());
+    }
+    !COUNTDOWN_STATE.with(|state| state.borrow().1)
+}
+
+unsafe extern "system" fn countdown_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    unsafe {
+        match message {
+            WM_COMMAND if wparam.0 & 0xffff == 1 => {
+                COUNTDOWN_STATE.with(|state| state.borrow_mut().1 = true);
+                LRESULT(0)
+            }
+            WM_KEYDOWN if wparam.0 == VK_ESCAPE.0 as usize => {
+                COUNTDOWN_STATE.with(|state| state.borrow_mut().1 = true);
+                LRESULT(0)
+            }
+            WM_PAINT => {
+                let mut paint = PAINTSTRUCT::default();
+                let hdc = BeginPaint(hwnd, &mut paint);
+                let mut rect = RECT::default();
+                let _ = GetClientRect(hwnd, &mut rect);
+                let scale = dpi_scale();
+                let (number, _) = COUNTDOWN_STATE.with(|state| *state.borrow());
+                let big_font = segoe_font(96, 600, scale, false);
+                let small_font = segoe_font(14, 400, scale, false);
+                let _ = SetBkMode(hdc, TRANSPARENT);
+                let old_font = SelectObject(hdc, big_font.into());
+                let _ = SetTextColor(hdc, COLORREF(0x00F6_F4F3));
+                let text = number.to_string();
+                let wide: Vec<u16> = text.encode_utf16().collect();
+                let mut extent = SIZE::default();
+                let _ = GetTextExtentPoint32W(hdc, &wide, &mut extent);
+                let _ = TextOutW(hdc, (rect.right - extent.cx) / 2, scaled(48, scale), &wide);
+                SelectObject(hdc, small_font.into());
+                let label: Vec<u16> = "Merekam dalam...".encode_utf16().collect();
+                let mut label_extent = SIZE::default();
+                let _ = GetTextExtentPoint32W(hdc, &label, &mut label_extent);
+                let _ = SetTextColor(hdc, COLORREF(0x00E1_D5CB));
+                let _ = TextOutW(
+                    hdc,
+                    (rect.right - label_extent.cx) / 2,
+                    scaled(48, scale) + extent.cy + scaled(8, scale),
+                    &label,
+                );
+                SelectObject(hdc, old_font);
+                let _ = DeleteObject(big_font.into());
+                let _ = DeleteObject(small_font.into());
+                let _ = EndPaint(hwnd, &paint);
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(hwnd, message, wparam, lparam),
+        }
+    }
+}
+
+// --- Pin (Sematkan) ----------------------------------------------------------
+
+struct PinState {
+    image: Option<ImageBuffer>,
+    bgra: Vec<u8>,
+    scale: f32,
+    dragging: Option<(i32, i32)>,
+}
+
+thread_local! {
+    static PIN_STATE: RefCell<PinState> = const {
+        RefCell::new(PinState { image: None, bgra: Vec::new(), scale: 1.0, dragging: None })
+    };
+}
+
+/// Sematkan: always-on-top Win32 pin window. Scroll = zoom, drag = move,
+/// right-click = Salin/Tutup, Esc = tutup. Without a path the native file
+/// picker opens first; cancelling it is not an error.
+fn run_pin(argument: Option<PathBuf>) -> Result<(), String> {
+    let config = Config::load(&default_config_path()).unwrap_or_default();
+    let Some(path) = argument.or_else(|| open_image_dialog(&config)) else {
+        return Ok(());
+    };
+    let image = ImageBuffer::load(&path).map_err(|error| error.to_string())?;
+    let mut bgra = image.rgba.clone();
+    for pixel in bgra.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2);
+        pixel[3] = 255;
+    }
+    let monitors = list_monitors().unwrap_or_default();
+    let work = monitors
+        .iter()
+        .find(|monitor| monitor.primary)
+        .or_else(|| monitors.first())
+        .map(|monitor| monitor.work_rect)
+        .unwrap_or(Rect::new(0, 0, 1280, 720));
+    let max_width = (work.width as f32 * 0.9) as i32;
+    let max_height = (work.height as f32 * 0.9) as i32;
+    let fit = (max_width as f32 / image.width as f32)
+        .min(max_height as f32 / image.height as f32)
+        .min(1.0);
+    let width = ((image.width as f32 * fit) as i32).max(80);
+    let height = ((image.height as f32 * fit) as i32).max(60);
+    PIN_STATE.with(|state| {
+        *state.borrow_mut() = PinState {
+            image: Some(image),
+            bgra,
+            scale: fit,
+            dragging: None,
+        }
+    });
+    unsafe {
+        let instance = GetModuleHandleW(None)
+            .map_err(|error| format!("Module handle tidak tersedia: {error}"))?;
+        let class_name = w!("LukeCapturePinWindow");
+        let class = WNDCLASSW {
+            lpfnWndProc: Some(pin_proc),
+            hInstance: instance.into(),
+            hCursor: LoadCursorW(None, IDC_SIZEALL).unwrap_or_default(),
+            hbrBackground: HBRUSH((COLOR_WINDOW.0 + 1) as *mut c_void),
+            lpszClassName: class_name,
+            ..Default::default()
+        };
+        let _ = RegisterClassW(&class);
+        let title = format!(
+            "Sematkan - {}",
+            path.file_name().unwrap_or_default().to_string_lossy()
+        );
+        let title_wide = wide_null(&title);
+        let hwnd = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+            class_name,
+            PCWSTR(title_wide.as_ptr()),
+            WS_POPUP | WS_VISIBLE | WS_BORDER,
+            work.x + (work.width as i32 - width) / 2,
+            work.y + (work.height as i32 - height) / 2,
+            width,
+            height,
+            None,
+            None,
+            Some(instance.into()),
+            None,
+        )
+        .map_err(|error| format!("Jendela sematkan gagal dibuat: {error}"))?;
+        let _ = SetForegroundWindow(hwnd);
+        let _ = SetFocus(Some(hwnd));
+        let mut message = MSG::default();
+        loop {
+            let result = GetMessageW(&mut message, None, 0, 0);
+            if result.0 <= 0 {
+                break;
+            }
+            let _ = TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+        let _ = DestroyWindow(hwnd);
+    }
+    PIN_STATE.with(|state| state.borrow_mut().image = None);
+    Ok(())
+}
+
+unsafe extern "system" fn pin_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    unsafe {
+        match message {
+            WM_PAINT => {
+                let mut paint = PAINTSTRUCT::default();
+                let hdc = BeginPaint(hwnd, &mut paint);
+                let mut rect = RECT::default();
+                let _ = GetClientRect(hwnd, &mut rect);
+                PIN_STATE.with(|state| {
+                    let state = state.borrow();
+                    if let Some(image) = &state.image {
+                        let mut info = BITMAPINFO::default();
+                        info.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+                        info.bmiHeader.biWidth = image.width as i32;
+                        info.bmiHeader.biHeight = -(image.height as i32);
+                        info.bmiHeader.biPlanes = 1;
+                        info.bmiHeader.biBitCount = 32;
+                        info.bmiHeader.biCompression = BI_RGB.0;
+                        let _ = SetStretchBltMode(hdc, COLORONCOLOR);
+                        let _ = StretchDIBits(
+                            hdc,
+                            0,
+                            0,
+                            rect.right,
+                            rect.bottom,
+                            0,
+                            0,
+                            image.width as i32,
+                            image.height as i32,
+                            Some(state.bgra.as_ptr() as *const c_void),
+                            &info,
+                            DIB_RGB_COLORS,
+                            SRCCOPY,
+                        );
+                    }
+                });
+                let _ = EndPaint(hwnd, &paint);
+                LRESULT(0)
+            }
+            WM_MOUSEWHEEL => {
+                let delta = ((wparam.0 >> 16) & 0xffff) as i16 as i32;
+                let factor = if delta > 0 { 1.1 } else { 0.9 };
+                let mut rect = RECT::default();
+                let _ = GetWindowRect(hwnd, &mut rect);
+                let center_x = (rect.left + rect.right) / 2;
+                let center_y = (rect.top + rect.bottom) / 2;
+                let (width, height) = PIN_STATE.with(|state| {
+                    let mut state = state.borrow_mut();
+                    state.scale = (state.scale * factor).clamp(0.05, 8.0);
+                    match &state.image {
+                        Some(image) => (
+                            ((image.width as f32 * state.scale) as i32).max(40),
+                            ((image.height as f32 * state.scale) as i32).max(30),
+                        ),
+                        None => (rect.right - rect.left, rect.bottom - rect.top),
+                    }
+                });
+                let _ = MoveWindow(
+                    hwnd,
+                    center_x - width / 2,
+                    center_y - height / 2,
+                    width,
+                    height,
+                    true,
+                );
+                let _ = InvalidateRect(Some(hwnd), None, false);
+                LRESULT(0)
+            }
+            WM_LBUTTONDOWN => {
+                let mut cursor = POINT::default();
+                let _ = GetCursorPos(&mut cursor);
+                let mut rect = RECT::default();
+                let _ = GetWindowRect(hwnd, &mut rect);
+                PIN_STATE.with(|state| {
+                    state.borrow_mut().dragging = Some((cursor.x - rect.left, cursor.y - rect.top));
+                });
+                SetCapture(hwnd);
+                LRESULT(0)
+            }
+            WM_MOUSEMOVE => {
+                let dragging = PIN_STATE.with(|state| state.borrow().dragging);
+                if let Some((offset_x, offset_y)) = dragging {
+                    let mut cursor = POINT::default();
+                    let _ = GetCursorPos(&mut cursor);
+                    let mut rect = RECT::default();
+                    let _ = GetWindowRect(hwnd, &mut rect);
+                    let _ = MoveWindow(
+                        hwnd,
+                        cursor.x - offset_x,
+                        cursor.y - offset_y,
+                        rect.right - rect.left,
+                        rect.bottom - rect.top,
+                        false,
+                    );
+                }
+                LRESULT(0)
+            }
+            WM_LBUTTONUP => {
+                PIN_STATE.with(|state| state.borrow_mut().dragging = None);
+                let _ = ReleaseCapture();
+                LRESULT(0)
+            }
+            WM_RBUTTONUP => {
+                if let Ok(menu) = CreatePopupMenu() {
+                    let _ = AppendMenuW(menu, MF_STRING, 1, w!("Salin"));
+                    let _ = AppendMenuW(menu, MF_STRING, 2, w!("Tutup"));
+                    let mut cursor = POINT::default();
+                    let _ = GetCursorPos(&mut cursor);
+                    let _ = SetForegroundWindow(hwnd);
+                    let _ =
+                        TrackPopupMenu(menu, TPM_RIGHTBUTTON, cursor.x, cursor.y, None, hwnd, None);
+                    let _ = DestroyMenu(menu);
+                }
+                LRESULT(0)
+            }
+            WM_COMMAND => {
+                match wparam.0 & 0xffff {
+                    1 => {
+                        let copied = PIN_STATE.with(|state| {
+                            state.borrow().image.as_ref().map(copy_image_to_clipboard)
+                        });
+                        match copied {
+                            Some(Ok(())) => toast("Luke Capture", "Gambar sematkan disalin."),
+                            Some(Err(error)) => {
+                                crate::logging::log(&format!("Salin sematkan gagal: {error}"));
+                                toast("Luke Capture", "Gagal menyalin gambar.");
+                            }
+                            None => {}
+                        }
+                    }
+                    2 => {
+                        let _ = DestroyWindow(hwnd);
+                    }
+                    _ => {}
+                }
+                LRESULT(0)
+            }
+            WM_KEYDOWN if wparam.0 == VK_ESCAPE.0 as usize => {
+                let _ = DestroyWindow(hwnd);
+                LRESULT(0)
+            }
+            WM_DESTROY => {
+                PostQuitMessage(0);
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(hwnd, message, wparam, lparam),
+        }
+    }
 }

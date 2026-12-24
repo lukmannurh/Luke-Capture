@@ -1,5 +1,11 @@
 #ifndef AppVersion
-  #define AppVersion "1.0.0-rc1"
+  #define AppVersion "2.0.0-rc5"
+#endif
+; Versi numerik x.x.x.x untuk VersionInfoVersion (AppVersion boleh
+; mengandung suffix -rcN). build-release-assets.ps1 menghitungnya:
+; 2.0.0-rc5 -> 2.0.0.5.
+#ifndef AppVersionNumeric
+  #define AppVersionNumeric "2.0.0.5"
 #endif
 #ifndef SourceDir
   #define SourceDir "..\dist"
@@ -13,13 +19,23 @@
 #define AppExeName "LukeCapture.exe"
 
 [Setup]
-AppMutex=Local\LukeCapture.Tray.SingleInstance
+; AppId STABIL selamanya: in-place upgrade menimpa instalasi lama dan
+; Apps & features tetap satu entri (tanpa duplikat). Jangan ganti GUID.
 AppId={{7F3D2E4A-9B61-4C2D-8E5A-1A2B3C4D5E6F}
+; Sama persis dengan mutex single-instance di aplikasi; installer tahu
+; aplikasi sedang berjalan dan CloseApplications menutupnya dengan rapi.
+AppMutex=Local\LukeCapture.Tray.SingleInstance
 AppName={#AppName}
 AppVersion={#AppVersion}
 AppPublisher={#AppPublisher}
 DefaultDirName={localappdata}\Programs\LukeCapture
 DefaultGroupName=Luke Capture
+; Upgrade in-place: pakai folder, grup Start Menu, dan pilihan task
+; (mis. shortcut desktop) dari instalasi sebelumnya.
+UsePreviousAppDir=yes
+UsePreviousGroup=yes
+UsePreviousTasks=yes
+DisableDirPage=auto
 DisableProgramGroupPage=yes
 LicenseFile={#SourceDir}\LICENSE
 OutputDir={#OutputDir}
@@ -27,13 +43,25 @@ OutputBaseFilename=LukeCapture-v{#AppVersion}-windows-x64-setup
 Compression=lzma2/ultra64
 SolidCompression=yes
 WizardStyle=modern
+; Per-user tanpa UAC: instalasi hanya untuk pengguna saat ini.
 PrivilegesRequired=lowest
+PrivilegesRequiredOverridesAllowed=none
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 CloseApplications=yes
+CloseApplicationsFilter={#AppExeName}
+; Updater membuka aplikasi lagi sendiri setelah upgrade senyap;
+; installer manual tidak memaksa restart aplikasi.
 RestartApplications=no
+RestartIfNeededByRun=no
+SetupLogging=yes
+VersionInfoVersion={#AppVersionNumeric}
+VersionInfoProductName={#AppName}
+VersionInfoProductVersion={#AppVersionNumeric}
 UninstallDisplayIcon={app}\{#AppExeName}
-UninstallDisplayName={#AppName} {#AppVersion}
+; Tanpa nomor versi: nama entri Apps & features stabil antar-upgrade,
+; versi tampil dari DisplayVersion (= AppVersion).
+UninstallDisplayName={#AppName}
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
@@ -51,7 +79,9 @@ Source: "{#SourceDir}\TESTING-CHECKLIST.md"; DestDir: "{app}"; Flags: ignorevers
 Source: "{#SourceDir}\BUILD-INFO.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\SHA256SUMS.txt"; DestDir: "{app}"; Flags: ignoreversion
-; Existing user config.toml is never listed here, so upgrade/reinstall preserves it.
+; config.toml pengguna dan hasil capture/rekaman TIDAK PERNAH terdaftar
+; di sini, jadi upgrade/reinstall tidak menimpa atau menghapusnya.
+; Folder hasil pengguna juga tidak disentuh uninstaller.
 
 [Icons]
 Name: "{userprograms}\Luke Capture\Luke Capture"; Filename: "{app}\{#AppExeName}"

@@ -1,4 +1,16 @@
 output_directory = ""
+# true: dialog Simpan Sebagai muncul setiap screenshot/rekaman selesai.
+# false: simpan langsung ke last_save_folder (atau output_directory).
+always_ask_save_location = true
+# Folder terakhir dipilih di dialog Simpan Sebagai.
+# Kosong = pakai output_directory / folder hasil default.
+last_save_folder = ""
+# Cek pembaruan otomatis saat Control Hub dibuka.
+check_updates_auto = true
+# Kanal pembaruan: "stable" atau "pre-release".
+update_channel = "pre-release"
+# Tema: "system" (ikuti Windows), "light", atau "dark".
+theme = "system"
 image_format = "png"
 filename_pattern = "capture-%Y-%m-%d_%H-%M-%S"
 delay_seconds = 0

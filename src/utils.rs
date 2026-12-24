@@ -1,6 +1,53 @@
 #![allow(clippy::items_after_test_module)]
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// Keputusan simpan hasil capture/rekaman (toggle "Selalu tanya lokasi
+/// simpan" / Save As di Settings).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SaveDecision {
+    /// Tampilkan dialog Save As; dialog dibuka di folder ini.
+    PromptSaveAs {
+        initial_directory: std::path::PathBuf,
+    },
+    /// Simpan langsung tanpa dialog ke folder ini.
+    SaveDirectly { directory: std::path::PathBuf },
+}
+
+/// `always_ask` = toggle Save As. Folder awal dialog/direktori langsung =
+/// folder simpan terakhir bila ada dan tidak kosong, selain itu folder
+/// default. Folder default wajib path aktual (tidak kosong) dari pemanggil.
+pub fn save_decision(
+    always_ask: bool,
+    last_save_folder: Option<&std::path::Path>,
+    default_folder: &std::path::Path,
+) -> SaveDecision {
+    let folder = last_save_folder
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or(default_folder)
+        .to_path_buf();
+    if always_ask {
+        SaveDecision::PromptSaveAs {
+            initial_directory: folder,
+        }
+    } else {
+        SaveDecision::SaveDirectly { directory: folder }
+    }
+}
+
+/// Format pola nama file dari epoch detik UTC + offset zona waktu detik.
+/// Dipakai `timestamp_stem` dan unit test WIB (UTC+7) yang deterministik.
+pub fn timestamp_stem_at(pattern: &str, epoch_seconds: u64, offset_seconds: i64) -> String {
+    let (year, month, day, hour, minute, second) =
+        local_parts_with_offset(epoch_seconds, offset_seconds);
+    pattern
+        .replace("%Y", &format!("{year:04}"))
+        .replace("%m", &format!("{month:02}"))
+        .replace("%d", &format!("{day:02}"))
+        .replace("%H", &format!("{hour:02}"))
+        .replace("%M", &format!("{minute:02}"))
+        .replace("%S", &format!("{second:02}"))
+}
+
 pub fn timestamp_stem(pattern: &str) -> String {
     // M1 intentionally supports the documented default pattern without a
     // date/time dependency. Unknown tokens are left visible rather than
@@ -47,6 +94,69 @@ mod tests {
     #[test]
     fn wib_timestamp_is_utc_plus_seven() {
         assert_eq!(local_parts_with_offset(0, 7 * 3600), (1970, 1, 1, 7, 0, 0));
+    }
+
+    #[test]
+    fn save_as_toggle_on_prompts_at_last_folder() {
+        let last = std::path::Path::new("C:/Users/Lukman/Pictures/Terakhir");
+        let default = std::path::Path::new("C:/Users/Lukman/Pictures/Luke Capture");
+        assert_eq!(
+            save_decision(true, Some(last), default),
+            SaveDecision::PromptSaveAs {
+                initial_directory: last.to_path_buf()
+            }
+        );
+        // Belum pernah simpan: dialog dibuka di folder default aktual.
+        assert_eq!(
+            save_decision(true, None, default),
+            SaveDecision::PromptSaveAs {
+                initial_directory: default.to_path_buf()
+            }
+        );
+        // Folder terakhir kosong dianggap belum ada.
+        assert_eq!(
+            save_decision(true, Some(std::path::Path::new("")), default),
+            SaveDecision::PromptSaveAs {
+                initial_directory: default.to_path_buf()
+            }
+        );
+    }
+
+    #[test]
+    fn save_as_toggle_off_saves_directly() {
+        let last = std::path::Path::new("D:/Hasil");
+        let default = std::path::Path::new("C:/Users/Lukman/Pictures/Luke Capture");
+        assert_eq!(
+            save_decision(false, Some(last), default),
+            SaveDecision::SaveDirectly {
+                directory: last.to_path_buf()
+            }
+        );
+        assert_eq!(
+            save_decision(false, None, default),
+            SaveDecision::SaveDirectly {
+                directory: default.to_path_buf()
+            }
+        );
+    }
+
+    #[test]
+    fn wib_timestamp_stem_known_epoch_and_date_rollover() {
+        // 2023-11-14 22:13:20 UTC = 2023-11-15 05:13:20 WIB (UTC+7).
+        assert_eq!(
+            timestamp_stem_at("capture-%Y-%m-%d_%H-%M-%S", 1_700_000_000, 7 * 3600),
+            "capture-2023-11-15_05-13-20"
+        );
+        // Epoch 0 UTC = 1970-01-01 07:00:00 WIB.
+        assert_eq!(
+            timestamp_stem_at("%Y-%m-%d_%H-%M-%S", 0, 7 * 3600),
+            "1970-01-01_07-00-00"
+        );
+        // 2023-12-31 17:30:00 UTC = 2024-01-01 00:30:00 WIB (ganti tahun).
+        assert_eq!(
+            timestamp_stem_at("%Y-%m-%d_%H-%M-%S", 1_704_043_800, 7 * 3600),
+            "2024-01-01_00-30-00"
+        );
     }
 
     #[test]

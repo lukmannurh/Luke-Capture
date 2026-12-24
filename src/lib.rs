@@ -11,6 +11,7 @@ pub mod image_buffer;
 pub mod logging;
 pub mod paths;
 pub mod self_check;
+pub mod updater;
 pub mod utils;
 
 pub mod telemetry;

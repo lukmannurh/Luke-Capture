@@ -6,7 +6,7 @@ on:
       tag:
         description: Release tag
         required: true
-        default: v2.0.0-rc4
+        default: v2.0.0-rc5
       expected_exe_sha256:
         description: Expected LukeCapture.exe SHA-256 (optional)
         required: false
@@ -66,7 +66,18 @@ jobs:
           $tag = '${{ steps.tag.outputs.tag }}'
           $version = $tag.TrimStart('v')
           $msiStatus = (Get-Content msi-status.txt) -replace 'MSI_STATUS=',''
-          $rows = Get-ChildItem release-assets -File | Sort-Object Name | ForEach-Object {
+          $base = "https://github.com/lukmannurh/Luke-Capture/releases/download/$tag"
+          $assets = Get-ChildItem release-assets -File | Sort-Object Name
+          function Asset-Link([string]$Pattern, [string]$Label) {
+            $asset = $assets | Where-Object Name -like $Pattern | Select-Object -First 1
+            if ($asset) { "- [$Label]($base/$($asset.Name)) ($([math]::Round($asset.Length / 1MB, 2)) MB)" }
+          }
+          $quick = @(
+            Asset-Link '*-setup.exe' '**Installer (direkomendasikan)** - pasang per-user tanpa UAC, ada Start Menu + uninstaller, upgrade menimpa versi lama'
+            Asset-Link '*-windows-x64.exe' '**Portable .exe** - langsung jalan tanpa install'
+            Asset-Link '*.zip' '**Portable .zip** - exe + panduan/checklist, ekstrak lalu jalan'
+          ) | Where-Object { $_ }
+          $rows = $assets | ForEach-Object {
             $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
             $use = switch -Wildcard ($_.Name) {
               '*.7z' { 'Portable, ukuran paling kecil' }
@@ -74,18 +85,23 @@ jobs:
               '*-setup.exe' { 'Instalasi rapi + Start Menu + uninstaller' }
               '*.msi' { 'Instalasi MSI per-user' }
               '*.zip' { 'Portable standar + panduan/checklist' }
-              'SHA256SUMS-*' { 'Verifikasi integritas' }
+              'SHA256SUMS-*' { 'Verifikasi integritas (dipakai updater)' }
               '*.exe' { 'Paling cepat dicoba tanpa ekstrak' }
               default { 'Unduhan rilis' }
             }
             "| $($_.Name) | $($_.Length) byte | ``$hash`` | $use |"
           }
           $notes = @"
-          Portable release candidate RC2 with Control Hub, overlay double-buffering, visible post-capture editor/toast, second-instance focus, tray left-click hub, and per-user installer fixes. for Windows 10/11, including Windows 10 LTSC and older Intel Core i3 Gen 2 / 8 GB RAM.
+          ## Download Cepat (Pilih 1 Saja)
 
-          Includes screenshot WGC/DXGI/GDI fallback, image editor, Media Foundation recorder, WASAPI audio, video editor, and optional FFmpeg integration. Local/offline, no telemetry, no auto-download FFmpeg.
+          $($quick -join "`n")
 
-          ## Pilih Format Unduhan
+          Luke Capture $version - screenshot, perekam layar, editor gambar, dan editor video ringan native Rust untuk Windows 10/11, termasuk Windows 10 LTSC dan laptop lama sekelas Intel Core i3 Gen 2 / RAM 8 GB. Lokal/offline, tanpa telemetri, tanpa Electron/Tauri/WebView2, tanpa auto-download FFmpeg.
+
+          Jika layar biru SmartScreen muncul: klik **More info -> Run anyway** (file belum di-code-sign).
+
+          <details>
+          <summary>Semua format unduhan, checksum SHA-256, dan catatan teknis</summary>
 
           | Nama File | Ukuran | SHA-256 | Cocok Untuk |
           |---|---:|---|---|
@@ -95,8 +111,12 @@ jobs:
 
           Catatan jujur:
           - File belum di-code-sign sehingga Windows SmartScreen kemungkinan memunculkan peringatan "Windows protected your PC".
+          - Upgrade installer menimpa versi lama di folder yang sama (satu entri di Apps & features); config.toml dan hasil capture/rekaman pengguna tidak ditimpa.
+          - Updater di aplikasi memeriksa GitHub Releases dan hanya memasang berkas yang SHA-256-nya cocok dengan SHA256SUMS rilis ini.
           - Pada mode install/standalone di folder read-only, konfigurasi disimpan di %APPDATA%\LukeCapture.
           - Uji fisik di Windows 10 LTSC / Core i3 Gen 2 masih menunggu verifikasi pengguna. Lihat TESTING-CHECKLIST.md.
+
+          </details>
           "@
           $notes | Out-File -Encoding utf8 release-notes.md
           gh release edit $tag --repo lukmannurh/Luke-Capture --notes-file release-notes.md

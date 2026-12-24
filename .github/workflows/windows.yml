@@ -24,6 +24,17 @@ jobs:
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
 
+      - name: Resolve version
+        id: version
+        shell: pwsh
+        run: |
+          $cargo = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          # Gaya tag/aset rilis: 2.0.0-rc.5 (Cargo) -> 2.0.0-rc5 (tag)
+          $tag = $cargo -replace '-rc\.(\d+)$', '-rc$1'
+          "cargo=$cargo" >> $env:GITHUB_OUTPUT
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          Write-Host "Cargo $cargo / tag v$tag"
+
       - name: Format check
         run: cargo fmt --all -- --check
 
@@ -58,6 +69,9 @@ jobs:
           $hash = (Get-FileHash dist/LukeCapture.exe -Algorithm SHA256).Hash.ToLowerInvariant()
           "$hash  LukeCapture.exe" | Out-File -Encoding ascii dist/SHA256SUMS.txt
 
+          # Anggaran ukuran: exe RC4 ~4,6 MiB; gagal bila membengkak > 12 MiB.
+          if ($item.Length -gt 12MB) { throw "LukeCapture.exe terlalu besar: $($item.Length) byte (> 12 MiB)" }
+
           $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
           $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
           $dumpbin = Get-ChildItem "$vsPath\VC\Tools\MSVC" -Recurse -Filter dumpbin.exe |
@@ -71,6 +85,12 @@ jobs:
             throw "PE subsystem is not Windows GUI: $subsystem"
           }
 
+          $dlls = $dependents | Select-String -Pattern '^\s+([A-Za-z0-9_.-]+\.dll)\s*$' |
+            ForEach-Object { $_.Matches[0].Groups[1].Value } | Sort-Object -Unique
+          # Static CRT: tidak boleh bergantung pada runtime VC++ terpisah.
+          $forbidden = $dlls | Where-Object { $_ -match '^(VCRUNTIME140|MSVCP140|api-ms-win-crt)' }
+          if ($forbidden) { throw "Static CRT bocor, DLL terlarang: $($forbidden -join ', ')" }
+
           $mt = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Recurse -Filter mt.exe |
             Where-Object { $_.FullName -match '\\x64\\mt\.exe$' } |
             Sort-Object FullName -Descending |
@@ -80,17 +100,18 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Embedded manifest extraction failed' }
           $manifest = Get-Content dist/embedded.manifest -Raw
           if ($manifest -notmatch 'PerMonitorV2') { throw 'PerMonitorV2 manifest not embedded' }
+          if ($manifest -notmatch 'Microsoft\.Windows\.Common-Controls' -or $manifest -notmatch 'version="6\.0\.0\.0"') {
+            throw 'CommonControls v6 manifest not embedded'
+          }
           Remove-Item dist/embedded.manifest
 
-          $dlls = $dependents | Select-String -Pattern '^\s+([A-Za-z0-9_.-]+\.dll)\s*$' |
-            ForEach-Object { $_.Matches[0].Groups[1].Value } | Sort-Object -Unique
           @(
             "LukeCapture.exe bytes: $($item.Length)"
             "LukeCapture.exe MiB: $([math]::Round($item.Length / 1MB, 3))"
             "SHA-256: $hash"
             "PE subsystem: $($subsystem.Matches[0].Groups[1].Value)"
-            "Manifest: PerMonitorV2 embedded"
-            "CRT: static (+crt-static)"
+            "Manifest: PerMonitorV2 + CommonControls v6 embedded"
+            "CRT: static (+crt-static), tanpa VCRUNTIME140/MSVCP140/api-ms-win-crt"
             "DLL dependencies:"
             ($dlls | ForEach-Object { "- $_" })
             "CI cannot verify: interactive tray, global hotkeys, DPI 125%/150%, Intel HD old driver, physical multi-monitor."
@@ -104,19 +125,166 @@ jobs:
             $process = Start-Process -FilePath dist/LukeCapture.exe -ArgumentList $mode -Wait -PassThru -WindowStyle Hidden
             if ($process.ExitCode -ne 0) { throw "Smoke test $mode failed with exit code $($process.ExitCode)" }
           }
-          $process = Start-Process -FilePath dist/LukeCapture.exe -ArgumentList @('--encode-test','synthetic-mf.mp4') -PassThru -WindowStyle Hidden
-          if (-not $process.WaitForExit(60000)) { $process.Kill(); throw 'Media Foundation encode test timeout 60s' }
-          if ($process.ExitCode -ne 0) { throw "Media Foundation encode test failed $($process.ExitCode)" }
+
+      - name: Encode test video-only and video+audio with ffprobe validation
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
           choco install ffmpeg -y --no-progress | Out-Null
-          ffprobe -v error -show_entries format=duration,size -show_entries stream=codec_name,width,height -of default=noprint_wrappers=1 synthetic-mf.mp4
-          if ($LASTEXITCODE -ne 0) { throw 'ffprobe validation failed' }
-          ffmpeg -v error -i synthetic-mf.mp4 -f null -
-          if ($LASTEXITCODE -ne 0) { throw 'ffmpeg full decode failed' }
-          Write-Host 'Media Foundation MP4 encode+ffprobe+decode OK'
+          # Kontrak CLI (src/encode): flag per skenario, path output eksplisit.
+          $scenarios = @(
+            @{ Flag = '--encode-test-video-only';  File = 'encode-video-only.mp4';  Audio = $false },
+            @{ Flag = '--encode-test-video-audio'; File = 'encode-video-audio.mp4'; Audio = $true }
+          )
+          foreach ($scenario in $scenarios) {
+            $process = Start-Process -FilePath dist/LukeCapture.exe -ArgumentList @($scenario.Flag, $scenario.File) -PassThru -WindowStyle Hidden
+            if (-not $process.WaitForExit(60000)) { $process.Kill(); throw "Encode test $($scenario.Flag) timeout 60s" }
+            if ($process.ExitCode -ne 0) { throw "Encode test $($scenario.Flag) failed $($process.ExitCode)" }
+            if (-not (Test-Path $scenario.File)) { throw "Encode output missing: $($scenario.File)" }
+
+            $probeJson = ffprobe -v error -show_entries stream=codec_type,codec_name,profile,pix_fmt,width,height,sample_rate,channels -show_entries format=duration,size -of json $scenario.File
+            if ($LASTEXITCODE -ne 0) { throw "ffprobe failed: $($scenario.File)" }
+            $probe = $probeJson | ConvertFrom-Json
+            Write-Host "ffprobe $($scenario.File): $probeJson"
+
+            $video = @($probe.streams | Where-Object codec_type -eq 'video')
+            $audio = @($probe.streams | Where-Object codec_type -eq 'audio')
+            if ($video.Count -ne 1) { throw "$($scenario.File): stream video = $($video.Count), harus 1" }
+            if ($video[0].codec_name -ne 'h264') { throw "$($scenario.File): codec video $($video[0].codec_name) != h264" }
+            if ($video[0].pix_fmt -notin @('yuv420p','yuvj420p','nv12')) { throw "$($scenario.File): pix_fmt $($video[0].pix_fmt) tidak diharapkan" }
+            if (-not $video[0].profile) { throw "$($scenario.File): profile H.264 kosong" }
+            if ($video[0].width -ne 640 -or $video[0].height -ne 360) { throw "$($scenario.File): dimensi $($video[0].width)x$($video[0].height) != 640x360" }
+            $duration = [double]$probe.format.duration
+            if ($duration -lt 2.0 -or $duration -gt 4.5) { throw "$($scenario.File): durasi $duration detik di luar 2.0-4.5" }
+            if ([int64]$probe.format.size -lt 10000) { throw "$($scenario.File): ukuran $($probe.format.size) byte terlalu kecil" }
+
+            if ($scenario.Audio) {
+              if ($audio.Count -ne 1) { throw "$($scenario.File): stream audio = $($audio.Count), harus 1" }
+              if ($audio[0].codec_name -ne 'aac') { throw "$($scenario.File): codec audio $($audio[0].codec_name) != aac" }
+              if ([int]$audio[0].sample_rate -ne 48000) { throw "$($scenario.File): sample_rate $($audio[0].sample_rate) != 48000" }
+              if ([int]$audio[0].channels -ne 2) { throw "$($scenario.File): channels $($audio[0].channels) != 2" }
+            } else {
+              if ($audio.Count -ne 0) { throw "$($scenario.File): video-only tetapi ada stream audio" }
+            }
+
+            # Decode penuh: exit 0 DAN stderr kosong.
+            $decodeLog = ffmpeg -v error -i $scenario.File -f null - 2>&1
+            if ($LASTEXITCODE -ne 0) { throw "ffmpeg decode failed $($scenario.File): $decodeLog" }
+            if ($decodeLog) { throw "ffmpeg decode menulis error $($scenario.File): $decodeLog" }
+            Write-Host "Encode $($scenario.Flag) OK: h264 $($video[0].profile) $($video[0].pix_fmt) 640x360 ${duration}s, audio=$($scenario.Audio)"
+          }
+
+      - name: Build installer and test in-place upgrade from previous RC
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = '${{ steps.version.outputs.tag }}'
+          $numeric = if ($version -match '^(\d+\.\d+\.\d+)(?:-rc\.?(\d+))?$') {
+            if ($Matches[2]) { "$($Matches[1]).$($Matches[2])" } else { "$($Matches[1]).0" }
+          } else { throw "Versi tidak dikenali: $version" }
+          $iscc = (Get-Command iscc -ErrorAction SilentlyContinue).Source
+          if (-not $iscc) { $iscc = 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe' }
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress | Out-Host
+          }
+          if (-not (Test-Path $iscc)) { throw 'Inno Setup ISCC.exe not found' }
+          New-Item -ItemType Directory -Force release-assets | Out-Null
+          & $iscc "/DAppVersion=$version" "/DAppVersionNumeric=$numeric" "/DSourceDir=$((Resolve-Path dist).Path)" "/DOutputDir=$((Resolve-Path release-assets).Path)" packaging\LukeCapture.iss | Out-Host
+          if ($LASTEXITCODE -ne 0) { throw 'Inno Setup build failed' }
+          $setup = "release-assets/LukeCapture-v$version-windows-x64-setup.exe"
+          if (-not (Test-Path $setup)) { throw "Setup tidak terbuat: $setup" }
+
+          # Instal rilis sebelumnya (RC4) dulu, lalu timpa RC ini tanpa
+          # uninstall: persis jalur upgrade pengguna + updater senyap.
+          $installDir = Join-Path $env:LOCALAPPDATA 'Programs\LukeCapture-CI-Upgrade'
+          if (Test-Path $installDir) { Remove-Item $installDir -Recurse -Force }
+          New-Item -ItemType Directory -Force incoming | Out-Null
+          gh release download v2.0.0-rc4 --repo lukmannurh/Luke-Capture --pattern 'LukeCapture-v2.0.0-rc4-windows-x64-setup.exe' --dir incoming
+          if ($LASTEXITCODE -ne 0) { throw 'Installer RC4 tidak dapat diunduh untuk uji upgrade' }
+          $oldSetup = 'incoming/LukeCapture-v2.0.0-rc4-windows-x64-setup.exe'
+          $process = Start-Process $oldSetup -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',"/DIR=$installDir" -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw "Install RC4 gagal: $($process.ExitCode)" }
+
+          $configMarker = Join-Path $installDir 'config.toml'
+          $resultMarker = Join-Path $installDir 'hasil-pengguna.txt'
+          @('# config uji upgrade - jangan ditimpa', 'output_directory = "D:\Hasil"') | Out-File -Encoding ascii $configMarker
+          'hasil pengguna' | Out-File -Encoding ascii $resultMarker
+          $configHash = (Get-FileHash $configMarker -Algorithm SHA256).Hash
+
+          $process = Start-Process $setup -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/CLOSEAPPLICATIONS',"/DIR=$installDir" -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw "Upgrade in-place ke $version gagal: $($process.ExitCode)" }
+          if ((Get-FileHash $configMarker -Algorithm SHA256).Hash -ne $configHash) { throw 'config.toml berubah setelah upgrade' }
+          if (-not (Test-Path $resultMarker)) { throw 'File hasil pengguna hilang setelah upgrade' }
+
+          $entries = @(Get-ChildItem 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall' |
+            Where-Object { $_.PSChildName -like '*7F3D2E4A-9B61-4C2D-8E5A-1A2B3C4D5E6F*' })
+          if ($entries.Count -ne 1) { throw "Entri Apps & features duplikat setelah upgrade: $($entries.Count)" }
+          $displayVersion = (Get-ItemProperty $entries[0].PSPath).DisplayVersion
+          if ($displayVersion -ne $version) { throw "DisplayVersion '$displayVersion' != '$version'" }
+          foreach ($mode in @('--version','--self-check')) {
+            $p = Start-Process (Join-Path $installDir 'LukeCapture.exe') -ArgumentList $mode -Wait -PassThru -WindowStyle Hidden
+            if ($p.ExitCode -ne 0) { throw "Hasil upgrade $mode gagal: $($p.ExitCode)" }
+          }
+          Write-Host "In-place upgrade RC4 -> $version OK: config utuh, 1 entri uninstall, DisplayVersion $displayVersion"
+
+          $uninstaller = Get-ChildItem $installDir -Filter 'unins*.exe' | Select-Object -First 1
+          $process = Start-Process $uninstaller.FullName -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw "Silent uninstall gagal: $($process.ExitCode)" }
+
+      - name: Screenshot UI (best effort)
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          New-Item -ItemType Directory -Force screenshots | Out-Null
+          Add-Type -AssemblyName System.Windows.Forms
+          Add-Type -AssemblyName System.Drawing
+          function Save-Screenshot([string]$Name) {
+            $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+            $bitmap = New-Object System.Drawing.Bitmap $bounds.Width, $bounds.Height
+            $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
+            $graphics.CopyFromScreen($bounds.Location, [System.Drawing.Point]::Empty, $bounds.Size)
+            $bitmap.Save("screenshots/$Name.png", [System.Drawing.Imaging.ImageFormat]::Png)
+            $graphics.Dispose(); $bitmap.Dispose()
+            Write-Host "screenshot screenshots/$Name.png"
+          }
+          # PNG uji untuk editor.
+          $testPng = Join-Path (Get-Location) 'screenshots\uji-editor.png'
+          $bmp = New-Object System.Drawing.Bitmap 640, 360
+          $g = [System.Drawing.Graphics]::FromImage($bmp)
+          $g.Clear([System.Drawing.Color]::FromArgb(0, 128, 128))
+          $g.Dispose(); $bmp.Save($testPng, [System.Drawing.Imaging.ImageFormat]::Png); $bmp.Dispose()
+
+          # Hub (termasuk Settings di dalamnya), Editor, Pre-Record.
+          # Runner CI tidak interaktif penuh; langkah ini best-effort dan
+          # tidak menggagalkan build. Verifikasi visual tetap manual.
+          $shots = @(
+            @{ Name = 'hub';        Args = @('--hub') },
+            @{ Name = 'settings';   Args = @('--hub', '--settings') },
+            @{ Name = 'editor';     Args = @('--editor', $testPng) },
+            @{ Name = 'pre-record'; Args = @('--record') }
+          )
+          foreach ($shot in $shots) {
+            $process = Start-Process -FilePath dist/LukeCapture.exe -ArgumentList $shot.Args -PassThru
+            Start-Sleep -Seconds 4
+            Save-Screenshot $shot.Name
+            Get-Process LukeCapture -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+            Start-Sleep -Seconds 1
+          }
+
+      - name: Upload screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: LukeCapture-v${{ steps.version.outputs.tag }}-screenshots
+          path: screenshots/
+          if-no-files-found: warn
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: LukeCapture-v2.0.0-rc4-windows-x64
+          name: LukeCapture-v${{ steps.version.outputs.tag }}-windows-x64
           path: dist/
           if-no-files-found: error

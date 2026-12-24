@@ -61,7 +61,11 @@ if (-not (Test-Path $iscc)) {
   choco install innosetup -y --no-progress | Out-Host
 }
 if (-not (Test-Path $iscc)) { throw 'Inno Setup ISCC.exe not found' }
-& $iscc "/DAppVersion=$Version" "/DSourceDir=$Dist" "/DOutputDir=$Out" (Join-Path $Root 'packaging\LukeCapture.iss') | Out-Host
+# Versi numerik untuk VersionInfoVersion: 2.0.0-rc5 -> 2.0.0.5, 2.0.0 -> 2.0.0.0
+$VersionNumeric = if ($Version -match '^(\d+\.\d+\.\d+)(?:-rc\.?(\d+))?$') {
+  if ($Matches[2]) { "$($Matches[1]).$($Matches[2])" } else { "$($Matches[1]).0" }
+} else { throw "Versi tidak dikenali untuk VersionInfoVersion: $Version" }
+& $iscc "/DAppVersion=$Version" "/DAppVersionNumeric=$VersionNumeric" "/DSourceDir=$Dist" "/DOutputDir=$Out" (Join-Path $Root 'packaging\LukeCapture.iss') | Out-Host
 if ($LASTEXITCODE -ne 0) { throw 'Inno Setup build failed' }
 
 $setup = Join-Path $Out "$Base-setup.exe"
@@ -79,6 +83,31 @@ $programDataShortcut = 'C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Luk
 if (Test-Path $programDataShortcut) { throw 'Start Menu shortcut leaked to ProgramData (all-users)' }
 if (-not $installDir.StartsWith($env:LOCALAPPDATA)) { throw 'Install dir is not per-user LocalAppData' }
 if (-not (Test-Path $shortcut)) { throw 'Start Menu shortcut missing after install' }
+# --- Uji upgrade in-place: timpa installer yang sama TANPA uninstall ---
+# Config + hasil pengguna harus utuh, entri Apps & features tetap satu,
+# DisplayVersion tetap versi ini. (Upgrade antar-versi RC lama -> RC ini
+# diuji di windows.yml dengan installer rilis sebelumnya.)
+$configMarker = Join-Path $installDir 'config.toml'
+$resultMarker = Join-Path $installDir 'hasil-pengguna.txt'
+@('# config uji upgrade - jangan ditimpa', 'output_directory = "D:\Hasil"') | Out-File -Encoding ascii $configMarker
+'hasil pengguna' | Out-File -Encoding ascii $resultMarker
+$configHashBefore = (Get-FileHash $configMarker -Algorithm SHA256).Hash
+$process = Start-Process $setup -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/CLOSEAPPLICATIONS',"/DIR=$installDir" -Wait -PassThru
+if ($process.ExitCode -ne 0) { throw "In-place upgrade install failed: $($process.ExitCode)" }
+if ((Get-FileHash $configMarker -Algorithm SHA256).Hash -ne $configHashBefore) { throw 'config.toml berubah setelah upgrade in-place' }
+if (-not (Test-Path $resultMarker)) { throw 'File hasil pengguna hilang setelah upgrade in-place' }
+$uninstallKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{7F3D2E4A-9B61-4C2D-8E5A-1A2B3C4D5E6F}_is1'
+$entries = @(Get-ChildItem 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall' |
+  Where-Object { $_.PSChildName -like '*7F3D2E4A-9B61-4C2D-8E5A-1A2B3C4D5E6F*' })
+if ($entries.Count -ne 1) { throw "Entri uninstall duplikat setelah upgrade: $($entries.Count)" }
+$displayVersion = (Get-ItemProperty $uninstallKey).DisplayVersion
+if ($displayVersion -ne $Version) { throw "DisplayVersion '$displayVersion' != '$Version'" }
+foreach ($mode in @('--version','--self-check')) {
+  $p = Start-Process (Join-Path $installDir 'LukeCapture.exe') -ArgumentList $mode -Wait -PassThru -WindowStyle Hidden
+  if ($p.ExitCode -ne 0) { throw "Upgraded $mode failed: $($p.ExitCode)" }
+}
+Write-Host "In-place upgrade verified: config utuh, 1 entri uninstall, DisplayVersion $displayVersion"
+
 $uninstaller = Get-ChildItem $installDir -Filter 'unins*.exe' | Select-Object -First 1
 if (-not $uninstaller) { throw 'Uninstaller missing' }
 $process = Start-Process $uninstaller.FullName -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait -PassThru

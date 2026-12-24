@@ -528,12 +528,21 @@ impl EditorDocument {
     // -- Transform mutations -------------------------------------------------
 
     /// Sets (or clears) the crop rectangle in base-image pixels. The rect is
-    /// clamped to the base image; an empty intersection clears the crop.
+    /// clamped to the base image; an empty intersection clears the crop, and
+    /// a full-frame rect normalises to `None` (no crop). Non-destructive:
+    /// the base image is untouched and undo/redo restores the prior crop.
     pub fn set_crop(&mut self, crop: Option<Rect>) {
-        let clamped =
-            crop.and_then(|c| c.intersection(Rect::new(0, 0, self.base_width, self.base_height)));
+        let full = Rect::new(0, 0, self.base_width, self.base_height);
+        let clamped = crop
+            .and_then(|c| c.intersection(full))
+            .filter(|c| *c != full);
         self.record_history();
         self.state.crop = clamped;
+    }
+
+    /// Applies a finished [`CropSession`] as one undoable step.
+    pub fn apply_crop_session(&mut self, session: &CropSession) {
+        self.set_crop(Some(session.result_rect()));
     }
 
     pub fn rotate_cw(&mut self) {
@@ -694,6 +703,89 @@ impl EditorDocument {
         self.record_history();
         self.state.objects.clear();
         self.selection = None;
+    }
+
+    // -- Live-gesture mutations (UI drags / typing) --------------------------
+    //
+    // A drag or a typing session must be ONE undo step, not one per frame or
+    // keystroke. The UI calls [`Self::record_history_snapshot`] once when the
+    // gesture starts, then the `*_live` methods below mutate without
+    // recording further history.
+
+    /// Records one undo snapshot for a gesture that is about to mutate live.
+    pub fn record_history_snapshot(&mut self) {
+        self.record_history();
+    }
+
+    /// Moves the selected object without recording history (see above).
+    pub fn translate_selected_live(&mut self, dx: f32, dy: f32) -> bool {
+        let Some(id) = self.selection else {
+            return false;
+        };
+        match self.state.objects.iter_mut().find(|o| o.id == id) {
+            Some(object) => {
+                object.shape.translate(dx, dy);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Rewrites the selected text object in place without recording history,
+    /// so the sub-bar input edits the placed text live before export.
+    pub fn update_selected_text_live(
+        &mut self,
+        text: &str,
+        background: Option<Color>,
+        font_size: f32,
+    ) -> bool {
+        let Some(id) = self.selection else {
+            return false;
+        };
+        match self.state.objects.iter_mut().find(|o| o.id == id) {
+            Some(EditorObject {
+                shape:
+                    Shape::Text {
+                        text: current,
+                        background: current_bg,
+                        font_size: current_size,
+                        ..
+                    },
+                ..
+            }) => {
+                *current = text.to_string();
+                *current_bg = background;
+                *current_size = font_size.max(8.0);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// `(text, background, font_size)` of the selected object, if it is text.
+    pub fn selected_text(&self) -> Option<(String, Option<Color>, f32)> {
+        match &self.selected_object()?.shape {
+            Shape::Text {
+                text,
+                background,
+                font_size,
+                ..
+            } => Some((text.clone(), *background, *font_size)),
+            _ => None,
+        }
+    }
+
+    /// Renders crop/flip/rotate/scale/padding WITHOUT vector objects. The UI
+    /// uses this as the canvas texture and draws objects as a vector overlay,
+    /// so dragging, recolouring and text editing preview instantly without
+    /// re-rendering the whole image. Export still uses [`Self::render`].
+    pub fn render_without_objects(&self, base: &ImageBuffer) -> Result<ImageBuffer, EditorError> {
+        let mut copy = self.clone();
+        copy.undo_stack.clear();
+        copy.redo_stack.clear();
+        copy.selection = None;
+        copy.state.objects.clear();
+        copy.render(base)
     }
 
     // -- Rendering -----------------------------------------------------------
@@ -1340,6 +1432,652 @@ fn glyph_rows(ch: char) -> [u8; 5] {
 }
 
 // ---------------------------------------------------------------------------
+// Crop session (interactive crop state, pure logic for the UI overlay)
+// ---------------------------------------------------------------------------
+
+/// Aspect-ratio preset for the crop overlay.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CropPreset {
+    #[default]
+    Free,
+    Square,
+    Wide16x9,
+    Classic4x3,
+    Portrait9x16,
+}
+
+impl CropPreset {
+    pub const ALL: [Self; 5] = [
+        Self::Free,
+        Self::Square,
+        Self::Wide16x9,
+        Self::Classic4x3,
+        Self::Portrait9x16,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Free => "Bebas",
+            Self::Square => "1:1",
+            Self::Wide16x9 => "16:9",
+            Self::Classic4x3 => "4:3",
+            Self::Portrait9x16 => "9:16",
+        }
+    }
+
+    /// Width / height, or `None` for free-form.
+    pub fn ratio(self) -> Option<f32> {
+        match self {
+            Self::Free => None,
+            Self::Square => Some(1.0),
+            Self::Wide16x9 => Some(16.0 / 9.0),
+            Self::Classic4x3 => Some(4.0 / 3.0),
+            Self::Portrait9x16 => Some(9.0 / 16.0),
+        }
+    }
+}
+
+/// One of the eight crop handles (4 corners + 4 edges).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CropHandle {
+    TopLeft,
+    Top,
+    TopRight,
+    Right,
+    BottomRight,
+    Bottom,
+    BottomLeft,
+    Left,
+}
+
+impl CropHandle {
+    pub const ALL: [Self; 8] = [
+        Self::TopLeft,
+        Self::Top,
+        Self::TopRight,
+        Self::Right,
+        Self::BottomRight,
+        Self::Bottom,
+        Self::BottomLeft,
+        Self::Left,
+    ];
+
+    pub fn is_corner(self) -> bool {
+        matches!(
+            self,
+            Self::TopLeft | Self::TopRight | Self::BottomRight | Self::BottomLeft
+        )
+    }
+
+    /// Handle centre as a point on `rect` (base-image pixels).
+    pub fn position(self, rect: RectF) -> Point {
+        let (cx, cy) = (rect.center().x, rect.center().y);
+        match self {
+            Self::TopLeft => Point::new(rect.x, rect.y),
+            Self::Top => Point::new(cx, rect.y),
+            Self::TopRight => Point::new(rect.right(), rect.y),
+            Self::Right => Point::new(rect.right(), cy),
+            Self::BottomRight => Point::new(rect.right(), rect.bottom()),
+            Self::Bottom => Point::new(cx, rect.bottom()),
+            Self::BottomLeft => Point::new(rect.x, rect.bottom()),
+            Self::Left => Point::new(rect.x, cy),
+        }
+    }
+}
+
+const MIN_CROP_SIZE: f32 = 8.0;
+
+/// Interactive crop rectangle in base-image pixels. The UI overlay (dark
+/// outside, handles, size label) is a view over this state; applying it goes
+/// through [`EditorDocument::apply_crop_session`], so crop stays
+/// non-destructive with undo/redo.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CropSession {
+    bounds_width: f32,
+    bounds_height: f32,
+    rect: RectF,
+    preset: CropPreset,
+}
+
+impl CropSession {
+    /// Starts from the document's current crop, or the full frame.
+    pub fn new(base_width: u32, base_height: u32, existing: Option<Rect>) -> Self {
+        let rect = match existing {
+            Some(crop) => RectF::new(
+                crop.x as f32,
+                crop.y as f32,
+                crop.width as f32,
+                crop.height as f32,
+            ),
+            None => RectF::new(0.0, 0.0, base_width as f32, base_height as f32),
+        };
+        Self {
+            bounds_width: base_width.max(1) as f32,
+            bounds_height: base_height.max(1) as f32,
+            rect,
+            preset: CropPreset::Free,
+        }
+    }
+
+    pub fn rect(&self) -> RectF {
+        self.rect
+    }
+
+    pub fn preset(&self) -> CropPreset {
+        self.preset
+    }
+
+    /// Result size in whole pixels, for the "Hasil: W × H" label.
+    pub fn dimensions(&self) -> (u32, u32) {
+        let rect = self.result_rect();
+        (rect.width, rect.height)
+    }
+
+    /// The crop rectangle to apply, rounded and clamped to the base image.
+    pub fn result_rect(&self) -> Rect {
+        let x = self.rect.x.round().clamp(0.0, self.bounds_width - 1.0) as i32;
+        let y = self.rect.y.round().clamp(0.0, self.bounds_height - 1.0) as i32;
+        let width = (self.rect.width.round() as u32)
+            .max(1)
+            .min(self.bounds_width as u32 - x as u32);
+        let height = (self.rect.height.round() as u32)
+            .max(1)
+            .min(self.bounds_height as u32 - y as u32);
+        Rect::new(x, y, width, height)
+    }
+
+    fn min_size(&self) -> f32 {
+        MIN_CROP_SIZE.min(self.bounds_width).min(self.bounds_height)
+    }
+
+    fn clamp_inside(&mut self) {
+        self.rect.width = self.rect.width.clamp(self.min_size(), self.bounds_width);
+        self.rect.height = self.rect.height.clamp(self.min_size(), self.bounds_height);
+        self.rect.x = self
+            .rect
+            .x
+            .clamp(0.0, (self.bounds_width - self.rect.width).max(0.0));
+        self.rect.y = self
+            .rect
+            .y
+            .clamp(0.0, (self.bounds_height - self.rect.height).max(0.0));
+    }
+
+    /// Switches preset. With a ratio, the rect shrinks around its centre to
+    /// the largest rect of that ratio fitting the current rect.
+    pub fn set_preset(&mut self, preset: CropPreset) {
+        self.preset = preset;
+        if let Some(ratio) = preset.ratio() {
+            let center = self.rect.center();
+            let mut width = self.rect.width.min(self.rect.height * ratio);
+            let mut height = width / ratio;
+            if height > self.bounds_height {
+                height = self.bounds_height;
+                width = height * ratio;
+            }
+            if width > self.bounds_width {
+                width = self.bounds_width;
+                height = width / ratio;
+            }
+            self.rect = RectF::new(
+                center.x - width / 2.0,
+                center.y - height / 2.0,
+                width,
+                height,
+            );
+            self.clamp_inside();
+        }
+    }
+
+    /// Dragging a fresh rectangle from `anchor` to `current` (press outside
+    /// the current rect). A ratio preset keeps the ratio from the anchor.
+    pub fn drag_new(&mut self, anchor: Point, current: Point) {
+        let anchor = Point::new(
+            anchor.x.clamp(0.0, self.bounds_width),
+            anchor.y.clamp(0.0, self.bounds_height),
+        );
+        let current = Point::new(
+            current.x.clamp(0.0, self.bounds_width),
+            current.y.clamp(0.0, self.bounds_height),
+        );
+        match self.preset.ratio() {
+            None => {
+                self.rect = RectF::from_corners(anchor, current);
+            }
+            Some(ratio) => {
+                let sign_x = if current.x >= anchor.x { 1.0 } else { -1.0 };
+                let sign_y = if current.y >= anchor.y { 1.0 } else { -1.0 };
+                let room_x = if sign_x > 0.0 {
+                    self.bounds_width - anchor.x
+                } else {
+                    anchor.x
+                };
+                let room_y = if sign_y > 0.0 {
+                    self.bounds_height - anchor.y
+                } else {
+                    anchor.y
+                };
+                let mut width = (current.x - anchor.x).abs().min(room_x);
+                let mut height = width / ratio;
+                if height > room_y {
+                    height = room_y;
+                    width = height * ratio;
+                }
+                width = width.max(self.min_size());
+                height = (width / ratio).max(self.min_size() / ratio);
+                self.rect = RectF::from_corners(
+                    anchor,
+                    Point::new(anchor.x + sign_x * width, anchor.y + sign_y * height),
+                );
+            }
+        }
+        self.clamp_inside();
+    }
+
+    /// Moves the whole rect (drag inside it), clamped to the base image.
+    pub fn move_by(&mut self, dx: f32, dy: f32) {
+        self.rect.x += dx;
+        self.rect.y += dy;
+        self.clamp_inside();
+    }
+
+    /// Drags one handle to `to` (base-image pixels). Ratio presets keep the
+    /// ratio: corners anchor the opposite corner, edges keep the centre of
+    /// the perpendicular axis.
+    pub fn drag_handle(&mut self, handle: CropHandle, to: Point) {
+        let min = self.min_size();
+        let r = self.rect;
+        match self.preset.ratio() {
+            None => {
+                let (mut left, mut top, mut right, mut bottom) = (r.x, r.y, r.right(), r.bottom());
+                match handle {
+                    CropHandle::TopLeft => {
+                        left = to.x;
+                        top = to.y;
+                    }
+                    CropHandle::Top => top = to.y,
+                    CropHandle::TopRight => {
+                        right = to.x;
+                        top = to.y;
+                    }
+                    CropHandle::Right => right = to.x,
+                    CropHandle::BottomRight => {
+                        right = to.x;
+                        bottom = to.y;
+                    }
+                    CropHandle::Bottom => bottom = to.y,
+                    CropHandle::BottomLeft => {
+                        left = to.x;
+                        bottom = to.y;
+                    }
+                    CropHandle::Left => left = to.x,
+                }
+                left = left.clamp(0.0, right - min);
+                right = right.clamp(left + min, self.bounds_width);
+                top = top.clamp(0.0, bottom - min);
+                bottom = bottom.clamp(top + min, self.bounds_height);
+                self.rect = RectF::new(left, top, right - left, bottom - top);
+            }
+            Some(ratio) if handle.is_corner() => {
+                // Anchor = opposite corner; size grows from there.
+                let (anchor, sign_x, sign_y) = match handle {
+                    CropHandle::TopLeft => (Point::new(r.right(), r.bottom()), -1.0, -1.0),
+                    CropHandle::TopRight => (Point::new(r.x, r.bottom()), 1.0, -1.0),
+                    CropHandle::BottomRight => (Point::new(r.x, r.y), 1.0, 1.0),
+                    _ => (Point::new(r.right(), r.y), -1.0, 1.0),
+                };
+                let room_x = if sign_x > 0.0 {
+                    self.bounds_width - anchor.x
+                } else {
+                    anchor.x
+                };
+                let room_y = if sign_y > 0.0 {
+                    self.bounds_height - anchor.y
+                } else {
+                    anchor.y
+                };
+                let mut width = ((to.x - anchor.x) * sign_x).clamp(min, room_x.max(min));
+                let mut height = width / ratio;
+                if height > room_y {
+                    height = room_y.max(min / ratio);
+                    width = height * ratio;
+                }
+                self.rect = RectF::from_corners(
+                    anchor,
+                    Point::new(anchor.x + sign_x * width, anchor.y + sign_y * height),
+                );
+                self.clamp_inside();
+            }
+            Some(ratio) => {
+                // Edge handle: dragged axis drives, other axis follows ratio
+                // around its current centre.
+                let center = r.center();
+                let (mut width, mut height) = (r.width, r.height);
+                match handle {
+                    CropHandle::Left => width = (r.right() - to.x).clamp(min, r.right()),
+                    CropHandle::Right => width = (to.x - r.x).clamp(min, self.bounds_width - r.x),
+                    CropHandle::Top => height = (r.bottom() - to.y).clamp(min, r.bottom()),
+                    CropHandle::Bottom => {
+                        height = (to.y - r.y).clamp(min, self.bounds_height - r.y)
+                    }
+                    _ => unreachable!("corners handled above"),
+                }
+                if matches!(handle, CropHandle::Left | CropHandle::Right) {
+                    height = width / ratio;
+                    if height > self.bounds_height {
+                        height = self.bounds_height;
+                        width = height * ratio;
+                    }
+                    let x = if handle == CropHandle::Left {
+                        r.right() - width
+                    } else {
+                        r.x
+                    };
+                    self.rect = RectF::new(x, center.y - height / 2.0, width, height);
+                } else {
+                    width = height * ratio;
+                    if width > self.bounds_width {
+                        width = self.bounds_width;
+                        height = width / ratio;
+                    }
+                    let y = if handle == CropHandle::Top {
+                        r.bottom() - height
+                    } else {
+                        r.y
+                    };
+                    self.rect = RectF::new(center.x - width / 2.0, y, width, height);
+                }
+                self.clamp_inside();
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tools + settings (single source for new-object colour)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum EditorTool {
+    #[default]
+    Select,
+    Crop,
+    Arrow,
+    Line,
+    Rectangle,
+    Ellipse,
+    Pen,
+    Highlighter,
+    Blur,
+    Pixelate,
+    Text,
+    Number,
+}
+
+impl EditorTool {
+    /// Indonesian label for tooltips and the contextual sub-bar.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Select => "Pilih",
+            Self::Crop => "Crop / Potong",
+            Self::Arrow => "Panah",
+            Self::Line => "Garis",
+            Self::Rectangle => "Kotak",
+            Self::Ellipse => "Elips",
+            Self::Pen => "Pena",
+            Self::Highlighter => "Stabilo",
+            Self::Blur => "Blur",
+            Self::Pixelate => "Pixelate",
+            Self::Text => "Teks",
+            Self::Number => "Nomor",
+        }
+    }
+
+    pub fn shortcut(self) -> &'static str {
+        match self {
+            Self::Select => "V",
+            Self::Crop => "C",
+            Self::Arrow => "A",
+            Self::Line => "L",
+            Self::Rectangle => "R",
+            Self::Ellipse => "O",
+            Self::Pen => "P",
+            Self::Highlighter => "H",
+            Self::Blur | Self::Pixelate => "B",
+            Self::Text => "T",
+            Self::Number => "N",
+        }
+    }
+}
+
+/// Settings for the NEXT object. `color` is the colour picker value; every
+/// object created through here takes it, so a new object always matches the
+/// picker (highlighter keeps the hue, alpha forced translucent).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolSettings {
+    pub color: Color,
+    pub thickness: f32,
+    pub filled: bool,
+    pub font_size: f32,
+    pub text: String,
+    pub text_background: bool,
+    pub blur_radius: u32,
+    pub pixelate_block: u32,
+    pub number_radius: f32,
+}
+
+impl Default for ToolSettings {
+    fn default() -> Self {
+        Self {
+            color: Color::rgb(239, 68, 68),
+            thickness: 4.0,
+            filled: false,
+            font_size: 28.0,
+            text: "Teks".to_string(),
+            text_background: true,
+            blur_radius: 12,
+            pixelate_block: 14,
+            number_radius: 18.0,
+        }
+    }
+}
+
+impl ToolSettings {
+    /// Colour a new object of `tool` gets: always the picker colour.
+    pub fn color_for(&self, tool: EditorTool) -> Color {
+        match tool {
+            EditorTool::Highlighter => self.color.with_alpha(96),
+            _ => self.color,
+        }
+    }
+
+    fn thickness_for(&self, tool: EditorTool) -> f32 {
+        match tool {
+            EditorTool::Highlighter => self.thickness * 3.0,
+            _ => self.thickness,
+        }
+    }
+
+    /// Background chip behind text: white, or black when the picker colour
+    /// itself is light (white text on a white chip would vanish).
+    pub fn text_background_color(&self) -> Option<Color> {
+        if !self.text_background {
+            return None;
+        }
+        let luminance =
+            0.299 * self.color.r as f32 + 0.587 * self.color.g as f32 + 0.114 * self.color.b as f32;
+        Some(if luminance > 170.0 {
+            Color::BLACK
+        } else {
+            Color::WHITE
+        })
+    }
+
+    /// Shape a drag from `start` to `end` creates, if the tool drags.
+    pub fn shape_for_drag(
+        &self,
+        tool: EditorTool,
+        start: Point,
+        end: Point,
+        pen_points: &[Point],
+    ) -> Option<Shape> {
+        let rect = RectF::from_corners(start, end);
+        match tool {
+            EditorTool::Line => Some(Shape::Line {
+                from: start,
+                to: end,
+            }),
+            EditorTool::Arrow => Some(Shape::Arrow {
+                from: start,
+                to: end,
+            }),
+            EditorTool::Rectangle => Some(Shape::Rectangle {
+                rect,
+                filled: self.filled,
+            }),
+            EditorTool::Ellipse => Some(Shape::Ellipse {
+                rect,
+                filled: self.filled,
+            }),
+            EditorTool::Pen if pen_points.len() > 1 => Some(Shape::Pen {
+                points: pen_points.to_vec(),
+            }),
+            EditorTool::Highlighter if pen_points.len() > 1 => Some(Shape::Highlighter {
+                points: pen_points.to_vec(),
+            }),
+            EditorTool::Blur => Some(Shape::Blur {
+                rect,
+                radius: self.blur_radius,
+            }),
+            EditorTool::Pixelate => Some(Shape::Pixelate {
+                rect,
+                block_size: self.pixelate_block,
+            }),
+            _ => None,
+        }
+    }
+
+    /// Finishes a drag: adds the object in the picker colour and selects it.
+    /// Degenerate drags (a click with a shape tool) add nothing.
+    pub fn add_drag_object(
+        &self,
+        document: &mut EditorDocument,
+        tool: EditorTool,
+        start: Point,
+        end: Point,
+        pen_points: &[Point],
+    ) -> Option<ObjectId> {
+        let shape = self.shape_for_drag(tool, start, end, pen_points)?;
+        let bounds = shape.bounds();
+        let is_pen = matches!(tool, EditorTool::Pen | EditorTool::Highlighter);
+        if !is_pen && bounds.width < 2.0 && bounds.height < 2.0 {
+            return None;
+        }
+        Some(document.add_object(shape, self.color_for(tool), self.thickness_for(tool)))
+    }
+
+    /// One click with the Text tool places a selected, immediately visible
+    /// text box at `point`; the sub-bar input then edits it live and it can
+    /// be dragged with the Select tool (or right away) before export.
+    pub fn place_text(&self, document: &mut EditorDocument, point: Point) -> ObjectId {
+        let text = if self.text.trim().is_empty() {
+            "Teks".to_string()
+        } else {
+            self.text.clone()
+        };
+        document.add_object(
+            Shape::Text {
+                position: point,
+                text,
+                font_size: self.font_size,
+                background: self.text_background_color(),
+            },
+            self.color,
+            self.thickness,
+        )
+    }
+
+    /// One click with the Number tool places the next numbered step.
+    pub fn place_number(&self, document: &mut EditorDocument, point: Point) -> ObjectId {
+        document.add_numbered_step(point, self.number_radius, self.color)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Save flow (pure logic; the native dialog lives in the UI layer)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SaveDecision {
+    /// Show the native Save-As dialog and let the user pick the location.
+    AskLocation,
+    /// Write straight to the already-known path.
+    WriteDirect,
+}
+
+/// "Selalu tanya lokasi" (default ON) plus explicit Save-As always ask;
+/// plain Save writes directly only when the option is off AND a destination
+/// is already known (a saved path, or the remembered last folder).
+/// Cancelling the dialog is handled by the UI and is never an error nor a
+/// reason to close the editor.
+pub fn decide_save(
+    always_ask_location: bool,
+    has_known_destination: bool,
+    save_as_requested: bool,
+) -> SaveDecision {
+    if save_as_requested || always_ask_location || !has_known_destination {
+        SaveDecision::AskLocation
+    } else {
+        SaveDecision::WriteDirect
+    }
+}
+
+/// Default file name with a WIB (UTC+7, no DST) timestamp, e.g.
+/// `Screenshot_2026-12-24_10-37-00.png`. Pure: the UI passes Unix seconds.
+pub fn screenshot_filename_wib(unix_seconds: i64, extension: &str) -> String {
+    let wib = unix_seconds + 7 * 3600;
+    let days = wib.div_euclid(86_400);
+    let secs = wib.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    let ext = extension
+        .trim()
+        .trim_start_matches('.')
+        .to_ascii_lowercase();
+    format!(
+        "Screenshot_{year:04}-{month:02}-{day:02}_{:02}-{:02}-{:02}.{ext}",
+        secs / 3600,
+        (secs % 3600) / 60,
+        secs % 60,
+    )
+}
+
+/// Days since 1970-01-01 -> (year, month, day). Howard Hinnant's algorithm.
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if month <= 2 { year + 1 } else { year }, month, day)
+}
+
+/// Human size for the status bar estimate, Indonesian decimal comma.
+pub fn format_bytes_id(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{} KB", (bytes as f64 / 1024.0).round() as u64)
+    } else {
+        let mb = bytes as f64 / (1024.0 * 1024.0);
+        format!("{} MB", format!("{mb:.1}").replace('.', ","))
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
@@ -1612,5 +2350,185 @@ mod tests {
             doc.render_rgba(10, 10, &[0u8; 12]),
             Err(EditorError::InvalidBuffer { .. })
         ));
+    }
+
+    #[test]
+    fn crop_session_presets_handles_and_clamp() {
+        // 1:1 from a 1920x1080 full frame: centred 1080x1080.
+        let mut session = CropSession::new(1920, 1080, None);
+        session.set_preset(CropPreset::Square);
+        assert_eq!(session.dimensions(), (1080, 1080));
+        assert_eq!(session.result_rect(), Rect::new(420, 0, 1080, 1080));
+
+        // Corner drag keeps the ratio and anchors the opposite corner.
+        session.set_preset(CropPreset::Wide16x9);
+        session.drag_handle(CropHandle::BottomRight, Point::new(1600.0, 2000.0));
+        let (w, h) = session.dimensions();
+        assert!((w as f32 / h as f32 - 16.0 / 9.0).abs() < 0.01, "{w}x{h}");
+        assert!(session.rect().bottom() <= 1080.0);
+
+        // Edge drag with a ratio keeps the perpendicular centre.
+        let mut session = CropSession::new(1000, 1000, Some(Rect::new(100, 100, 800, 800)));
+        session.set_preset(CropPreset::Classic4x3);
+        session.drag_handle(CropHandle::Right, Point::new(700.0, 500.0));
+        let rect = session.rect();
+        assert!(
+            (rect.width / rect.height - 4.0 / 3.0).abs() < 0.01,
+            "{rect:?}"
+        );
+        assert!((rect.center().y - 500.0).abs() < 1.0, "{rect:?}");
+
+        // Free drag-new + move clamp inside the base image, minimum size.
+        let mut session = CropSession::new(800, 600, None);
+        session.drag_new(Point::new(700.0, 500.0), Point::new(100.0, 100.0));
+        assert_eq!(session.result_rect(), Rect::new(100, 100, 600, 400));
+        session.move_by(10_000.0, -10_000.0);
+        assert_eq!(session.result_rect(), Rect::new(200, 0, 600, 400));
+        session.drag_handle(CropHandle::Left, Point::new(10_000.0, 0.0));
+        assert!(session.rect().width >= MIN_CROP_SIZE);
+        assert!(session.rect().right() <= 800.0);
+    }
+
+    #[test]
+    fn crop_apply_is_non_destructive_with_undo_redo() {
+        let mut doc = EditorDocument::new(1920, 1080);
+        let mut session = CropSession::new(1920, 1080, doc.crop());
+        session.drag_new(Point::new(100.0, 50.0), Point::new(900.0, 650.0));
+        doc.apply_crop_session(&session);
+        assert_eq!(doc.crop(), Some(Rect::new(100, 50, 800, 600)));
+        assert_eq!(doc.document_dimensions(), (800, 600));
+
+        assert!(doc.undo());
+        assert_eq!(doc.crop(), None);
+        assert_eq!(doc.document_dimensions(), (1920, 1080));
+        assert!(doc.redo());
+        assert_eq!(doc.crop(), Some(Rect::new(100, 50, 800, 600)));
+
+        // Re-cropping from the existing crop, then full frame = no crop.
+        let session = CropSession::new(1920, 1080, doc.crop());
+        assert_eq!(session.dimensions(), (800, 600));
+        doc.set_crop(Some(Rect::new(0, 0, 1920, 1080)));
+        assert_eq!(doc.crop(), None);
+    }
+
+    #[test]
+    fn new_objects_always_use_picker_colour() {
+        let picker = Color::rgb(15, 118, 110); // teal #0F766E
+        let settings = ToolSettings {
+            color: picker,
+            ..ToolSettings::default()
+        };
+        let drag_tools = [
+            EditorTool::Arrow,
+            EditorTool::Line,
+            EditorTool::Rectangle,
+            EditorTool::Ellipse,
+            EditorTool::Pen,
+            EditorTool::Highlighter,
+            EditorTool::Blur,
+            EditorTool::Pixelate,
+        ];
+        let mut doc = EditorDocument::new(400, 300);
+        for tool in drag_tools {
+            let points = vec![Point::new(10.0, 10.0), Point::new(90.0, 60.0)];
+            let id = settings
+                .add_drag_object(
+                    &mut doc,
+                    tool,
+                    Point::new(10.0, 10.0),
+                    Point::new(90.0, 60.0),
+                    &points,
+                )
+                .unwrap_or_else(|| panic!("{tool:?} should add an object"));
+            let object = doc.objects().iter().find(|o| o.id == id).unwrap();
+            assert_eq!(
+                (object.color.r, object.color.g, object.color.b),
+                (picker.r, picker.g, picker.b),
+                "{tool:?} must take the picker colour"
+            );
+        }
+        let text_id = settings.place_text(&mut doc, Point::new(20.0, 200.0));
+        let number_id = settings.place_number(&mut doc, Point::new(200.0, 200.0));
+        for id in [text_id, number_id] {
+            let object = doc.objects().iter().find(|o| o.id == id).unwrap();
+            assert_eq!(object.color, picker);
+        }
+        // Changing the picker changes the NEXT object, not existing ones.
+        let settings = ToolSettings {
+            color: Color::rgb(220, 38, 38),
+            ..settings
+        };
+        let id = settings.place_number(&mut doc, Point::new(300.0, 200.0));
+        let object = doc.objects().iter().find(|o| o.id == id).unwrap();
+        assert_eq!(object.color, Color::rgb(220, 38, 38));
+    }
+
+    #[test]
+    fn single_click_places_selected_editable_text() {
+        let settings = ToolSettings {
+            text: "Halo".to_string(),
+            ..ToolSettings::default()
+        };
+        let mut doc = EditorDocument::new(800, 600);
+        // One click: object exists, is selected, sits at the click point.
+        let id = settings.place_text(&mut doc, Point::new(120.0, 80.0));
+        assert_eq!(doc.selection(), Some(id));
+        let bounds = doc.selected_object().unwrap().shape.bounds();
+        assert_eq!((bounds.x, bounds.y), (120.0, 80.0));
+        assert!(bounds.width > 0.0 && bounds.height > 0.0, "visible box");
+
+        // Edit in place before export (one undo step for the whole session).
+        doc.record_history_snapshot();
+        assert!(doc.update_selected_text_live("Halo dunia", Some(Color::WHITE), 32.0));
+        assert_eq!(
+            doc.selected_text().map(|(text, _, size)| (text, size)),
+            Some(("Halo dunia".to_string(), 32.0))
+        );
+        // Drag it: live moves, single undo returns to the placed state.
+        assert!(doc.translate_selected_live(30.0, 10.0));
+        assert!(doc.translate_selected_live(5.0, 0.0));
+        let bounds = doc.selected_object().unwrap().shape.bounds();
+        assert_eq!((bounds.x, bounds.y), (155.0, 90.0));
+        assert!(doc.undo());
+        assert_eq!(
+            doc.selected_text().map(|(text, _, _)| text),
+            Some("Halo".to_string())
+        );
+        let bounds = doc.selected_object().unwrap().shape.bounds();
+        assert_eq!((bounds.x, bounds.y), (120.0, 80.0));
+    }
+
+    #[test]
+    fn wib_timestamp_filename() {
+        // 2026-12-24 10:37:00 WIB == 03:37:00 UTC.
+        assert_eq!(
+            screenshot_filename_wib(1_798_083_420, "png"),
+            "Screenshot_2026-12-24_10-37-00.png"
+        );
+        // Unix epoch is 07:00 WIB on 1970-01-01.
+        assert_eq!(
+            screenshot_filename_wib(0, ".jpg"),
+            "Screenshot_1970-01-01_07-00-00.jpg"
+        );
+        // Day rollover: 17:30 UTC is already tomorrow 00:30 WIB.
+        assert_eq!(
+            screenshot_filename_wib(1_798_083_420 + 14 * 3600, "webp"),
+            "Screenshot_2026-12-25_00-37-00.webp"
+        );
+    }
+
+    #[test]
+    fn save_as_toggle_logic() {
+        use SaveDecision::{AskLocation, WriteDirect};
+        // Default ON: plain Save asks even with a known path.
+        assert_eq!(decide_save(true, true, false), AskLocation);
+        assert_eq!(decide_save(true, false, false), AskLocation);
+        // OFF + known path: plain Save writes directly.
+        assert_eq!(decide_save(false, true, false), WriteDirect);
+        // OFF but nothing saved yet: must ask once.
+        assert_eq!(decide_save(false, false, false), AskLocation);
+        // Save As always asks, whatever the toggle.
+        assert_eq!(decide_save(false, true, true), AskLocation);
+        assert_eq!(decide_save(true, true, true), AskLocation);
     }
 }

@@ -1,46 +1,174 @@
-use crate::config::ImageFormat;
-use crate::editor_image::{Color as EditorColor, EditorDocument, Padding, Point, RectF, Shape};
-use crate::geometry::Rect;
+//! Image editor UI (egui/eframe, Windows only).
+//!
+//! Layout is three zones plus a contextual sub-bar:
+//! - Top bar (52 px): vector-icon tools with tooltip + shortcut, Undo/Redo,
+//!   and on the right big Salin (outline) / Simpan Sebagai (outline) /
+//!   Simpan (primary teal) buttons.
+//! - Sub-bar (44 px): only the active tool's controls (text input + Latar
+//!   only for Teks, crop presets only in crop mode, quality only for
+//!   JPEG/WebP), one Padding toggle, format, "Tanya lokasi" toggle.
+//! - Canvas: auto-fit checkerboard, objects as a vector overlay over a
+//!   base-only texture, crop overlay with dark outside + 8 handles.
+//! - Status bar (36 px): left dimensions + zoom, centre format/quality/size
+//!   estimate, right status and short path as separate labels.
+//!
+//! Save uses the native Windows dialog (`GetSaveFileNameW`, comdlg32 FFI —
+//! the `windows` crate feature for it is not enabled in Cargo.toml, which
+//! this worker may not edit). Cancelling is not an error and never closes
+//! the editor.
+
+use crate::config::{Config, ImageFormat, ThemeMode, default_config_path};
+use crate::editor_image::{
+    Color as EditorColor, CropHandle, CropPreset, CropSession, EditorDocument, EditorTool, Padding,
+    Point, RectF, SaveDecision, Shape, ToolSettings, decide_save, format_bytes_id,
+    screenshot_filename_wib,
+};
 use crate::image_buffer::ImageBuffer;
 use eframe::egui;
 use std::path::PathBuf;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Tool {
-    Select,
-    Line,
-    Arrow,
-    Rectangle,
-    Ellipse,
-    Pen,
-    Highlighter,
-    Text,
-    Number,
-    Blur,
-    Pixelate,
-    Crop,
+// ---------------------------------------------------------------------------
+// Palette (spec) + type scale: body 14, primary 15 semibold, caption >= 12.
+// ---------------------------------------------------------------------------
+
+const TEAL: egui::Color32 = egui::Color32::from_rgb(0x0F, 0x76, 0x6E);
+const TEAL_ACCENT: egui::Color32 = egui::Color32::from_rgb(0x14, 0xB8, 0xA6);
+
+#[derive(Clone, Copy)]
+struct Palette {
+    bg: egui::Color32,
+    surface: egui::Color32,
+    border: egui::Color32,
+    text: egui::Color32,
+    muted: egui::Color32,
+    canvas: egui::Color32,
+    checker_a: egui::Color32,
+    checker_b: egui::Color32,
+}
+
+fn palette(dark: bool) -> Palette {
+    if dark {
+        Palette {
+            bg: egui::Color32::from_rgb(0x11, 0x13, 0x17),
+            surface: egui::Color32::from_rgb(0x1B, 0x1F, 0x26),
+            border: egui::Color32::from_rgb(0x30, 0x36, 0x3D),
+            text: egui::Color32::from_rgb(0xF3, 0xF4, 0xF6),
+            muted: egui::Color32::from_rgb(0xCB, 0xD5, 0xE1),
+            canvas: egui::Color32::from_rgb(0x0B, 0x0D, 0x10),
+            checker_a: egui::Color32::from_rgb(0x1B, 0x1F, 0x26),
+            checker_b: egui::Color32::from_rgb(0x30, 0x36, 0x3D),
+        }
+    } else {
+        Palette {
+            bg: egui::Color32::from_rgb(0xF5, 0xF6, 0xF8),
+            surface: egui::Color32::from_rgb(0xFF, 0xFF, 0xFF),
+            border: egui::Color32::from_rgb(0xD0, 0xD7, 0xDE),
+            text: egui::Color32::from_rgb(0x11, 0x18, 0x27),
+            muted: egui::Color32::from_rgb(0x37, 0x41, 0x51),
+            canvas: egui::Color32::from_rgb(0xE6, 0xE9, 0xED),
+            checker_a: egui::Color32::from_rgb(0xFF, 0xFF, 0xFF),
+            checker_b: egui::Color32::from_rgb(0xD0, 0xD7, 0xDE),
+        }
+    }
+}
+
+fn editor_to_egui(color: EditorColor) -> egui::Color32 {
+    egui::Color32::from_rgba_unmultiplied(color.r, color.g, color.b, color.a)
+}
+
+/// Canvas geometry: where the image sits on screen and how document-space
+/// points map to screen points (through padding + output scale).
+#[derive(Clone, Copy)]
+struct View {
+    origin: egui::Pos2,
+    /// Screen pixels per output-image pixel.
+    px: f32,
+    image_rect: egui::Rect,
+    doc_scale: f32,
+    pad_left: f32,
+    pad_top: f32,
+}
+
+impl View {
+    fn doc_to_screen(&self, point: Point) -> egui::Pos2 {
+        self.origin
+            + egui::vec2(
+                (self.pad_left + point.x * self.doc_scale) * self.px,
+                (self.pad_top + point.y * self.doc_scale) * self.px,
+            )
+    }
+
+    fn screen_to_doc(&self, pos: egui::Pos2) -> Point {
+        Point::new(
+            ((pos.x - self.origin.x) / self.px - self.pad_left) / self.doc_scale,
+            ((pos.y - self.origin.y) / self.px - self.pad_top) / self.doc_scale,
+        )
+    }
+
+    /// Base-image pixels (crop mode) map 1:1 through `px`.
+    fn base_to_screen(&self, point: Point) -> egui::Pos2 {
+        self.origin + egui::vec2(point.x * self.px, point.y * self.px)
+    }
+
+    fn screen_to_base(&self, pos: egui::Pos2) -> Point {
+        Point::new(
+            (pos.x - self.origin.x) / self.px,
+            (pos.y - self.origin.y) / self.px,
+        )
+    }
+}
+
+enum CropDrag {
+    Move { last: Point },
+    Handle(CropHandle),
+    New { anchor: Point },
+}
+
+struct DragState {
+    start: Point,
+    current: Point,
+    pen_points: Vec<Point>,
+    /// Dragging the selected object (Select tool, or a just-placed text).
+    moving_object: bool,
+    history_taken: bool,
+    panning: bool,
+    last_screen: egui::Pos2,
 }
 
 pub struct ImageEditorApp {
     base: ImageBuffer,
     document: EditorDocument,
+    /// Crop/flip/rotate/scale/padding only; objects are a vector overlay.
     texture: Option<egui::TextureHandle>,
-    tool: Tool,
-    color: [u8; 3],
-    thickness: f32,
-    filled: bool,
-    text: String,
-    text_background: bool,
-    drag_start: Option<Point>,
-    drag_current: Option<Point>,
-    pen_points: Vec<Point>,
-    zoom: f32,
+    texture_dirty: bool,
+    /// Full uncropped base, shown in crop mode.
+    base_texture: Option<egui::TextureHandle>,
+    /// Checkerboard only needs drawing when the image has transparency.
+    base_has_alpha: bool,
+    tool: EditorTool,
+    last_blur_tool: EditorTool,
+    settings: ToolSettings,
+    crop: Option<CropSession>,
+    crop_drag: Option<CropDrag>,
+    drag: Option<DragState>,
+    /// `None` = Fit (auto-fit); `Some(scale)` = manual zoom.
+    zoom: Option<f32>,
     pan: egui::Vec2,
+    last_effective_scale: f32,
     format: ImageFormat,
     jpeg_quality: u8,
     webp_lossless: bool,
-    output_path: String,
+    /// "Selalu tanya lokasi" — config `always_ask_save_location`, default ON.
+    always_ask_location: bool,
+    saved_path: Option<PathBuf>,
+    last_dir: Option<PathBuf>,
     status: String,
+    status_is_error: bool,
+    estimate_bytes: Option<u64>,
+    estimate_due: Option<f64>,
+    style_applied: bool,
+    focus_text_input: bool,
+    text_snapshot_taken: bool,
     pub cleanup: Option<crate::handoff::HandoffCleanup>,
     copy_callback: fn(&ImageBuffer) -> Result<(), String>,
 }
@@ -52,42 +180,63 @@ impl ImageEditorApp {
         cleanup: Option<crate::handoff::HandoffCleanup>,
         copy_callback: fn(&ImageBuffer) -> Result<(), String>,
     ) -> Self {
+        let config = Config::load(&default_config_path()).unwrap_or_default();
+        // Dialog opens in the last save folder (config), falling back to the
+        // source folder only when config somehow resolves empty.
+        let resolved = config.resolved_last_save_folder();
+        let last_dir = if resolved.as_os_str().is_empty() {
+            source_path
+                .as_ref()
+                .and_then(|path| path.parent().map(|parent| parent.to_path_buf()))
+        } else {
+            Some(resolved)
+        };
+        let always_ask_location = config.always_ask_save_location;
         let document = EditorDocument::new(base.width, base.height);
-        let output_path = source_path
-            .map(|path| {
-                let stem = path.file_stem().unwrap_or_default().to_string_lossy();
-                path.with_file_name(format!("{stem}-edited.png"))
-                    .display()
-                    .to_string()
-            })
-            .unwrap_or_else(|| "luke-capture-edited.png".to_string());
+        let base_has_alpha = base.rgba.iter().skip(3).step_by(4).any(|&a| a < 255);
         Self {
             base,
+            base_has_alpha,
             document,
             texture: None,
-            tool: Tool::Arrow,
-            color: [239, 68, 68],
-            thickness: 4.0,
-            filled: false,
-            text: "Teks".to_string(),
-            text_background: true,
-            drag_start: None,
-            drag_current: None,
-            pen_points: Vec::new(),
-            zoom: 1.0,
+            texture_dirty: true,
+            base_texture: None,
+            tool: EditorTool::Arrow,
+            last_blur_tool: EditorTool::Blur,
+            settings: ToolSettings::default(),
+            crop: None,
+            crop_drag: None,
+            drag: None,
+            zoom: None,
             pan: egui::Vec2::ZERO,
-            format: ImageFormat::Png,
+            last_effective_scale: 1.0,
+            format: config.image_format,
             jpeg_quality: 92,
             webp_lossless: true,
-            output_path,
+            always_ask_location,
+            saved_path: None,
+            last_dir,
             status: "Siap".to_string(),
+            status_is_error: false,
+            estimate_bytes: None,
+            estimate_due: Some(0.0),
+            style_applied: false,
+            focus_text_input: false,
+            text_snapshot_taken: false,
             cleanup,
             copy_callback,
         }
     }
 
-    fn editor_color(&self) -> EditorColor {
-        EditorColor::rgb(self.color[0], self.color[1], self.color[2])
+    fn set_status(&mut self, status: impl Into<String>, is_error: bool) {
+        self.status = status.into();
+        self.status_is_error = is_error;
+    }
+
+    fn schedule_estimate(&mut self, ctx: &egui::Context) {
+        let now = ctx.input(|input| input.time);
+        self.estimate_due = Some(now + 0.35);
+        ctx.request_repaint_after(std::time::Duration::from_millis(360));
     }
 
     fn rendered(&self) -> Result<ImageBuffer, String> {
@@ -96,460 +245,2188 @@ impl ImageEditorApp {
             .map_err(|error| error.to_string())
     }
 
-    fn export(&mut self) {
-        match self.rendered().and_then(|image| {
+    fn encoded(&self) -> Result<Vec<u8>, String> {
+        self.rendered().and_then(|image| {
             image
                 .encode_to_vec(self.format, self.jpeg_quality, self.webp_lossless)
                 .map_err(|error| error.to_string())
-        }) {
-            Ok(bytes) => {
-                let mut path = PathBuf::from(&self.output_path);
-                path.set_extension(self.format.extension());
-                match std::fs::write(&path, &bytes) {
-                    Ok(()) => {
-                        self.status =
-                            format!("Tersimpan {} ({} KB)", path.display(), bytes.len() / 1024)
-                    }
-                    Err(error) => self.status = format!("Gagal menyimpan: {error}"),
-                }
-            }
-            Err(error) => self.status = error,
-        }
+        })
     }
 
-    fn tool_button(&mut self, ui: &mut egui::Ui, tool: Tool, label: &str) {
-        let selected = self.tool == tool;
-        let (rect, response) = ui.allocate_exact_size(egui::vec2(38.0, 34.0), egui::Sense::click());
-        let painter = ui.painter();
-        let bg = if selected {
-            ui.visuals().selection.bg_fill
-        } else if response.hovered() {
-            ui.visuals().widgets.hovered.bg_fill
-        } else {
-            ui.visuals().widgets.inactive.bg_fill
-        };
-        painter.rect_filled(rect, 5.0, bg);
-        let stroke = egui::Stroke::new(2.0, ui.visuals().text_color());
-        let c = rect.center();
-        match tool {
-            Tool::Select => {
-                painter.line_segment(
-                    [c + egui::vec2(-7.0, -10.0), c + egui::vec2(8.0, 6.0)],
-                    stroke,
-                );
-                painter.line_segment(
-                    [c + egui::vec2(-7.0, -10.0), c + egui::vec2(-7.0, 9.0)],
-                    stroke,
-                );
-            }
-            Tool::Line => {
-                painter.line_segment(
-                    [c + egui::vec2(-10.0, 8.0), c + egui::vec2(10.0, -8.0)],
-                    stroke,
-                );
-            }
-            Tool::Arrow => {
-                painter.arrow(c + egui::vec2(-10.0, 8.0), egui::vec2(18.0, -16.0), stroke);
-            }
-            Tool::Rectangle | Tool::Crop => {
-                painter.rect_stroke(
-                    egui::Rect::from_center_size(c, egui::vec2(20.0, 15.0)),
-                    1.0,
-                    stroke,
-                    egui::StrokeKind::Outside,
-                );
-            }
-            Tool::Ellipse => {
-                painter.circle_stroke(c, 9.0, stroke);
-            }
-            Tool::Pen | Tool::Highlighter => {
-                painter.line_segment(
-                    [c + egui::vec2(-9.0, 8.0), c + egui::vec2(-2.0, -6.0)],
-                    stroke,
-                );
-                painter.line_segment(
-                    [c + egui::vec2(-2.0, -6.0), c + egui::vec2(9.0, 7.0)],
-                    stroke,
-                );
-            }
-            Tool::Text => {
-                painter.line_segment(
-                    [c + egui::vec2(-9.0, -9.0), c + egui::vec2(9.0, -9.0)],
-                    stroke,
-                );
-                painter.line_segment(
-                    [c + egui::vec2(0.0, -9.0), c + egui::vec2(0.0, 10.0)],
-                    stroke,
-                );
-            }
-            Tool::Number => {
-                painter.circle_stroke(c, 10.0, stroke);
-                painter.circle_filled(c, 2.5, ui.visuals().text_color());
-            }
-            Tool::Blur | Tool::Pixelate => {
-                for x in -1..=1 {
-                    for y in -1..=1 {
-                        painter.rect_filled(
-                            egui::Rect::from_center_size(
-                                c + egui::vec2(x as f32 * 7.0, y as f32 * 7.0),
-                                egui::vec2(5.0, 5.0),
-                            ),
-                            0.0,
-                            ui.visuals().text_color(),
-                        );
-                    }
-                }
-            }
-        }
-        if response.on_hover_text(label).clicked() {
-            self.tool = tool;
-        }
-    }
+    // -- Style ---------------------------------------------------------------
 
-    fn finish_drag(&mut self, start: Point, end: Point) {
-        let color = self.editor_color();
-        let rect = RectF::from_corners(start, end);
-        match self.tool {
-            Tool::Line => {
-                self.document.add_object(
-                    Shape::Line {
-                        from: start,
-                        to: end,
-                    },
-                    color,
-                    self.thickness,
-                );
+    fn apply_style(&mut self, ctx: &egui::Context) {
+        if self.style_applied {
+            return;
+        }
+        self.style_applied = true;
+        // Follow the theme chosen in Settings (system / light / dark).
+        let theme = Config::load(&default_config_path())
+            .map(|config| config.theme)
+            .unwrap_or_default();
+        ctx.set_theme(match theme {
+            ThemeMode::System => egui::ThemePreference::System,
+            ThemeMode::Light => egui::ThemePreference::Light,
+            ThemeMode::Dark => egui::ThemePreference::Dark,
+        });
+        ctx.all_styles_mut(|style| {
+            use egui::{FontFamily, FontId, TextStyle};
+            // Type scale: body 14, buttons 14.5, caption floor 12. Nothing
+            // in this UI renders below 12.
+            style.text_styles.insert(
+                TextStyle::Small,
+                FontId::new(12.0, FontFamily::Proportional),
+            );
+            style
+                .text_styles
+                .insert(TextStyle::Body, FontId::new(14.0, FontFamily::Proportional));
+            style.text_styles.insert(
+                TextStyle::Button,
+                FontId::new(14.5, FontFamily::Proportional),
+            );
+            style.text_styles.insert(
+                TextStyle::Monospace,
+                FontId::new(14.0, FontFamily::Monospace),
+            );
+            style.text_styles.insert(
+                TextStyle::Heading,
+                FontId::new(16.0, FontFamily::Proportional),
+            );
+            style.spacing.item_spacing = egui::vec2(8.0, 6.0);
+            style.spacing.button_padding = egui::vec2(10.0, 6.0);
+            style.spacing.interact_size = egui::vec2(40.0, 32.0);
+            style.spacing.slider_width = 80.0;
+        });
+        for (theme, dark) in [(egui::Theme::Light, false), (egui::Theme::Dark, true)] {
+            let pal = palette(dark);
+            let mut visuals = if dark {
+                egui::Visuals::dark()
+            } else {
+                egui::Visuals::light()
+            };
+            visuals.panel_fill = pal.bg;
+            visuals.window_fill = pal.surface;
+            visuals.window_stroke = egui::Stroke::new(1.0, pal.border);
+            visuals.override_text_color = Some(pal.text);
+            visuals.weak_text_color = Some(pal.muted);
+            visuals.extreme_bg_color = pal.surface;
+            visuals.faint_bg_color = pal.bg;
+            visuals.hyperlink_color = TEAL_ACCENT;
+            visuals.selection.bg_fill = TEAL;
+            visuals.selection.stroke = egui::Stroke::new(1.0, egui::Color32::WHITE);
+            for (widget, fill) in [
+                (&mut visuals.widgets.noninteractive, pal.bg),
+                (&mut visuals.widgets.inactive, pal.surface),
+                (&mut visuals.widgets.hovered, pal.bg),
+                (&mut visuals.widgets.active, pal.bg),
+                (&mut visuals.widgets.open, pal.surface),
+            ] {
+                widget.bg_fill = fill;
+                widget.weak_bg_fill = fill;
+                widget.bg_stroke = egui::Stroke::new(1.0, pal.border);
+                widget.fg_stroke = egui::Stroke::new(1.5, pal.text);
+                widget.corner_radius = egui::CornerRadius::same(7);
             }
-            Tool::Arrow => {
-                self.document.add_object(
-                    Shape::Arrow {
-                        from: start,
-                        to: end,
-                    },
-                    color,
-                    self.thickness,
-                );
-            }
-            Tool::Rectangle => {
-                self.document.add_object(
-                    Shape::Rectangle {
-                        rect,
-                        filled: self.filled,
-                    },
-                    color,
-                    self.thickness,
-                );
-            }
-            Tool::Ellipse => {
-                self.document.add_object(
-                    Shape::Ellipse {
-                        rect,
-                        filled: self.filled,
-                    },
-                    color,
-                    self.thickness,
-                );
-            }
-            Tool::Blur => {
-                self.document
-                    .add_object(Shape::Blur { rect, radius: 12 }, color, self.thickness);
-            }
-            Tool::Pixelate => {
-                self.document.add_object(
-                    Shape::Pixelate {
-                        rect,
-                        block_size: 14,
-                    },
-                    color,
-                    self.thickness,
-                );
-            }
-            Tool::Crop => {
-                self.document.set_crop(Some(Rect::new(
-                    rect.x.max(0.0) as i32,
-                    rect.y.max(0.0) as i32,
-                    rect.width.max(1.0) as u32,
-                    rect.height.max(1.0) as u32,
-                )));
-                self.texture = None;
-            }
-            Tool::Pen => {
-                if self.pen_points.len() > 1 {
-                    self.document.add_object(
-                        Shape::Pen {
-                            points: std::mem::take(&mut self.pen_points),
-                        },
-                        color,
-                        self.thickness,
-                    );
-                }
-            }
-            Tool::Highlighter => {
-                if self.pen_points.len() > 1 {
-                    self.document.add_object(
-                        Shape::Highlighter {
-                            points: std::mem::take(&mut self.pen_points),
-                        },
-                        color.with_alpha(96),
-                        self.thickness * 3.0,
-                    );
-                }
-            }
-            Tool::Select | Tool::Text | Tool::Number => {}
+            visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, TEAL_ACCENT);
+            visuals.widgets.active.bg_stroke = egui::Stroke::new(1.0, TEAL);
+            ctx.set_visuals_of(theme, visuals);
         }
     }
 }
 
-impl eframe::App for ImageEditorApp {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        if ui.input(|input| input.modifiers.ctrl && input.key_pressed(egui::Key::Z)) {
-            self.document.undo();
-            self.texture = None;
-        }
-        if ui.input(|input| input.modifiers.ctrl && input.key_pressed(egui::Key::Y)) {
-            self.document.redo();
-            self.texture = None;
-        }
-        if ui.input(|input| input.key_pressed(egui::Key::Delete)) {
-            self.document.delete_selected();
-        }
+// ---------------------------------------------------------------------------
+// Save / copy (native Save-As dialog)
+// ---------------------------------------------------------------------------
 
-        egui::Panel::top("toolbar").show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                self.tool_button(ui, Tool::Select, "Pilih dan pindah objek");
-                self.tool_button(ui, Tool::Arrow, "Panah");
-                self.tool_button(ui, Tool::Line, "Garis");
-                self.tool_button(ui, Tool::Rectangle, "Persegi");
-                self.tool_button(ui, Tool::Ellipse, "Lingkaran");
-                self.tool_button(ui, Tool::Pen, "Pen bebas");
-                self.tool_button(ui, Tool::Highlighter, "Highlighter");
-                self.tool_button(ui, Tool::Text, "Teks");
-                self.tool_button(ui, Tool::Number, "Nomor langkah");
-                self.tool_button(ui, Tool::Blur, "Blur data sensitif");
-                self.tool_button(ui, Tool::Pixelate, "Pixelate data sensitif");
-                self.tool_button(ui, Tool::Crop, "Crop");
-                ui.separator();
-                ui.color_edit_button_srgb(&mut self.color)
-                    .on_hover_text("Warna objek");
-                ui.add(egui::Slider::new(&mut self.thickness, 1.0..=24.0).text("Tebal"));
-                ui.checkbox(&mut self.filled, "Isi");
-                if ui.button("Undo").on_hover_text("Ctrl+Z").clicked() {
-                    self.document.undo();
-                    self.texture = None;
+enum SaveDialogResult {
+    Picked(PathBuf),
+    Cancelled,
+    Failed(String),
+}
+
+impl ImageEditorApp {
+    fn copy_to_clipboard(&mut self) {
+        match self
+            .rendered()
+            .and_then(|image| (self.copy_callback)(&image))
+        {
+            Ok(()) => self.set_status("Tersalin ke clipboard", false),
+            Err(error) => self.set_status(error, true),
+        }
+    }
+
+    /// Simpan (Ctrl+S) / Simpan Sebagai (Ctrl+Shift+S). With "Selalu tanya
+    /// lokasi" ON (default) both open the native dialog; OFF writes straight
+    /// to the known path. Cancel keeps the editor open and is not an error.
+    fn save(&mut self, save_as: bool) {
+        let has_destination = self.saved_path.is_some() || self.last_dir.is_some();
+        match decide_save(self.always_ask_location, has_destination, save_as) {
+            SaveDecision::WriteDirect => {
+                // Toggle OFF: straight to the known path, or a fresh
+                // timestamp name in the remembered folder.
+                let path = match &self.saved_path {
+                    Some(path) => Some(path.clone()),
+                    None => self
+                        .last_dir
+                        .as_ref()
+                        .map(|dir| dir.join(self.timestamp_name())),
+                };
+                if let Some(path) = path {
+                    self.write_to(path);
                 }
-                if ui.button("Redo").on_hover_text("Ctrl+Y").clicked() {
-                    self.document.redo();
-                    self.texture = None;
+            }
+            SaveDecision::AskLocation => {
+                let initial_dir = self
+                    .last_dir
+                    .clone()
+                    .or_else(|| {
+                        self.saved_path
+                            .as_ref()
+                            .and_then(|path| path.parent().map(|p| p.to_path_buf()))
+                    })
+                    .unwrap_or_else(|| {
+                        Config::load(&default_config_path())
+                            .unwrap_or_default()
+                            .resolved_last_save_folder()
+                    });
+                let initial_name = match &self.saved_path {
+                    Some(path) => path
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| self.timestamp_name()),
+                    None => self.timestamp_name(),
+                };
+                match native_save_dialog(&initial_dir, &initial_name, self.format) {
+                    SaveDialogResult::Picked(path) => {
+                        // The chosen extension wins over the format combo.
+                        if let Some(format) = format_from_path(&path) {
+                            self.format = format;
+                        }
+                        self.write_to(path);
+                    }
+                    SaveDialogResult::Cancelled => {
+                        self.set_status("Simpan dibatalkan", false);
+                    }
+                    SaveDialogResult::Failed(error) => {
+                        self.set_status(format!("Dialog simpan gagal: {error}"), true);
+                    }
                 }
+            }
+        }
+    }
+
+    /// Writes the toggle + last folder back to config.toml (fresh load first
+    /// so other settings are not clobbered). Failure is silent: the save
+    /// itself already succeeded / the toggle still applies this session.
+    fn persist_save_prefs(&self, chosen_file: Option<&std::path::Path>) {
+        let path = default_config_path();
+        if let Ok(mut config) = Config::load(&path) {
+            config.always_ask_save_location = self.always_ask_location;
+            if let Some(chosen_file) = chosen_file {
+                config.record_last_save_folder(chosen_file);
+            }
+            let _ = config.save(&path);
+        }
+    }
+
+    fn timestamp_name(&self) -> String {
+        let unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_secs() as i64)
+            .unwrap_or(0);
+        screenshot_filename_wib(unix, self.format.extension())
+    }
+
+    fn write_to(&mut self, path: PathBuf) {
+        let mut path = path;
+        // Extension always matches the encoded format (dialog choice already
+        // synced self.format; direct save after a format switch renames).
+        if format_from_path(&path) != Some(self.format) {
+            path.set_extension(self.format.extension());
+        }
+        match self.encoded() {
+            Ok(bytes) => {
+                if let Some(parent) = path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                match std::fs::write(&path, &bytes) {
+                    Ok(()) => {
+                        self.estimate_bytes = Some(bytes.len() as u64);
+                        self.last_dir = path.parent().map(|parent| parent.to_path_buf());
+                        self.persist_save_prefs(Some(&path));
+                        self.saved_path = Some(path);
+                        self.set_status("Tersimpan", false);
+                    }
+                    Err(error) => {
+                        self.set_status(format!("Gagal menyimpan: {error}"), true);
+                    }
+                }
+            }
+            Err(error) => self.set_status(error, true),
+        }
+    }
+
+    // -- Tool / crop mode switching ------------------------------------------
+
+    fn switch_tool(&mut self, tool: EditorTool) {
+        if tool == EditorTool::Crop {
+            self.enter_crop();
+            return;
+        }
+        if self.crop.is_some() {
+            // Leaving crop mode without Terapkan discards the session.
+            self.crop = None;
+            self.crop_drag = None;
+            self.set_status("Crop dibatalkan", false);
+        }
+        self.tool = tool;
+        if matches!(tool, EditorTool::Blur | EditorTool::Pixelate) {
+            self.last_blur_tool = tool;
+        }
+    }
+
+    fn enter_crop(&mut self) {
+        if self.crop.is_none() {
+            self.crop = Some(CropSession::new(
+                self.base.width,
+                self.base.height,
+                self.document.crop(),
+            ));
+            self.zoom = None;
+            self.pan = egui::Vec2::ZERO;
+            self.set_status(
+                "Mode crop: seret kotak atau handle, Enter terapkan, Esc batal",
+                false,
+            );
+        }
+        self.tool = EditorTool::Crop;
+    }
+
+    fn apply_crop(&mut self, ctx: &egui::Context) {
+        if let Some(session) = self.crop.take() {
+            self.document.apply_crop_session(&session);
+            self.crop_drag = None;
+            self.tool = EditorTool::Select;
+            self.texture_dirty = true;
+            self.zoom = None;
+            self.pan = egui::Vec2::ZERO;
+            let (width, height) = self.document.output_dimensions();
+            self.set_status(format!("Crop diterapkan: {width} × {height} px"), false);
+            self.schedule_estimate(ctx);
+        }
+    }
+
+    fn cancel_crop(&mut self) {
+        self.crop = None;
+        self.crop_drag = None;
+        self.tool = EditorTool::Select;
+        self.set_status("Crop dibatalkan", false);
+    }
+
+    fn undo(&mut self, ctx: &egui::Context) {
+        if self.crop.is_none() && self.document.undo() {
+            self.after_history_jump(ctx);
+        }
+    }
+
+    fn redo(&mut self, ctx: &egui::Context) {
+        if self.crop.is_none() && self.document.redo() {
+            self.after_history_jump(ctx);
+        }
+    }
+
+    fn after_history_jump(&mut self, ctx: &egui::Context) {
+        self.texture_dirty = true;
+        self.text_snapshot_taken = false;
+        self.sync_text_draft();
+        self.schedule_estimate(ctx);
+    }
+
+    /// Loads the selected text object into the sub-bar draft (edit ulang).
+    fn sync_text_draft(&mut self) {
+        if let Some((text, background, font_size)) = self.document.selected_text() {
+            self.settings.text = text;
+            self.settings.text_background = background.is_some();
+            self.settings.font_size = font_size;
+        }
+        self.text_snapshot_taken = false;
+    }
+
+    // -- Keyboard --------------------------------------------------------------
+
+    fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        let typing = ctx.egui_wants_keyboard_input();
+        let (ctrl_s, ctrl_shift_s, ctrl_z, ctrl_shift_z, ctrl_y, ctrl_c) = ctx.input(|input| {
+            let modifiers = input.modifiers;
+            (
+                modifiers.ctrl && !modifiers.shift && input.key_pressed(egui::Key::S),
+                modifiers.ctrl && modifiers.shift && input.key_pressed(egui::Key::S),
+                modifiers.ctrl && !modifiers.shift && input.key_pressed(egui::Key::Z),
+                modifiers.ctrl && modifiers.shift && input.key_pressed(egui::Key::Z),
+                modifiers.ctrl && input.key_pressed(egui::Key::Y),
+                modifiers.ctrl && input.key_pressed(egui::Key::C),
+            )
+        });
+        if ctrl_shift_s {
+            self.save(true);
+            return;
+        }
+        if ctrl_s {
+            self.save(false);
+            return;
+        }
+        if ctrl_z {
+            self.undo(ctx);
+            return;
+        }
+        if ctrl_shift_z || ctrl_y {
+            self.redo(ctx);
+            return;
+        }
+        if typing {
+            return;
+        }
+        if ctrl_c {
+            self.copy_to_clipboard();
+            return;
+        }
+        if self.crop.is_some() {
+            if ctx.input(|input| input.key_pressed(egui::Key::Enter)) {
+                self.apply_crop(ctx);
+            } else if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+                self.cancel_crop();
+            }
+            return;
+        }
+        let tool_keys = [
+            (egui::Key::V, EditorTool::Select),
+            (egui::Key::C, EditorTool::Crop),
+            (egui::Key::A, EditorTool::Arrow),
+            (egui::Key::L, EditorTool::Line),
+            (egui::Key::R, EditorTool::Rectangle),
+            (egui::Key::O, EditorTool::Ellipse),
+            (egui::Key::P, EditorTool::Pen),
+            (egui::Key::H, EditorTool::Highlighter),
+            (egui::Key::B, self.last_blur_tool),
+            (egui::Key::T, EditorTool::Text),
+            (egui::Key::N, EditorTool::Number),
+        ];
+        for (key, tool) in tool_keys {
+            if ctx.input(|input| input.key_pressed(key)) {
+                self.switch_tool(tool);
+                if tool == EditorTool::Text {
+                    self.focus_text_input = true;
+                }
+                return;
+            }
+        }
+        if ctx.input(|input| {
+            input.key_pressed(egui::Key::Delete) || input.key_pressed(egui::Key::Backspace)
+        }) && self.document.delete_selected()
+        {
+            self.set_status("Objek dihapus", false);
+            self.schedule_estimate(ctx);
+        }
+        if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+            self.document.select(None);
+        }
+    }
+}
+
+fn format_from_path(path: &std::path::Path) -> Option<ImageFormat> {
+    match path
+        .extension()
+        .map(|ext| ext.to_string_lossy().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("png") => Some(ImageFormat::Png),
+        Some("jpg" | "jpeg") => Some(ImageFormat::Jpeg),
+        Some("webp") => Some(ImageFormat::Webp),
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Native Save-As dialog (comdlg32). Declared by hand: the `windows` crate
+// feature Win32_UI_Controls_Dialogs is not enabled and Cargo.toml is owned
+// by another worker. OPENFILENAMEW layout is the documented Win32 ABI.
+// ---------------------------------------------------------------------------
+
+#[repr(C)]
+#[allow(non_snake_case)]
+struct OpenFileNameW {
+    lStructSize: u32,
+    hwndOwner: *mut std::ffi::c_void,
+    hInstance: *mut std::ffi::c_void,
+    lpstrFilter: *const u16,
+    lpstrCustomFilter: *mut u16,
+    nMaxCustFilter: u32,
+    nFilterIndex: u32,
+    lpstrFile: *mut u16,
+    nMaxFile: u32,
+    lpstrFileTitle: *mut u16,
+    nMaxFileTitle: u32,
+    lpstrInitialDir: *const u16,
+    lpstrTitle: *const u16,
+    Flags: u32,
+    nFileOffset: u16,
+    nFileExtension: u16,
+    lpstrDefExt: *const u16,
+    lCustData: isize,
+    lpfnHook: Option<unsafe extern "system" fn(*mut std::ffi::c_void, u32, usize, isize) -> isize>,
+    lpTemplateName: *const u16,
+    pvReserved: *mut std::ffi::c_void,
+    dwReserved: u32,
+    FlagsEx: u32,
+}
+
+// app::windows declares the same comdlg32 functions for its single-filter
+// dialogs; this multi-filter variant is separate until a shared pub helper
+// exists there (see report).
+#[allow(clashing_extern_declarations)]
+#[link(name = "comdlg32")]
+unsafe extern "system" {
+    fn GetSaveFileNameW(ofn: *mut OpenFileNameW) -> i32;
+    fn CommDlgExtendedError() -> u32;
+}
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn GetForegroundWindow() -> *mut std::ffi::c_void;
+}
+
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn native_save_dialog(
+    initial_dir: &std::path::Path,
+    initial_name: &str,
+    format: ImageFormat,
+) -> SaveDialogResult {
+    debug_assert_eq!(std::mem::size_of::<OpenFileNameW>(), 152);
+    // Double-NUL terminated filter pairs.
+    let filter: Vec<u16> =
+        "PNG (*.png)\0*.png\0JPEG (*.jpg;*.jpeg)\0*.jpg;*.jpeg\0WebP (*.webp)\0*.webp\0\0"
+            .encode_utf16()
+            .collect();
+    let initial_dir_w = wide(&initial_dir.to_string_lossy());
+    let title_w = wide("Simpan Screenshot");
+    let def_ext_w = wide(format.extension());
+    let mut file_buffer: Vec<u16> = vec![0; 4096];
+    let name_w: Vec<u16> = initial_name.encode_utf16().collect();
+    let copy_len = name_w.len().min(file_buffer.len() - 1);
+    file_buffer[..copy_len].copy_from_slice(&name_w[..copy_len]);
+
+    const OFN_OVERWRITEPROMPT: u32 = 0x0000_0002;
+    const OFN_HIDEREADONLY: u32 = 0x0000_0004;
+    const OFN_NOCHANGEDIR: u32 = 0x0000_0008;
+    const OFN_PATHMUSTEXIST: u32 = 0x0000_0800;
+    const OFN_EXPLORER: u32 = 0x0008_0000;
+
+    let mut ofn = OpenFileNameW {
+        lStructSize: std::mem::size_of::<OpenFileNameW>() as u32,
+        // SAFETY: GetForegroundWindow returns the editor window (it has
+        // focus when Simpan is clicked) or null; either is a valid owner.
+        hwndOwner: unsafe { GetForegroundWindow() },
+        hInstance: std::ptr::null_mut(),
+        lpstrFilter: filter.as_ptr(),
+        lpstrCustomFilter: std::ptr::null_mut(),
+        nMaxCustFilter: 0,
+        nFilterIndex: match format {
+            ImageFormat::Png => 1,
+            ImageFormat::Jpeg => 2,
+            ImageFormat::Webp => 3,
+        },
+        lpstrFile: file_buffer.as_mut_ptr(),
+        nMaxFile: file_buffer.len() as u32,
+        lpstrFileTitle: std::ptr::null_mut(),
+        nMaxFileTitle: 0,
+        lpstrInitialDir: initial_dir_w.as_ptr(),
+        lpstrTitle: title_w.as_ptr(),
+        Flags: OFN_OVERWRITEPROMPT
+            | OFN_HIDEREADONLY
+            | OFN_NOCHANGEDIR
+            | OFN_PATHMUSTEXIST
+            | OFN_EXPLORER,
+        nFileOffset: 0,
+        nFileExtension: 0,
+        lpstrDefExt: def_ext_w.as_ptr(),
+        lCustData: 0,
+        lpfnHook: None,
+        lpTemplateName: std::ptr::null(),
+        pvReserved: std::ptr::null_mut(),
+        dwReserved: 0,
+        FlagsEx: 0,
+    };
+
+    // SAFETY: `ofn` and every buffer it points to outlive the call; the
+    // dialog writes at most nMaxFile wide chars into file_buffer.
+    let picked = unsafe { GetSaveFileNameW(&mut ofn) };
+    if picked != 0 {
+        let end = file_buffer
+            .iter()
+            .position(|&unit| unit == 0)
+            .unwrap_or(file_buffer.len());
+        let path = String::from_utf16_lossy(&file_buffer[..end]);
+        if path.trim().is_empty() {
+            return SaveDialogResult::Cancelled;
+        }
+        return SaveDialogResult::Picked(PathBuf::from(path));
+    }
+    // SAFETY: plain query, no arguments.
+    let error = unsafe { CommDlgExtendedError() };
+    if error == 0 {
+        // User pressed Cancel / closed the dialog: not an error.
+        SaveDialogResult::Cancelled
+    } else {
+        SaveDialogResult::Failed(format!("kode dialog {error:#x}"))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bars: top (tools + actions), sub (contextual), status
+// ---------------------------------------------------------------------------
+
+impl ImageEditorApp {
+    fn top_bar(&mut self, ui: &mut egui::Ui) {
+        let pal = palette(ui.visuals().dark_mode);
+        egui::Panel::top("editor-top-bar")
+            .exact_size(52.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(pal.surface)
+                    .inner_margin(egui::Margin::symmetric(10, 6)),
+            )
+            .show(ui, |ui| {
+                ui.horizontal_centered(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    self.tool_button(ui, EditorTool::Select);
+                    self.crop_button(ui);
+                    self.tool_button(ui, EditorTool::Arrow);
+                    self.tool_button(ui, EditorTool::Line);
+                    self.tool_button(ui, EditorTool::Rectangle);
+                    self.tool_button(ui, EditorTool::Ellipse);
+                    self.tool_button(ui, EditorTool::Pen);
+                    self.tool_button(ui, EditorTool::Highlighter);
+                    self.blur_button(ui);
+                    self.tool_button(ui, EditorTool::Text);
+                    self.tool_button(ui, EditorTool::Number);
+                    ui.separator();
+                    let can_undo = self.crop.is_none() && self.document.can_undo();
+                    let can_redo = self.crop.is_none() && self.document.can_redo();
+                    if self.icon_button(ui, Icon::Undo, can_undo, "Urungkan (Ctrl+Z)") {
+                        let ctx = ui.ctx().clone();
+                        self.undo(&ctx);
+                    }
+                    if self.icon_button(ui, Icon::Redo, can_redo, "Ulangi (Ctrl+Y)") {
+                        let ctx = ui.ctx().clone();
+                        self.redo(&ctx);
+                    }
+                    // Right side, visual order: Salin | Simpan Sebagai | Simpan.
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        let simpan = egui::Button::new(
+                            egui::RichText::new("Simpan")
+                                .size(15.0)
+                                .strong()
+                                .color(egui::Color32::WHITE),
+                        )
+                        .fill(TEAL)
+                        .stroke(egui::Stroke::new(1.0, TEAL))
+                        .corner_radius(8)
+                        .min_size(egui::vec2(104.0, 38.0));
+                        if ui.add(simpan).on_hover_text("Simpan (Ctrl+S)").clicked() {
+                            self.save(false);
+                        }
+                        let simpan_sebagai = egui::Button::new(
+                            egui::RichText::new("Simpan Sebagai")
+                                .size(14.5)
+                                .strong()
+                                .color(pal.text),
+                        )
+                        .fill(pal.surface)
+                        .stroke(egui::Stroke::new(1.0, pal.border))
+                        .corner_radius(8)
+                        .min_size(egui::vec2(128.0, 38.0));
+                        if ui
+                            .add(simpan_sebagai)
+                            .on_hover_text("Simpan Sebagai (Ctrl+Shift+S)")
+                            .clicked()
+                        {
+                            self.save(true);
+                        }
+                        let salin = egui::Button::new(
+                            egui::RichText::new("Salin")
+                                .size(14.5)
+                                .strong()
+                                .color(pal.text),
+                        )
+                        .fill(pal.surface)
+                        .stroke(egui::Stroke::new(1.0, pal.border))
+                        .corner_radius(8)
+                        .min_size(egui::vec2(84.0, 38.0));
+                        if ui
+                            .add(salin)
+                            .on_hover_text("Salin ke clipboard (Ctrl+C)")
+                            .clicked()
+                        {
+                            self.copy_to_clipboard();
+                        }
+                    });
+                });
             });
-            ui.horizontal_wrapped(|ui| {
-                if ui.button("Putar 90").clicked() {
+    }
+
+    fn tool_button(&mut self, ui: &mut egui::Ui, tool: EditorTool) {
+        let selected = self.tool == tool;
+        let tooltip = format!("{} ({})", tool.label(), tool.shortcut());
+        if self.paint_tool_button(ui, tool, selected, 38.0, &tooltip) {
+            self.switch_tool(tool);
+            if tool == EditorTool::Text {
+                self.focus_text_input = true;
+            }
+        }
+    }
+
+    /// Crop gets a wide, labelled button so it cannot be missed.
+    fn crop_button(&mut self, ui: &mut egui::Ui) {
+        let selected = self.crop.is_some();
+        if self.paint_tool_button(ui, EditorTool::Crop, selected, 92.0, "Crop / Potong (C)") {
+            self.enter_crop();
+        }
+    }
+
+    /// Blur/Pixelate share one top-bar slot; the sub-bar picks the mode.
+    fn blur_button(&mut self, ui: &mut egui::Ui) {
+        let selected = matches!(self.tool, EditorTool::Blur | EditorTool::Pixelate);
+        if self.paint_tool_button(ui, EditorTool::Blur, selected, 38.0, "Blur / Pixelate (B)") {
+            let tool = self.last_blur_tool;
+            self.switch_tool(tool);
+        }
+    }
+
+    /// Paints one tool button; returns true when clicked.
+    fn paint_tool_button(
+        &self,
+        ui: &mut egui::Ui,
+        tool: EditorTool,
+        selected: bool,
+        width: f32,
+        tooltip: &str,
+    ) -> bool {
+        let pal = palette(ui.visuals().dark_mode);
+        let (rect, response) =
+            ui.allocate_exact_size(egui::vec2(width, 40.0), egui::Sense::click());
+        let painter = ui.painter();
+        let (fill, icon_color) = if selected {
+            (TEAL, egui::Color32::WHITE)
+        } else if response.hovered() {
+            (pal.bg, pal.text)
+        } else {
+            (egui::Color32::TRANSPARENT, pal.text)
+        };
+        painter.rect_filled(rect, egui::CornerRadius::same(8), fill);
+        if selected || response.hovered() {
+            painter.rect_stroke(
+                rect,
+                egui::CornerRadius::same(8),
+                egui::Stroke::new(1.0, if selected { TEAL } else { pal.border }),
+                egui::StrokeKind::Inside,
+            );
+        }
+        let icon_center = if tool == EditorTool::Crop {
+            egui::pos2(rect.left() + 22.0, rect.center().y)
+        } else {
+            rect.center()
+        };
+        draw_tool_icon(painter, tool, icon_center, icon_color);
+        if tool == EditorTool::Crop {
+            painter.text(
+                egui::pos2(rect.left() + 40.0, rect.center().y),
+                egui::Align2::LEFT_CENTER,
+                "Crop",
+                egui::FontId::new(14.5, egui::FontFamily::Proportional),
+                icon_color,
+            );
+        }
+        response.on_hover_text(tooltip).clicked()
+    }
+
+    fn icon_button(&self, ui: &mut egui::Ui, icon: Icon, enabled: bool, tooltip: &str) -> bool {
+        let pal = palette(ui.visuals().dark_mode);
+        let sense = if enabled {
+            egui::Sense::click()
+        } else {
+            egui::Sense::hover()
+        };
+        let (rect, response) = ui.allocate_exact_size(egui::vec2(38.0, 40.0), sense);
+        if enabled && response.hovered() {
+            ui.painter()
+                .rect_filled(rect, egui::CornerRadius::same(8), pal.bg);
+        }
+        let color = if enabled { pal.text } else { pal.border };
+        draw_undo_icon(ui.painter(), rect.center(), color, icon == Icon::Redo);
+        enabled && response.on_hover_text(tooltip).clicked()
+    }
+
+    fn sub_bar(&mut self, ui: &mut egui::Ui) {
+        let pal = palette(ui.visuals().dark_mode);
+        egui::Panel::top("editor-sub-bar")
+            .exact_size(44.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(pal.bg)
+                    .inner_margin(egui::Margin::symmetric(10, 5)),
+            )
+            .show(ui, |ui| {
+                ui.horizontal_centered(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let narrow = ui.available_width() < 1150.0;
+                    if self.crop.is_some() {
+                        self.crop_sub_bar(ui);
+                    } else {
+                        self.tool_sub_bar(ui, narrow);
+                        self.save_options_sub_bar(ui);
+                    }
+                });
+            });
+    }
+
+    fn crop_sub_bar(&mut self, ui: &mut egui::Ui) {
+        let pal = palette(ui.visuals().dark_mode);
+        let Some(session) = self.crop else {
+            return;
+        };
+        ui.label(egui::RichText::new("Rasio:").size(14.0).color(pal.muted));
+        for preset in CropPreset::ALL {
+            let selected = session.preset() == preset;
+            let button = egui::Button::new(
+                egui::RichText::new(preset.label())
+                    .size(14.0)
+                    .strong()
+                    .color(if selected {
+                        egui::Color32::WHITE
+                    } else {
+                        pal.text
+                    }),
+            )
+            .fill(if selected { TEAL } else { pal.surface })
+            .stroke(egui::Stroke::new(
+                1.0,
+                if selected { TEAL } else { pal.border },
+            ))
+            .corner_radius(7)
+            .min_size(egui::vec2(48.0, 32.0));
+            if ui.add(button).clicked()
+                && let Some(session) = &mut self.crop
+            {
+                session.set_preset(preset);
+            }
+        }
+        let (width, height) = session.dimensions();
+        ui.label(
+            egui::RichText::new(format!("Hasil: {width} × {height} px"))
+                .size(14.0)
+                .strong()
+                .color(pal.text),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let batal = egui::Button::new(
+                egui::RichText::new("Batal")
+                    .size(14.5)
+                    .strong()
+                    .color(pal.text),
+            )
+            .fill(pal.surface)
+            .stroke(egui::Stroke::new(1.0, pal.border))
+            .corner_radius(8)
+            .min_size(egui::vec2(76.0, 34.0));
+            if ui.add(batal).on_hover_text("Batal crop (Esc)").clicked() {
+                self.cancel_crop();
+            }
+            let terapkan = egui::Button::new(
+                egui::RichText::new("Terapkan Crop")
+                    .size(14.5)
+                    .strong()
+                    .color(egui::Color32::WHITE),
+            )
+            .fill(TEAL)
+            .stroke(egui::Stroke::new(1.0, TEAL))
+            .corner_radius(8)
+            .min_size(egui::vec2(132.0, 34.0));
+            if ui
+                .add(terapkan)
+                .on_hover_text("Terapkan crop (Enter)")
+                .clicked()
+            {
+                let ctx = ui.ctx().clone();
+                self.apply_crop(&ctx);
+            }
+            if self.document.crop().is_some() {
+                let hapus = egui::Button::new(
+                    egui::RichText::new("Hapus Crop")
+                        .size(14.0)
+                        .color(pal.muted),
+                )
+                .fill(pal.surface)
+                .stroke(egui::Stroke::new(1.0, pal.border))
+                .corner_radius(8)
+                .min_size(egui::vec2(96.0, 34.0));
+                if ui
+                    .add(hapus)
+                    .on_hover_text("Kembalikan gambar penuh")
+                    .clicked()
+                {
+                    self.document.set_crop(None);
+                    self.texture_dirty = true;
+                    self.crop = Some(CropSession::new(self.base.width, self.base.height, None));
+                    let ctx = ui.ctx().clone();
+                    self.schedule_estimate(&ctx);
+                }
+            }
+        });
+    }
+
+    fn tool_sub_bar(&mut self, ui: &mut egui::Ui, narrow: bool) {
+        let pal = palette(ui.visuals().dark_mode);
+        // Colour picker: every new object takes this colour.
+        let mut rgb = [
+            self.settings.color.r,
+            self.settings.color.g,
+            self.settings.color.b,
+        ];
+        if ui
+            .color_edit_button_srgb(&mut rgb)
+            .on_hover_text("Warna objek baru")
+            .changed()
+        {
+            self.settings.color = EditorColor::rgb(rgb[0], rgb[1], rgb[2]);
+        }
+        ui.label(egui::RichText::new("Warna").size(14.0).color(pal.muted));
+        ui.separator();
+
+        match self.tool {
+            EditorTool::Select => {
+                if !narrow {
+                    ui.label(
+                        egui::RichText::new(
+                            "Klik objek untuk memilih, seret untuk memindah, klik dua kali teks untuk mengedit",
+                        )
+                        .size(14.0)
+                        .color(pal.muted),
+                    );
+                }
+                if ui.button("Putar 90°").clicked() {
                     self.document.rotate_cw();
-                    self.texture = None;
+                    self.texture_dirty = true;
+                    let ctx = ui.ctx().clone();
+                    self.schedule_estimate(&ctx);
                 }
                 if ui.button("Flip H").clicked() {
                     self.document.toggle_flip_horizontal();
-                    self.texture = None;
+                    self.texture_dirty = true;
                 }
                 if ui.button("Flip V").clicked() {
                     self.document.toggle_flip_vertical();
-                    self.texture = None;
+                    self.texture_dirty = true;
                 }
-                if ui.button("Atur Ulang Potong").clicked() {
-                    self.document.set_crop(None);
-                    self.texture = None;
-                }
-                let mut scale = self.document.scale();
+                let has_selection = self.document.selection().is_some();
                 if ui
-                    .add(egui::Slider::new(&mut scale, 0.1..=2.0).text("Skala output"))
+                    .add_enabled(has_selection, egui::Button::new("Hapus Objek"))
+                    .on_hover_text("Hapus objek terpilih (Delete)")
+                    .clicked()
+                    && self.document.delete_selected()
+                {
+                    let ctx = ui.ctx().clone();
+                    self.schedule_estimate(&ctx);
+                }
+            }
+            EditorTool::Text => {
+                let input_width = if narrow { 170.0 } else { 230.0 };
+                let response = ui.add(
+                    egui::TextEdit::singleline(&mut self.settings.text)
+                        .desired_width(input_width)
+                        .hint_text("Ketik teks, lalu klik gambar")
+                        .font(egui::FontId::new(14.0, egui::FontFamily::Proportional)),
+                );
+                if self.focus_text_input {
+                    response.request_focus();
+                    self.focus_text_input = false;
+                }
+                let mut edited = response.changed();
+                if ui
+                    .checkbox(&mut self.settings.text_background, "Latar")
+                    .on_hover_text("Latar di belakang teks")
                     .changed()
                 {
-                    self.document.set_scale(scale);
+                    edited = true;
                 }
-                if ui.button("Padding 24").clicked() {
-                    self.document.set_padding(
-                        Padding::uniform(24, EditorColor::WHITE)
-                            .with_frame(2, EditorColor::rgb(20, 184, 166)),
-                    );
+                ui.label(egui::RichText::new("Ukuran").size(14.0).color(pal.muted));
+                if ui
+                    .add(
+                        egui::Slider::new(&mut self.settings.font_size, 14.0..=72.0)
+                            .show_value(true),
+                    )
+                    .changed()
+                {
+                    edited = true;
                 }
-                if ui.button("Tanpa padding").clicked() {
-                    self.document.set_padding(Padding::default());
+                if edited {
+                    self.apply_text_draft_live(ui.ctx());
                 }
-                ui.separator();
-                ui.label("Teks:");
-                ui.text_edit_singleline(&mut self.text);
-                ui.checkbox(&mut self.text_background, "Latar teks");
-            });
-        });
-
-        egui::Panel::bottom("export").show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                egui::ComboBox::from_label("Format")
-                    .selected_text(match self.format {
-                        ImageFormat::Png => "PNG",
-                        ImageFormat::Jpeg => "JPEG",
-                        ImageFormat::Webp => "WebP",
-                    })
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut self.format, ImageFormat::Png, "PNG");
-                        ui.selectable_value(&mut self.format, ImageFormat::Jpeg, "JPEG");
-                        ui.selectable_value(&mut self.format, ImageFormat::Webp, "WebP");
-                    });
-                if self.format == ImageFormat::Jpeg {
-                    ui.add(egui::Slider::new(&mut self.jpeg_quality, 40..=100).text("Kualitas"));
+                if response.lost_focus() {
+                    self.text_snapshot_taken = false;
                 }
-                if self.format == ImageFormat::Webp {
-                    ui.checkbox(&mut self.webp_lossless, "Lossless");
-                }
-                ui.text_edit_singleline(&mut self.output_path);
-                if ui.button("Simpan").clicked() {
-                    self.export();
-                }
-                if ui.button("Salin").clicked() {
-                    match self
-                        .rendered()
-                        .and_then(|image| (self.copy_callback)(&image))
-                    {
-                        Ok(()) => self.status = "Tersalin ke clipboard".to_string(),
-                        Err(error) => self.status = error,
+            }
+            EditorTool::Blur | EditorTool::Pixelate => {
+                for (tool, label) in [
+                    (EditorTool::Blur, "Blur"),
+                    (EditorTool::Pixelate, "Pixelate"),
+                ] {
+                    let selected = self.tool == tool;
+                    let button =
+                        egui::Button::new(egui::RichText::new(label).size(14.0).strong().color(
+                            if selected {
+                                egui::Color32::WHITE
+                            } else {
+                                pal.text
+                            },
+                        ))
+                        .fill(if selected { TEAL } else { pal.surface })
+                        .stroke(egui::Stroke::new(
+                            1.0,
+                            if selected { TEAL } else { pal.border },
+                        ))
+                        .corner_radius(7)
+                        .min_size(egui::vec2(72.0, 32.0));
+                    if ui.add(button).clicked() {
+                        self.switch_tool(tool);
                     }
                 }
-                let (width, height) = self.document.output_dimensions();
-                let estimate = self
-                    .rendered()
-                    .and_then(|image| {
-                        image
-                            .encode_to_vec(self.format, self.jpeg_quality, self.webp_lossless)
-                            .map_err(|error| error.to_string())
-                    })
-                    .map(|bytes| bytes.len() / 1024)
-                    .unwrap_or(0);
-                ui.label(format!("{width} x {height}, sekitar {estimate} KB"));
-                ui.label(&self.status);
-            });
-        });
-
-        egui::CentralPanel::default().show(ui, |ui| {
-            if self.texture.is_none()
-                && let Ok(rendered) = self.document.render(&self.base) {
-                    let image = egui::ColorImage::from_rgba_unmultiplied(
-                        [rendered.width as usize, rendered.height as usize],
-                        &rendered.rgba,
-                    );
-                    self.texture = Some(ui.ctx().load_texture(
-                        "luke-capture-editor",
-                        image,
-                        egui::TextureOptions::LINEAR,
-                    ));
+                ui.label(egui::RichText::new("Kekuatan").size(14.0).color(pal.muted));
+                if self.tool == EditorTool::Blur {
+                    ui.add(egui::Slider::new(&mut self.settings.blur_radius, 4..=32));
+                } else {
+                    ui.add(egui::Slider::new(&mut self.settings.pixelate_block, 4..=40));
                 }
-            let available = ui.available_size();
-            let (doc_w, doc_h) = self.document.document_dimensions();
-            let fit = (available.x / doc_w.max(1) as f32)
-                .min(available.y / doc_h.max(1) as f32)
-                .min(1.0);
-            let view_scale = fit * self.zoom;
-            let canvas_size = egui::vec2(doc_w as f32 * view_scale, doc_h as f32 * view_scale);
-            let (rect, response) = ui.allocate_exact_size(available, egui::Sense::drag());
-            let origin = rect.center() - canvas_size / 2.0 + self.pan;
-            let image_rect = egui::Rect::from_min_size(origin, canvas_size);
-            if let Some(texture) = &self.texture {
-                ui.painter().image(
-                    texture.id(),
+                if !narrow {
+                    ui.label(
+                        egui::RichText::new("Seret di atas data sensitif")
+                            .size(14.0)
+                            .color(pal.muted),
+                    );
+                }
+            }
+            EditorTool::Number => {
+                ui.label(egui::RichText::new("Ukuran").size(14.0).color(pal.muted));
+                ui.add(egui::Slider::new(
+                    &mut self.settings.number_radius,
+                    10.0..=40.0,
+                ));
+                if !narrow {
+                    ui.label(
+                        egui::RichText::new("Klik untuk menaruh nomor berikutnya")
+                            .size(14.0)
+                            .color(pal.muted),
+                    );
+                }
+            }
+            EditorTool::Rectangle | EditorTool::Ellipse => {
+                self.thickness_slider(ui, &pal);
+                ui.checkbox(&mut self.settings.filled, "Isi");
+            }
+            _ => {
+                self.thickness_slider(ui, &pal);
+            }
+        }
+    }
+
+    fn thickness_slider(&mut self, ui: &mut egui::Ui, pal: &Palette) {
+        ui.label(egui::RichText::new("Tebal").size(14.0).color(pal.muted));
+        ui.add(egui::Slider::new(&mut self.settings.thickness, 1.0..=24.0));
+    }
+
+    /// Typing / Latar / Ukuran edits the selected text object live; one undo
+    /// snapshot covers the whole editing session.
+    fn apply_text_draft_live(&mut self, ctx: &egui::Context) {
+        if self.document.selected_text().is_none() {
+            return;
+        }
+        if !self.text_snapshot_taken {
+            self.document.record_history_snapshot();
+            self.text_snapshot_taken = true;
+        }
+        let background = self.settings.text_background_color();
+        self.document.update_selected_text_live(
+            &self.settings.text.clone(),
+            background,
+            self.settings.font_size,
+        );
+        self.schedule_estimate(ctx);
+    }
+
+    fn save_options_sub_bar(&mut self, ui: &mut egui::Ui) {
+        let pal = palette(ui.visuals().dark_mode);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            // Right-to-left: first added sits furthest right.
+            if ui
+                .checkbox(&mut self.always_ask_location, "Tanya lokasi")
+                .on_hover_text("Selalu tanya lokasi saat Simpan")
+                .changed()
+            {
+                self.persist_save_prefs(None);
+            }
+            let padding_on = self.document.padding().top > 0;
+            let padding_button =
+                egui::Button::new(egui::RichText::new("Padding").size(14.0).strong().color(
+                    if padding_on {
+                        egui::Color32::WHITE
+                    } else {
+                        pal.text
+                    },
+                ))
+                .fill(if padding_on { TEAL } else { pal.surface })
+                .stroke(egui::Stroke::new(
+                    1.0,
+                    if padding_on { TEAL } else { pal.border },
+                ))
+                .corner_radius(7)
+                .min_size(egui::vec2(76.0, 32.0));
+            if ui
+                .add(padding_button)
+                .on_hover_text("Padding 24 px + bingkai teal")
+                .clicked()
+            {
+                if padding_on {
+                    self.document.set_padding(Padding::default());
+                } else {
+                    self.document.set_padding(
+                        Padding::uniform(24, EditorColor::WHITE)
+                            .with_frame(2, EditorColor::rgb(0x14, 0xB8, 0xA6)),
+                    );
+                }
+                self.texture_dirty = true;
+                let ctx = ui.ctx().clone();
+                self.schedule_estimate(&ctx);
+            }
+            // Quality only exists for JPEG/WebP.
+            match self.format {
+                ImageFormat::Jpeg => {
+                    let mut quality = self.jpeg_quality as i32;
+                    if ui.add(egui::Slider::new(&mut quality, 40..=100)).changed() {
+                        self.jpeg_quality = quality as u8;
+                        let ctx = ui.ctx().clone();
+                        self.schedule_estimate(&ctx);
+                    }
+                    ui.label(egui::RichText::new("Kualitas").size(14.0).color(pal.muted));
+                }
+                ImageFormat::Webp => {
+                    if ui.checkbox(&mut self.webp_lossless, "Lossless").changed() {
+                        let ctx = ui.ctx().clone();
+                        self.schedule_estimate(&ctx);
+                    }
+                }
+                ImageFormat::Png => {}
+            }
+            let previous = self.format;
+            egui::ComboBox::from_id_salt("editor-format")
+                .width(84.0)
+                .selected_text(match self.format {
+                    ImageFormat::Png => "PNG",
+                    ImageFormat::Jpeg => "JPEG",
+                    ImageFormat::Webp => "WebP",
+                })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.format, ImageFormat::Png, "PNG");
+                    ui.selectable_value(&mut self.format, ImageFormat::Jpeg, "JPEG");
+                    ui.selectable_value(&mut self.format, ImageFormat::Webp, "WebP");
+                });
+            if self.format != previous {
+                let ctx = ui.ctx().clone();
+                self.schedule_estimate(&ctx);
+            }
+        });
+    }
+
+    fn status_bar(&mut self, ui: &mut egui::Ui) {
+        let pal = palette(ui.visuals().dark_mode);
+        egui::Panel::bottom("editor-status-bar")
+            .exact_size(36.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(pal.surface)
+                    .inner_margin(egui::Margin::symmetric(10, 4)),
+            )
+            .show(ui, |ui| {
+                ui.columns(3, |columns| {
+                    // Left: dimensions + zoom controls.
+                    columns[0].horizontal_centered(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        let (width, height) = self.document.output_dimensions();
+                        ui.label(
+                            egui::RichText::new(format!("{width} × {height} px"))
+                                .size(14.0)
+                                .strong()
+                                .color(pal.text),
+                        );
+                        ui.separator();
+                        if ui
+                            .add(
+                                egui::Button::new(egui::RichText::new("−").size(15.0))
+                                    .min_size(egui::vec2(28.0, 28.0)),
+                            )
+                            .on_hover_text("Perkecil")
+                            .clicked()
+                        {
+                            self.zoom = Some((self.last_effective_scale / 1.25).clamp(0.05, 8.0));
+                        }
+                        let percent = (self.last_effective_scale * 100.0).round() as i32;
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new(format!("{percent}%")).size(14.0),
+                                )
+                                .min_size(egui::vec2(56.0, 28.0)),
+                            )
+                            .on_hover_text("Zoom 100%")
+                            .clicked()
+                        {
+                            self.zoom = Some(1.0);
+                            self.pan = egui::Vec2::ZERO;
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(egui::RichText::new("+").size(15.0))
+                                    .min_size(egui::vec2(28.0, 28.0)),
+                            )
+                            .on_hover_text("Perbesar")
+                            .clicked()
+                        {
+                            self.zoom = Some((self.last_effective_scale * 1.25).clamp(0.05, 8.0));
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(egui::RichText::new("Fit").size(14.0))
+                                    .min_size(egui::vec2(44.0, 28.0)),
+                            )
+                            .on_hover_text("Pas ke jendela")
+                            .clicked()
+                        {
+                            self.zoom = None;
+                            self.pan = egui::Vec2::ZERO;
+                        }
+                    });
+                    // Centre: format + quality + estimated size.
+                    columns[1].vertical_centered(|ui| {
+                        let estimate = match self.estimate_bytes {
+                            Some(bytes) => format!("± {}", format_bytes_id(bytes)),
+                            None => "menghitung…".to_string(),
+                        };
+                        let text = match self.format {
+                            ImageFormat::Png => format!("PNG • {estimate}"),
+                            ImageFormat::Jpeg => {
+                                format!("JPEG • Kualitas {} • {estimate}", self.jpeg_quality)
+                            }
+                            ImageFormat::Webp => {
+                                if self.webp_lossless {
+                                    format!("WebP • Lossless • {estimate}")
+                                } else {
+                                    format!("WebP • {estimate}")
+                                }
+                            }
+                        };
+                        ui.label(egui::RichText::new(text).size(14.0).color(pal.muted));
+                    });
+                    // Right: status and short path, separate labels.
+                    columns[2].with_layout(
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            if let Some(path) = &self.saved_path {
+                                let short = path
+                                    .file_name()
+                                    .map(|name| name.to_string_lossy().into_owned())
+                                    .unwrap_or_default();
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(short).size(12.0).color(pal.muted),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(path.display().to_string());
+                                ui.separator();
+                            }
+                            let color = if self.status_is_error {
+                                egui::Color32::from_rgb(0xDC, 0x26, 0x26)
+                            } else {
+                                pal.muted
+                            };
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(&self.status).size(14.0).color(color),
+                                )
+                                .truncate(),
+                            );
+                        },
+                    );
+                });
+            });
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Icon {
+    Undo,
+    Redo,
+}
+
+/// Vector tool icons (no emoji, no image assets), drawn in a 24 px box.
+fn draw_tool_icon(
+    painter: &egui::Painter,
+    tool: EditorTool,
+    center: egui::Pos2,
+    color: egui::Color32,
+) {
+    let stroke = egui::Stroke::new(2.0, color);
+    let p = |x: f32, y: f32| center + egui::vec2(x, y);
+    match tool {
+        EditorTool::Select => {
+            let points = [
+                p(-6.0, -11.0),
+                p(8.0, 3.0),
+                p(1.5, 4.0),
+                p(5.0, 11.0),
+                p(1.5, 12.0),
+                p(-2.0, 5.5),
+                p(-6.0, 10.0),
+                p(-6.0, -11.0),
+            ];
+            for pair in points.windows(2) {
+                painter.line_segment([pair[0], pair[1]], stroke);
+            }
+        }
+        EditorTool::Crop => {
+            // Classic crop glyph: two offset corner brackets.
+            painter.line_segment([p(-4.0, -11.0), p(-4.0, 7.0)], stroke);
+            painter.line_segment([p(-4.0, 7.0), p(11.0, 7.0)], stroke);
+            painter.line_segment([p(-11.0, -4.0), p(7.0, -4.0)], stroke);
+            painter.line_segment([p(7.0, -4.0), p(7.0, 11.0)], stroke);
+        }
+        EditorTool::Arrow => {
+            painter.arrow(p(-10.0, 9.0), egui::vec2(18.0, -18.0), stroke);
+        }
+        EditorTool::Line => {
+            painter.line_segment([p(-10.0, 9.0), p(10.0, -9.0)], stroke);
+            painter.circle_filled(p(-10.0, 9.0), 2.5, color);
+            painter.circle_filled(p(10.0, -9.0), 2.5, color);
+        }
+        EditorTool::Rectangle => {
+            painter.rect_stroke(
+                egui::Rect::from_center_size(center, egui::vec2(21.0, 16.0)),
+                egui::CornerRadius::same(2),
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+        }
+        EditorTool::Ellipse => {
+            let points: Vec<egui::Pos2> = (0..=32)
+                .map(|i| {
+                    let t = i as f32 / 32.0 * std::f32::consts::TAU;
+                    p(11.0 * t.cos(), 8.5 * t.sin())
+                })
+                .collect();
+            painter.add(egui::Shape::line(points, stroke));
+        }
+        EditorTool::Pen => {
+            painter.line_segment([p(-9.0, 10.0), p(6.0, -9.0)], stroke);
+            painter.line_segment([p(6.0, -9.0), p(10.0, -5.0)], stroke);
+            painter.line_segment([p(10.0, -5.0), p(-5.0, 11.0)], stroke);
+            painter.line_segment([p(-9.0, 10.0), p(-5.0, 11.0)], stroke);
+            painter.line_segment([p(-7.0, 6.0), p(-3.0, 8.0)], stroke);
+        }
+        EditorTool::Highlighter => {
+            let wide = egui::Stroke::new(
+                7.0,
+                egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 110),
+            );
+            painter.line_segment([p(-10.0, 8.0), p(4.0, -6.0)], wide);
+            painter.line_segment([p(4.0, -6.0), p(10.0, -10.0)], stroke);
+            painter.line_segment([p(-11.0, 11.0), p(2.0, 11.0)], stroke);
+        }
+        EditorTool::Blur | EditorTool::Pixelate => {
+            for row in 0..3 {
+                for col in 0..3 {
+                    let alpha = [255u8, 150, 90][(row + col) % 3];
+                    painter.rect_filled(
+                        egui::Rect::from_center_size(
+                            p((col as f32 - 1.0) * 8.0, (row as f32 - 1.0) * 8.0),
+                            egui::vec2(6.0, 6.0),
+                        ),
+                        egui::CornerRadius::ZERO,
+                        egui::Color32::from_rgba_unmultiplied(
+                            color.r(),
+                            color.g(),
+                            color.b(),
+                            alpha,
+                        ),
+                    );
+                }
+            }
+        }
+        EditorTool::Text => {
+            painter.line_segment([p(-9.0, -10.0), p(9.0, -10.0)], stroke);
+            painter.line_segment([p(0.0, -10.0), p(0.0, 11.0)], stroke);
+            painter.line_segment([p(-5.0, 11.0), p(5.0, 11.0)], stroke);
+        }
+        EditorTool::Number => {
+            painter.circle_stroke(center, 10.5, stroke);
+            painter.text(
+                center,
+                egui::Align2::CENTER_CENTER,
+                "1",
+                egui::FontId::new(13.0, egui::FontFamily::Proportional),
+                color,
+            );
+        }
+    }
+}
+
+fn draw_undo_icon(
+    painter: &egui::Painter,
+    center: egui::Pos2,
+    color: egui::Color32,
+    mirrored: bool,
+) {
+    let stroke = egui::Stroke::new(2.0, color);
+    let sign = if mirrored { -1.0 } else { 1.0 };
+    let points: Vec<egui::Pos2> = (0..=16)
+        .map(|i| {
+            let t = i as f32 / 16.0;
+            let angle = std::f32::consts::PI * (0.15 + 1.1 * t);
+            center + egui::vec2(sign * 9.0 * angle.cos(), -9.0 * angle.sin() + 3.0)
+        })
+        .collect();
+    painter.add(egui::Shape::line(points.clone(), stroke));
+    if let Some(tip) = points.first() {
+        painter.line_segment([*tip, *tip + egui::vec2(sign * 1.0, -7.0)], stroke);
+        painter.line_segment([*tip, *tip + egui::vec2(sign * 7.0, -2.0)], stroke);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Canvas
+// ---------------------------------------------------------------------------
+
+impl ImageEditorApp {
+    fn canvas(&mut self, ui: &mut egui::Ui) {
+        let pal = palette(ui.visuals().dark_mode);
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(pal.canvas)
+                    .inner_margin(egui::Margin::ZERO),
+            )
+            .show(ui, |ui| {
+                let ctx = ui.ctx().clone();
+                self.refresh_textures(&ctx);
+
+                let available = ui.available_size();
+                let (image_width, image_height) = if self.crop.is_some() {
+                    (self.base.width, self.base.height)
+                } else {
+                    self.document.output_dimensions()
+                };
+                let fit = ((available.x - 24.0).max(50.0) / image_width.max(1) as f32)
+                    .min((available.y - 24.0).max(50.0) / image_height.max(1) as f32)
+                    .clamp(0.01, 4.0);
+                let px = self.zoom.unwrap_or(fit).clamp(0.01, 8.0);
+                self.last_effective_scale = px;
+                let canvas_size = egui::vec2(image_width as f32 * px, image_height as f32 * px);
+                let (rect, response) =
+                    ui.allocate_exact_size(available, egui::Sense::click_and_drag());
+                let origin = rect.center() - canvas_size / 2.0 + self.pan;
+                let image_rect = egui::Rect::from_min_size(origin, canvas_size);
+                let padding = self.document.padding();
+                let view = View {
+                    origin,
+                    px,
                     image_rect,
-                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                    doc_scale: if self.crop.is_some() {
+                        1.0
+                    } else {
+                        self.document.scale()
+                    },
+                    pad_left: if self.crop.is_some() {
+                        0.0
+                    } else {
+                        padding.left as f32
+                    },
+                    pad_top: if self.crop.is_some() {
+                        0.0
+                    } else {
+                        padding.top as f32
+                    },
+                };
+
+                let painter = ui.painter();
+                painter.rect_filled(rect, egui::CornerRadius::ZERO, pal.canvas);
+                if self.base_has_alpha {
+                    draw_checkerboard(painter, image_rect, &pal);
+                }
+                let texture = if self.crop.is_some() {
+                    self.base_texture.as_ref().or(self.texture.as_ref())
+                } else {
+                    self.texture.as_ref()
+                };
+                if let Some(texture) = texture {
+                    painter.image(
+                        texture.id(),
+                        image_rect,
+                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                        egui::Color32::WHITE,
+                    );
+                }
+                painter.rect_stroke(
+                    image_rect,
+                    egui::CornerRadius::ZERO,
+                    egui::Stroke::new(1.0, pal.border),
+                    egui::StrokeKind::Outside,
+                );
+
+                if self.crop.is_some() {
+                    self.draw_crop_overlay(painter, &view);
+                } else {
+                    self.draw_objects(painter, &view);
+                }
+
+                self.canvas_pointer(ui, &response, &view, rect);
+            });
+    }
+
+    fn refresh_textures(&mut self, ctx: &egui::Context) {
+        if self.texture_dirty || self.texture.is_none() {
+            if let Ok(rendered) = self.document.render_without_objects(&self.base) {
+                let image = egui::ColorImage::from_rgba_unmultiplied(
+                    [rendered.width as usize, rendered.height as usize],
+                    &rendered.rgba,
+                );
+                match &mut self.texture {
+                    Some(texture) => texture.set(image, egui::TextureOptions::LINEAR),
+                    None => {
+                        self.texture = Some(ctx.load_texture(
+                            "luke-capture-editor-base",
+                            image,
+                            egui::TextureOptions::LINEAR,
+                        ));
+                    }
+                }
+            }
+            self.texture_dirty = false;
+        }
+        if self.crop.is_some() && self.base_texture.is_none() {
+            let image = egui::ColorImage::from_rgba_unmultiplied(
+                [self.base.width as usize, self.base.height as usize],
+                &self.base.rgba,
+            );
+            self.base_texture = Some(ctx.load_texture(
+                "luke-capture-editor-full-base",
+                image,
+                egui::TextureOptions::LINEAR,
+            ));
+        }
+    }
+
+    fn draw_objects(&self, painter: &egui::Painter, view: &View) {
+        for object in self.document.objects() {
+            draw_shape(
+                painter,
+                view,
+                &object.shape,
+                editor_to_egui(object.color),
+                object.thickness,
+            );
+        }
+        // Draft shape while dragging, in the picker colour.
+        if let Some(drag) = &self.drag
+            && !drag.moving_object
+            && !drag.panning
+            && let Some(shape) =
+                self.settings
+                    .shape_for_drag(self.tool, drag.start, drag.current, &drag.pen_points)
+        {
+            let thickness = if self.tool == EditorTool::Highlighter {
+                self.settings.thickness * 3.0
+            } else {
+                self.settings.thickness
+            };
+            draw_shape(
+                painter,
+                view,
+                &shape,
+                editor_to_egui(self.settings.color_for(self.tool)),
+                thickness,
+            );
+        }
+        // Selection border (also the visible box around a placed text).
+        if let Some(object) = self.document.selected_object() {
+            let bounds = object.bounds();
+            let min = view.doc_to_screen(Point::new(bounds.x, bounds.y));
+            let max = view.doc_to_screen(Point::new(bounds.right(), bounds.bottom()));
+            let rect = egui::Rect::from_two_pos(min, max).expand(4.0);
+            painter.rect_stroke(
+                rect,
+                egui::CornerRadius::same(2),
+                egui::Stroke::new(1.5, TEAL_ACCENT),
+                egui::StrokeKind::Outside,
+            );
+            for corner in [
+                rect.left_top(),
+                rect.right_top(),
+                rect.right_bottom(),
+                rect.left_bottom(),
+            ] {
+                painter.rect_filled(
+                    egui::Rect::from_center_size(corner, egui::vec2(7.0, 7.0)),
+                    egui::CornerRadius::same(1),
+                    TEAL_ACCENT,
+                );
+            }
+        }
+    }
+
+    fn draw_crop_overlay(&self, painter: &egui::Painter, view: &View) {
+        let Some(session) = self.crop else {
+            return;
+        };
+        let rect = session.rect();
+        let min = view.base_to_screen(Point::new(rect.x, rect.y));
+        let max = view.base_to_screen(Point::new(rect.right(), rect.bottom()));
+        let crop_rect = egui::Rect::from_two_pos(min, max);
+        let image = view.image_rect;
+        let dim = egui::Color32::from_rgba_unmultiplied(0, 0, 0, 150);
+        // Darken everything outside the crop box.
+        for outside in [
+            egui::Rect::from_min_max(image.min, egui::pos2(image.right(), crop_rect.top())),
+            egui::Rect::from_min_max(egui::pos2(image.left(), crop_rect.bottom()), image.max),
+            egui::Rect::from_min_max(
+                egui::pos2(image.left(), crop_rect.top()),
+                egui::pos2(crop_rect.left(), crop_rect.bottom()),
+            ),
+            egui::Rect::from_min_max(
+                egui::pos2(crop_rect.right(), crop_rect.top()),
+                egui::pos2(image.right(), crop_rect.bottom()),
+            ),
+        ] {
+            if outside.is_positive() {
+                painter.rect_filled(outside, egui::CornerRadius::ZERO, dim);
+            }
+        }
+        // Rule-of-thirds guides.
+        let guide = egui::Stroke::new(
+            1.0,
+            egui::Color32::from_rgba_unmultiplied(255, 255, 255, 70),
+        );
+        for fraction in [1.0 / 3.0, 2.0 / 3.0] {
+            let x = crop_rect.left() + crop_rect.width() * fraction;
+            let y = crop_rect.top() + crop_rect.height() * fraction;
+            painter.line_segment(
+                [
+                    egui::pos2(x, crop_rect.top()),
+                    egui::pos2(x, crop_rect.bottom()),
+                ],
+                guide,
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(crop_rect.left(), y),
+                    egui::pos2(crop_rect.right(), y),
+                ],
+                guide,
+            );
+        }
+        painter.rect_stroke(
+            crop_rect,
+            egui::CornerRadius::ZERO,
+            egui::Stroke::new(2.0, TEAL_ACCENT),
+            egui::StrokeKind::Outside,
+        );
+        // 4 corner + 4 edge handles.
+        for handle in CropHandle::ALL {
+            let center = view.base_to_screen(handle.position(rect));
+            let handle_rect = egui::Rect::from_center_size(center, egui::vec2(12.0, 12.0));
+            painter.rect_filled(
+                handle_rect,
+                egui::CornerRadius::same(2),
+                egui::Color32::WHITE,
+            );
+            painter.rect_stroke(
+                handle_rect,
+                egui::CornerRadius::same(2),
+                egui::Stroke::new(2.0, TEAL),
+                egui::StrokeKind::Inside,
+            );
+        }
+        // Result size chip.
+        let (width, height) = session.dimensions();
+        let label = format!("{width} × {height}");
+        let font = egui::FontId::new(13.0, egui::FontFamily::Proportional);
+        let galley = painter.layout_no_wrap(label, font, egui::Color32::WHITE);
+        let chip_size = galley.size() + egui::vec2(16.0, 8.0);
+        let mut chip_min = egui::pos2(
+            crop_rect.center().x - chip_size.x / 2.0,
+            crop_rect.top() - chip_size.y - 8.0,
+        );
+        if chip_min.y < image.top() + 4.0 {
+            chip_min.y = crop_rect.top() + 8.0;
+        }
+        chip_min.x = chip_min.x.clamp(
+            image.left() + 4.0,
+            (image.right() - chip_size.x - 4.0).max(image.left()),
+        );
+        let chip = egui::Rect::from_min_size(chip_min, chip_size);
+        painter.rect_filled(
+            chip,
+            egui::CornerRadius::same(6),
+            egui::Color32::from_rgba_unmultiplied(0x11, 0x18, 0x27, 225),
+        );
+        painter.galley(
+            chip.min + egui::vec2(8.0, 4.0),
+            galley,
+            egui::Color32::WHITE,
+        );
+    }
+
+    // -- Pointer ---------------------------------------------------------------
+
+    fn canvas_pointer(
+        &mut self,
+        ui: &mut egui::Ui,
+        response: &egui::Response,
+        view: &View,
+        canvas_rect: egui::Rect,
+    ) {
+        let ctx = ui.ctx().clone();
+        let hover = response.hover_pos();
+        let interact = response.interact_pointer_pos();
+        let (pressed, released, middle_pressed, space_down, scroll) = ui.input(|input| {
+            (
+                input.pointer.button_pressed(egui::PointerButton::Primary),
+                input.pointer.button_released(egui::PointerButton::Primary),
+                input.pointer.button_pressed(egui::PointerButton::Middle),
+                input.key_down(egui::Key::Space),
+                input.smooth_scroll_delta.y,
+            )
+        });
+        let typing = ctx.egui_wants_keyboard_input();
+
+        if let Some(pos) = hover
+            && canvas_rect.contains(pos)
+        {
+            if scroll != 0.0 {
+                self.zoom = Some((view.px * (scroll * 0.0015).exp()).clamp(0.05, 8.0));
+            }
+            if (pressed && (!space_down || typing)) || middle_pressed {
+                self.canvas_press(&ctx, view, pos, middle_pressed || (space_down && !typing));
+            }
+            self.update_cursor(&ctx, view, pos);
+        }
+        if (self.drag.is_some() || self.crop_drag.is_some())
+            && let Some(pos) = interact
+        {
+            self.canvas_drag(view, pos);
+        }
+        if released {
+            self.canvas_release(&ctx);
+        }
+        if response.double_clicked()
+            && self.tool == EditorTool::Select
+            && self.document.selected_text().is_some()
+        {
+            self.tool = EditorTool::Text;
+            self.sync_text_draft();
+            self.focus_text_input = true;
+        }
+    }
+
+    fn canvas_press(&mut self, ctx: &egui::Context, view: &View, pos: egui::Pos2, pan: bool) {
+        // Canvas takes keyboard focus so Space pans instead of re-triggering
+        // the last clicked button; text placement re-requests input focus.
+        ctx.memory_mut(|memory| {
+            if let Some(id) = memory.focused() {
+                memory.surrender_focus(id);
+            }
+        });
+        if pan {
+            self.drag = Some(DragState {
+                start: Point::default(),
+                current: Point::default(),
+                pen_points: Vec::new(),
+                moving_object: false,
+                history_taken: true,
+                panning: true,
+                last_screen: pos,
+            });
+            return;
+        }
+        if let Some(session) = self.crop {
+            let point = view.screen_to_base(pos);
+            let rect = session.rect();
+            for handle in CropHandle::ALL {
+                if view.base_to_screen(handle.position(rect)).distance(pos) <= 11.0 {
+                    self.crop_drag = Some(CropDrag::Handle(handle));
+                    return;
+                }
+            }
+            if rect.contains(point, 0.0) {
+                self.crop_drag = Some(CropDrag::Move { last: point });
+            } else {
+                self.crop_drag = Some(CropDrag::New { anchor: point });
+                if let Some(session) = &mut self.crop {
+                    session.drag_new(point, point);
+                }
+            }
+            return;
+        }
+
+        let (doc_width, doc_height) = self.document.document_dimensions();
+        let raw = view.screen_to_doc(pos);
+        let point = Point::new(
+            raw.x.clamp(0.0, doc_width as f32),
+            raw.y.clamp(0.0, doc_height as f32),
+        );
+        match self.tool {
+            EditorTool::Select => {
+                let hit = self.document.select_at(raw);
+                if hit.is_some() {
+                    self.sync_text_draft();
+                }
+                self.drag = Some(DragState {
+                    start: raw,
+                    current: raw,
+                    pen_points: Vec::new(),
+                    moving_object: hit.is_some(),
+                    history_taken: false,
+                    panning: false,
+                    last_screen: pos,
+                });
+            }
+            EditorTool::Text => {
+                // Clicking an existing text selects it for move/re-edit
+                // instead of stacking a new one on top.
+                if self.document.select_at(raw).is_some() && self.document.selected_text().is_some()
+                {
+                    self.sync_text_draft();
+                    self.focus_text_input = true;
+                    self.drag = Some(DragState {
+                        start: raw,
+                        current: raw,
+                        pen_points: Vec::new(),
+                        moving_object: true,
+                        history_taken: false,
+                        panning: false,
+                        last_screen: pos,
+                    });
+                    return;
+                }
+                // One click: text box appears selected at the click point;
+                // dragging right away repositions it, sub-bar edits it live.
+                self.settings.place_text(&mut self.document, point);
+                self.text_snapshot_taken = false;
+                self.focus_text_input = true;
+                self.set_status(
+                    "Teks ditempatkan — ketik untuk mengedit, seret untuk memindah",
+                    false,
+                );
+                self.schedule_estimate(ctx);
+                self.drag = Some(DragState {
+                    start: point,
+                    current: point,
+                    pen_points: Vec::new(),
+                    moving_object: true,
+                    // add_object already recorded history: one undo removes
+                    // the placed text entirely.
+                    history_taken: true,
+                    panning: false,
+                    last_screen: pos,
+                });
+            }
+            EditorTool::Number => {
+                self.settings.place_number(&mut self.document, point);
+                self.schedule_estimate(ctx);
+            }
+            _ => {
+                self.drag = Some(DragState {
+                    start: raw,
+                    current: raw,
+                    pen_points: vec![raw],
+                    moving_object: false,
+                    history_taken: false,
+                    panning: false,
+                    last_screen: pos,
+                });
+            }
+        }
+    }
+
+    fn canvas_drag(&mut self, view: &View, pos: egui::Pos2) {
+        if let Some(crop_drag) = &mut self.crop_drag {
+            let point = view.screen_to_base(pos);
+            match crop_drag {
+                CropDrag::Move { last } => {
+                    let (dx, dy) = (point.x - last.x, point.y - last.y);
+                    *last = point;
+                    if let Some(session) = &mut self.crop {
+                        session.move_by(dx, dy);
+                    }
+                }
+                CropDrag::Handle(handle) => {
+                    let handle = *handle;
+                    if let Some(session) = &mut self.crop {
+                        session.drag_handle(handle, point);
+                    }
+                }
+                CropDrag::New { anchor } => {
+                    let anchor = *anchor;
+                    if let Some(session) = &mut self.crop {
+                        session.drag_new(anchor, point);
+                    }
+                }
+            }
+            return;
+        }
+        let Some(drag) = &mut self.drag else {
+            return;
+        };
+        if drag.panning {
+            self.pan += pos - drag.last_screen;
+            drag.last_screen = pos;
+            return;
+        }
+        let point = view.screen_to_doc(pos);
+        if drag.moving_object {
+            let (dx, dy) = (point.x - drag.current.x, point.y - drag.current.y);
+            if dx != 0.0 || dy != 0.0 {
+                if !drag.history_taken {
+                    self.document.record_history_snapshot();
+                    drag.history_taken = true;
+                }
+                self.document.translate_selected_live(dx, dy);
+            }
+        }
+        drag.current = point;
+        if matches!(self.tool, EditorTool::Pen | EditorTool::Highlighter) {
+            let last = drag.pen_points.last().copied();
+            let far_enough = match last {
+                Some(last) => (point.x - last.x).hypot(point.y - last.y) > 1.5,
+                None => true,
+            };
+            if far_enough {
+                drag.pen_points.push(point);
+            }
+        }
+    }
+
+    fn canvas_release(&mut self, ctx: &egui::Context) {
+        self.crop_drag = None;
+        let Some(drag) = self.drag.take() else {
+            return;
+        };
+        if drag.panning {
+            return;
+        }
+        if drag.moving_object {
+            if drag.history_taken {
+                self.schedule_estimate(ctx);
+            }
+            return;
+        }
+        if self
+            .settings
+            .add_drag_object(
+                &mut self.document,
+                self.tool,
+                drag.start,
+                drag.current,
+                &drag.pen_points,
+            )
+            .is_some()
+        {
+            self.schedule_estimate(ctx);
+        }
+    }
+
+    fn update_cursor(&self, ctx: &egui::Context, view: &View, pos: egui::Pos2) {
+        let icon = if let Some(session) = self.crop {
+            let rect = session.rect();
+            let mut icon = egui::CursorIcon::Crosshair;
+            for handle in CropHandle::ALL {
+                if view.base_to_screen(handle.position(rect)).distance(pos) <= 11.0 {
+                    icon = match handle {
+                        CropHandle::TopLeft | CropHandle::BottomRight => {
+                            egui::CursorIcon::ResizeNwSe
+                        }
+                        CropHandle::TopRight | CropHandle::BottomLeft => {
+                            egui::CursorIcon::ResizeNeSw
+                        }
+                        CropHandle::Left | CropHandle::Right => egui::CursorIcon::ResizeHorizontal,
+                        CropHandle::Top | CropHandle::Bottom => egui::CursorIcon::ResizeVertical,
+                    };
+                    break;
+                }
+            }
+            if icon == egui::CursorIcon::Crosshair && rect.contains(view.screen_to_base(pos), 0.0) {
+                icon = egui::CursorIcon::Move;
+            }
+            icon
+        } else {
+            match self.tool {
+                EditorTool::Select => {
+                    let point = view.screen_to_doc(pos);
+                    if self
+                        .document
+                        .objects()
+                        .iter()
+                        .rev()
+                        .any(|object| object.bounds().contains(point, 2.0))
+                    {
+                        egui::CursorIcon::Move
+                    } else {
+                        egui::CursorIcon::Default
+                    }
+                }
+                EditorTool::Text => egui::CursorIcon::Text,
+                _ => egui::CursorIcon::Crosshair,
+            }
+        };
+        ctx.set_cursor_icon(icon);
+    }
+}
+
+fn draw_checkerboard(painter: &egui::Painter, rect: egui::Rect, pal: &Palette) {
+    let cell = 14.0;
+    let painter = painter.with_clip_rect(rect);
+    painter.rect_filled(rect, egui::CornerRadius::ZERO, pal.checker_a);
+    let mut row = 0;
+    let mut y = rect.top();
+    while y < rect.bottom() {
+        let mut col = 0;
+        let mut x = rect.left();
+        while x < rect.right() {
+            if (row + col) % 2 == 1 {
+                painter.rect_filled(
+                    egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(cell, cell)),
+                    egui::CornerRadius::ZERO,
+                    pal.checker_b,
+                );
+            }
+            x += cell;
+            col += 1;
+        }
+        y += cell;
+        row += 1;
+    }
+}
+
+/// Vector preview of one object. Export rasterises the same shape in
+/// `editor_image::render`; preview text uses a real font, export block
+/// glyphs (pre-existing, documented difference).
+fn draw_shape(
+    painter: &egui::Painter,
+    view: &View,
+    shape: &Shape,
+    color: egui::Color32,
+    thickness: f32,
+) {
+    let factor = view.doc_scale * view.px;
+    let stroke = egui::Stroke::new((thickness * factor).clamp(1.0, 64.0), color);
+    let rect_of = |rect: RectF| {
+        egui::Rect::from_two_pos(
+            view.doc_to_screen(Point::new(rect.x, rect.y)),
+            view.doc_to_screen(Point::new(rect.right(), rect.bottom())),
+        )
+    };
+    match shape {
+        Shape::Line { from, to } => {
+            painter.line_segment([view.doc_to_screen(*from), view.doc_to_screen(*to)], stroke);
+        }
+        Shape::Arrow { from, to } => {
+            let (from, to) = (view.doc_to_screen(*from), view.doc_to_screen(*to));
+            painter.line_segment([from, to], stroke);
+            let angle = (to.y - from.y).atan2(to.x - from.x);
+            let head = (thickness * 4.0).clamp(8.0, 48.0) * factor;
+            for spread in [2.65f32, -2.65] {
+                let end =
+                    to + egui::vec2(head * (angle + spread).cos(), head * (angle + spread).sin());
+                painter.line_segment([to, end], stroke);
+            }
+        }
+        Shape::Rectangle { rect, filled } => {
+            let rect = rect_of(rect.normalized());
+            if *filled {
+                painter.rect_filled(rect, egui::CornerRadius::ZERO, color);
+            } else {
+                painter.rect_stroke(
+                    rect,
+                    egui::CornerRadius::ZERO,
+                    stroke,
+                    egui::StrokeKind::Inside,
+                );
+            }
+        }
+        Shape::Ellipse { rect, filled } => {
+            let rect = rect.normalized();
+            let center = rect.center();
+            let points: Vec<egui::Pos2> = (0..=48)
+                .map(|i| {
+                    let t = i as f32 / 48.0 * std::f32::consts::TAU;
+                    view.doc_to_screen(Point::new(
+                        center.x + rect.width / 2.0 * t.cos(),
+                        center.y + rect.height / 2.0 * t.sin(),
+                    ))
+                })
+                .collect();
+            if *filled {
+                painter.add(egui::Shape::convex_polygon(
+                    points,
+                    color,
+                    egui::Stroke::NONE,
+                ));
+            } else {
+                painter.add(egui::Shape::line(points, stroke));
+            }
+        }
+        Shape::Pen { points } | Shape::Highlighter { points } => {
+            if points.len() == 1 {
+                painter.circle_filled(view.doc_to_screen(points[0]), stroke.width / 2.0, color);
+            } else if points.len() > 1 {
+                let screen: Vec<egui::Pos2> = points
+                    .iter()
+                    .map(|point| view.doc_to_screen(*point))
+                    .collect();
+                painter.add(egui::Shape::line(screen, stroke));
+            }
+        }
+        Shape::Text {
+            position,
+            text,
+            font_size,
+            background,
+        } => {
+            let pos = view.doc_to_screen(*position);
+            let font = egui::FontId::new(
+                (font_size * factor).max(6.0),
+                egui::FontFamily::Proportional,
+            );
+            let galley = painter.layout_no_wrap(text.clone(), font, color);
+            if let Some(background) = background {
+                let pad = (font_size * 0.25 * factor).max(2.0);
+                painter.rect_filled(
+                    egui::Rect::from_min_size(pos - egui::vec2(pad, pad), galley.size())
+                        .expand(pad),
+                    egui::CornerRadius::same(3),
+                    editor_to_egui(*background),
+                );
+            }
+            painter.galley(pos, galley, color);
+        }
+        Shape::NumberedStep {
+            center,
+            radius,
+            number,
+        } => {
+            let center = view.doc_to_screen(*center);
+            let radius = radius * factor;
+            painter.circle_filled(center, radius, color);
+            painter.circle_stroke(center, radius, egui::Stroke::new(2.0, egui::Color32::WHITE));
+            let luminance =
+                0.299 * color.r() as f32 + 0.587 * color.g() as f32 + 0.114 * color.b() as f32;
+            let foreground = if luminance > 150.0 {
+                egui::Color32::BLACK
+            } else {
+                egui::Color32::WHITE
+            };
+            painter.text(
+                center,
+                egui::Align2::CENTER_CENTER,
+                number.to_string(),
+                egui::FontId::new((radius * 1.1).max(8.0), egui::FontFamily::Proportional),
+                foreground,
+            );
+        }
+        Shape::Blur { rect, .. } | Shape::Pixelate { rect, .. } => {
+            let label = if matches!(shape, Shape::Blur { .. }) {
+                "Blur"
+            } else {
+                "Pixelate"
+            };
+            let rect = rect_of(rect.normalized());
+            painter.rect_filled(
+                rect,
+                egui::CornerRadius::ZERO,
+                egui::Color32::from_rgba_unmultiplied(0x37, 0x41, 0x51, 170),
+            );
+            let hatch = egui::Stroke::new(
+                1.0,
+                egui::Color32::from_rgba_unmultiplied(255, 255, 255, 60),
+            );
+            let clipped = painter.with_clip_rect(rect);
+            let mut offset = -rect.height();
+            while offset < rect.width() {
+                clipped.line_segment(
+                    [
+                        egui::pos2(rect.left() + offset, rect.bottom()),
+                        egui::pos2(rect.left() + offset + rect.height(), rect.top()),
+                    ],
+                    hatch,
+                );
+                offset += 14.0;
+            }
+            if rect.width() > 64.0 && rect.height() > 28.0 {
+                painter.text(
+                    rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    label,
+                    egui::FontId::new(12.0, egui::FontFamily::Proportional),
                     egui::Color32::WHITE,
                 );
             }
-            // Draw vector objects above the base texture for live editing.
-            for object in self.document.objects() {
-                let bounds = object.bounds();
-                let selected = self.document.selection() == Some(object.id);
-                if selected {
-                    ui.painter().rect_stroke(
-                        egui::Rect::from_min_size(
-                            origin + egui::vec2(bounds.x * view_scale, bounds.y * view_scale),
-                            egui::vec2(bounds.width * view_scale, bounds.height * view_scale),
-                        ),
-                        0.0,
-                        egui::Stroke::new(1.5, egui::Color32::from_rgb(20, 184, 166)),
-                        egui::StrokeKind::Outside,
-                    );
-                }
-            }
-            if let (Some(start), Some(current)) = (self.drag_start, self.drag_current) {
-                let a = origin + egui::vec2(start.x * view_scale, start.y * view_scale);
-                let b = origin + egui::vec2(current.x * view_scale, current.y * view_scale);
-                ui.painter().rect_stroke(
-                    egui::Rect::from_two_pos(a, b),
-                    0.0,
-                    egui::Stroke::new(2.0, egui::Color32::from_rgb(239, 68, 68)),
-                    egui::StrokeKind::Outside,
-                );
-            }
+        }
+    }
+}
 
-            let pointer = response.interact_pointer_pos().map(|pos| {
-                Point::new(
-                    (pos.x - origin.x) / view_scale,
-                    (pos.y - origin.y) / view_scale,
-                )
-            });
-            if response.drag_started()
-                && let Some(point) = pointer {
-                    self.drag_start = Some(point);
-                    self.drag_current = Some(point);
-                    self.pen_points = vec![point];
-                    if self.tool == Tool::Select {
-                        self.document.select_at(point);
-                    } else if self.tool == Tool::Text {
-                        self.document.add_object(
-                            Shape::Text {
-                                position: point,
-                                text: self.text.clone(),
-                                font_size: 28.0,
-                                background: self
-                                    .text_background
-                                    .then_some(EditorColor::WHITE),
-                            },
-                            self.editor_color(),
-                            self.thickness,
-                        );
-                    } else if self.tool == Tool::Number {
-                        self.document
-                            .add_numbered_step(point, 18.0, self.editor_color());
-                    }
-                }
-            if response.dragged() {
-                if let Some(point) = pointer {
-                    if self.tool == Tool::Select
-                        && let Some(previous) = self.drag_current {
-                            self.document
-                                .move_selected(point.x - previous.x, point.y - previous.y);
-                        }
-                    self.drag_current = Some(point);
-                    if matches!(self.tool, Tool::Pen | Tool::Highlighter) {
-                        self.pen_points.push(point);
-                    }
-                }
-                if ui.input(|input| input.modifiers.shift) {
-                    self.pan += response.drag_delta();
+// ---------------------------------------------------------------------------
+// eframe::App
+// ---------------------------------------------------------------------------
+
+impl eframe::App for ImageEditorApp {
+    /// Neutral clear colour matching the canvas, so resizing never flashes
+    /// the GL default (the old red flash).
+    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
+        palette(visuals.dark_mode).canvas.to_normalized_gamma_f32()
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.apply_style(&ctx);
+        self.handle_shortcuts(&ctx);
+
+        // Debounced size estimate (encoding every frame/keystroke is waste).
+        if let Some(due) = self.estimate_due {
+            let now = ctx.input(|input| input.time);
+            if now >= due {
+                self.estimate_due = None;
+                if let Ok(bytes) = self.encoded() {
+                    self.estimate_bytes = Some(bytes.len() as u64);
                 }
             }
-            if response.drag_stopped() {
-                if let (Some(start), Some(end)) = (self.drag_start, self.drag_current) {
-                    self.finish_drag(start, end);
-                }
-                self.drag_start = None;
-                self.drag_current = None;
-                self.pen_points.clear();
-                self.texture = None;
-            }
-            if response.hovered() {
-                let scroll = ui.input(|input| input.smooth_scroll_delta.y);
-                if scroll != 0.0 {
-                    self.zoom = (self.zoom * (1.0 + scroll * 0.001)).clamp(0.1, 8.0);
-                }
-            }
-            ui.label("Geser untuk membuat objek. Shift+geser untuk pan. Roda mouse untuk zoom. Delete menghapus objek terpilih.");
-        });
+        }
+
+        self.top_bar(ui);
+        self.sub_bar(ui);
+        self.status_bar(ui);
+        self.canvas(ui);
     }
 }

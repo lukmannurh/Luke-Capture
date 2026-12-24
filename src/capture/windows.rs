@@ -1,12 +1,14 @@
 use crate::capture::{CaptureBackend, backend_chain};
 use crate::geometry::Rect;
 use crate::image_buffer::ImageBuffer;
+use std::cell::RefCell;
 use windows::Graphics::Capture::{Direct3D11CaptureFramePool, GraphicsCaptureItem};
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Win32::Foundation::{HMODULE, HWND, RECT};
 use windows::Win32::Graphics::Direct3D::{
-    D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_11_0,
+    D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN, D3D_DRIVER_TYPE_WARP,
+    D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_11_0,
 };
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
@@ -88,57 +90,211 @@ fn create_d3d_device() -> Result<(ID3D11Device, ID3D11DeviceContext), String> {
     Err("Perangkat Direct3D 11 tidak tersedia".to_string())
 }
 
+/// Device D3D11 pada adapter pemilik output DXGI. Memakai device adapter
+/// default untuk output di adapter lain membuat DuplicateOutput gagal di
+/// mesin multi-GPU/iGPU lama; jalur ini menghindari kegagalan itu.
+fn create_d3d_device_for_adapter(
+    adapter: &IDXGIAdapter1,
+) -> Result<(ID3D11Device, ID3D11DeviceContext), String> {
+    unsafe {
+        let adapter: IDXGIAdapter = adapter
+            .cast()
+            .map_err(|error| format!("Adapter DXGI gagal: {error}"))?;
+        let mut device = None;
+        let mut context = None;
+        let levels = [D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_0];
+        D3D11CreateDevice(
+            Some(&adapter),
+            D3D_DRIVER_TYPE_UNKNOWN,
+            HMODULE::default(),
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            Some(&levels),
+            D3D11_SDK_VERSION,
+            Some(&mut device),
+            None,
+            Some(&mut context),
+        )
+        .map_err(|error| format!("Device D3D11 adapter gagal: {error}"))?;
+        match (device, context) {
+            (Some(device), Some(context)) => Ok((device, context)),
+            _ => Err("Device D3D11 adapter kosong".to_string()),
+        }
+    }
+}
+
+/// Info frame BGRA rapat hasil `next_frame_bgra_into`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BgraFrameInfo {
+    pub width: u32,
+    pub height: u32,
+    /// Byte per baris di buffer tujuan (rapat: `width * 4`).
+    pub stride: usize,
+}
+
+/// Menyalin area crop tekstur BGRA ke pemanggil baris demi baris lewat
+/// tekstur staging yang dipakai ulang antar-frame. Ini satu-satunya copy
+/// CPU dari GPU; tidak ada buffer BGRA perantara lalu konversi RGBA lagi.
+fn copy_texture_rows(
+    device: &ID3D11Device,
+    context: &ID3D11DeviceContext,
+    texture: &ID3D11Texture2D,
+    crop: Rect,
+    staging_cache: &RefCell<Option<ID3D11Texture2D>>,
+    mut write_row: impl FnMut(usize, &[u8]),
+) -> Result<(), String> {
+    unsafe {
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        texture.GetDesc(&mut desc);
+        if crop.x < 0
+            || crop.y < 0
+            || crop.width == 0
+            || crop.height == 0
+            || crop.right() > desc.Width as i32
+            || crop.bottom() > desc.Height as i32
+        {
+            return Err("Area capture berada di luar tekstur sumber".to_string());
+        }
+        let staging = {
+            let mut cache = staging_cache.borrow_mut();
+            let reusable = cache.as_ref().is_some_and(|existing| {
+                let mut existing_desc = D3D11_TEXTURE2D_DESC::default();
+                existing.GetDesc(&mut existing_desc);
+                existing_desc.Width == desc.Width && existing_desc.Height == desc.Height
+            });
+            if !reusable {
+                let staging_desc = D3D11_TEXTURE2D_DESC {
+                    Width: desc.Width,
+                    Height: desc.Height,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    Usage: D3D11_USAGE_STAGING,
+                    BindFlags: 0,
+                    CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                    MiscFlags: 0,
+                };
+                let mut created = None;
+                device
+                    .CreateTexture2D(&staging_desc, None, Some(&mut created))
+                    .map_err(|error| format!("Tekstur staging gagal dibuat: {error}"))?;
+                *cache = Some(created.ok_or_else(|| "Tekstur staging kosong".to_string())?);
+            }
+            cache.as_ref().expect("staging baru dibuat").clone()
+        };
+        context.CopyResource(&staging, texture);
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        context
+            .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+            .map_err(|error| format!("Tekstur capture gagal dibaca: {error}"))?;
+        if mapped.pData.is_null() || (mapped.RowPitch as usize) < desc.Width as usize * 4 {
+            context.Unmap(&staging, 0);
+            return Err("Tekstur capture terpetakan tidak valid".to_string());
+        }
+        for row_index in 0..crop.height as usize {
+            let y = crop.y as usize + row_index;
+            let row =
+                (mapped.pData as *const u8).add(y * mapped.RowPitch as usize + crop.x as usize * 4);
+            write_row(
+                row_index,
+                std::slice::from_raw_parts(row, crop.width as usize * 4),
+            );
+        }
+        context.Unmap(&staging, 0);
+        Ok(())
+    }
+}
+
+/// Tekstur BGRA -> ImageBuffer RGBA yang dipakai ulang (alokasi dipertahankan
+/// antar-frame rekam; hanya tukar channel B/R saat menyalin baris).
+fn texture_to_rgba_into(
+    device: &ID3D11Device,
+    context: &ID3D11DeviceContext,
+    texture: &ID3D11Texture2D,
+    crop: Rect,
+    staging_cache: &RefCell<Option<ID3D11Texture2D>>,
+    out: &mut Option<ImageBuffer>,
+) -> Result<(), String> {
+    let image = out.get_or_insert_with(|| ImageBuffer {
+        width: crop.width,
+        height: crop.height,
+        rgba: Vec::new(),
+    });
+    image.width = crop.width;
+    image.height = crop.height;
+    image
+        .rgba
+        .resize(crop.width as usize * crop.height as usize * 4, 255);
+    let width = crop.width as usize;
+    // Pisahkan borrow buffer dari closure penyalin baris.
+    let rgba = &mut image.rgba;
+    copy_texture_rows(
+        device,
+        context,
+        texture,
+        crop,
+        staging_cache,
+        |row, bgra| {
+            let dst = &mut rgba[row * width * 4..(row + 1) * width * 4];
+            for (dst_pixel, src_pixel) in dst
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(bgra.as_chunks::<4>().0.iter())
+            {
+                dst_pixel[0] = src_pixel[2];
+                dst_pixel[1] = src_pixel[1];
+                dst_pixel[2] = src_pixel[0];
+                dst_pixel[3] = 255;
+            }
+        },
+    )
+}
+
+/// Tekstur BGRA -> buffer BGRA rapat milik pemanggil yang dipakai ulang.
+/// Jalur rekam tercepat: buffer ini langsung masuk
+/// `encode::bgra_to_nv12_into` / `Nv12FrameCache::convert_bgra` tanpa
+/// perantara RGBA sama sekali.
+fn texture_to_bgra_into(
+    device: &ID3D11Device,
+    context: &ID3D11DeviceContext,
+    texture: &ID3D11Texture2D,
+    crop: Rect,
+    staging_cache: &RefCell<Option<ID3D11Texture2D>>,
+    out: &mut Vec<u8>,
+) -> Result<BgraFrameInfo, String> {
+    let stride = crop.width as usize * 4;
+    out.resize(stride * crop.height as usize, 0);
+    copy_texture_rows(
+        device,
+        context,
+        texture,
+        crop,
+        staging_cache,
+        |row, bgra| {
+            out[row * stride..(row + 1) * stride].copy_from_slice(bgra);
+        },
+    )?;
+    Ok(BgraFrameInfo {
+        width: crop.width,
+        height: crop.height,
+        stride,
+    })
+}
+
 fn texture_to_image(
     device: &ID3D11Device,
     context: &ID3D11DeviceContext,
     texture: &ID3D11Texture2D,
     crop: Rect,
 ) -> Result<ImageBuffer, String> {
-    unsafe {
-        let mut desc = D3D11_TEXTURE2D_DESC::default();
-        texture.GetDesc(&mut desc);
-        if crop.x < 0
-            || crop.y < 0
-            || crop.right() > desc.Width as i32
-            || crop.bottom() > desc.Height as i32
-        {
-            return Err("Area capture berada di luar tekstur sumber".to_string());
-        }
-        let staging_desc = D3D11_TEXTURE2D_DESC {
-            Width: desc.Width,
-            Height: desc.Height,
-            MipLevels: 1,
-            ArraySize: 1,
-            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-            SampleDesc: DXGI_SAMPLE_DESC {
-                Count: 1,
-                Quality: 0,
-            },
-            Usage: D3D11_USAGE_STAGING,
-            BindFlags: 0,
-            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-            MiscFlags: 0,
-        };
-        let mut staging = None;
-        device
-            .CreateTexture2D(&staging_desc, None, Some(&mut staging))
-            .map_err(|error| format!("Tekstur staging gagal dibuat: {error}"))?;
-        let staging = staging.ok_or_else(|| "Tekstur staging kosong".to_string())?;
-        context.CopyResource(&staging, texture);
-        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-        context
-            .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
-            .map_err(|error| format!("Tekstur capture gagal dibaca: {error}"))?;
-        let mut bgra = Vec::with_capacity(crop.width as usize * crop.height as usize * 4);
-        for y in crop.y..crop.bottom() {
-            let row = (mapped.pData as *const u8)
-                .add(y as usize * mapped.RowPitch as usize + crop.x as usize * 4);
-            bgra.extend_from_slice(std::slice::from_raw_parts(row, crop.width as usize * 4));
-        }
-        context.Unmap(&staging, 0);
-        ImageBuffer::from_bgra_top_down(crop.width, crop.height, &bgra)
-            .map_err(|error| error.to_string())
-    }
+    let staging_cache = RefCell::new(None);
+    let mut out = None;
+    texture_to_rgba_into(device, context, texture, crop, &staging_cache, &mut out)?;
+    out.ok_or_else(|| "Gambar capture kosong".to_string())
 }
 
 pub fn capture_dxgi(rect: Rect) -> Result<ImageBuffer, String> {
@@ -166,7 +322,7 @@ pub fn capture_dxgi(rect: Rect) -> Result<ImageBuffer, String> {
                 let output1: IDXGIOutput1 = output
                     .cast()
                     .map_err(|error| format!("DXGI output tidak mendukung duplikasi: {error}"))?;
-                let (device, context) = create_d3d_device()?;
+                let (device, context) = create_d3d_device_for_adapter(&adapter)?;
                 let duplication = output1
                     .DuplicateOutput(&device)
                     .map_err(|error| format!("Desktop Duplication gagal: {error}"))?;
@@ -328,6 +484,7 @@ pub enum VideoCaptureSession {
         session: windows::Graphics::Capture::GraphicsCaptureSession,
         rect: Rect,
         monitor_rect: Rect,
+        staging: RefCell<Option<ID3D11Texture2D>>,
     },
     Dxgi {
         device: ID3D11Device,
@@ -335,6 +492,7 @@ pub enum VideoCaptureSession {
         duplication: IDXGIOutputDuplication,
         rect: Rect,
         output_rect: Rect,
+        staging: RefCell<Option<ID3D11Texture2D>>,
     },
     Gdi {
         rect: Rect,
@@ -424,6 +582,7 @@ impl VideoCaptureSession {
                 session,
                 rect,
                 monitor_rect,
+                staging: RefCell::new(None),
             })
         }
     }
@@ -452,7 +611,7 @@ impl VideoCaptureSession {
                         continue;
                     }
                     let output1: IDXGIOutput1 = output.cast().map_err(|error| error.to_string())?;
-                    let (device, context) = create_d3d_device()?;
+                    let (device, context) = create_d3d_device_for_adapter(&adapter)?;
                     let duplication = output1
                         .DuplicateOutput(&device)
                         .map_err(|error| error.to_string())?;
@@ -462,6 +621,7 @@ impl VideoCaptureSession {
                         duplication,
                         rect,
                         output_rect,
+                        staging: RefCell::new(None),
                     });
                 }
             }
@@ -469,7 +629,34 @@ impl VideoCaptureSession {
         Err("Area tidak utuh pada satu output DXGI".to_string())
     }
 
+    /// Frame berikutnya sebagai ImageBuffer baru. `Ok(None)` berarti
+    /// desktop idle (tidak ada frame baru): pemanggil mengirim ulang NV12
+    /// terakhir yang sudah dikonversi, bukan mengonversi ulang.
     pub fn next_frame(&self) -> Result<Option<ImageBuffer>, String> {
+        let mut out = None;
+        if self.next_frame_into(&mut out)? {
+            Ok(out)
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Frame berikutnya ke ImageBuffer milik pemanggil yang dipakai ulang
+    /// (tanpa alokasi frame baru). Mengembalikan `false` saat idle; isi
+    /// `out` tidak berubah sehingga frame terakhir tetap dapat dipakai.
+    pub fn next_frame_into(&self, out: &mut Option<ImageBuffer>) -> Result<bool, String> {
+        self.next_frame_sink(FrameSink::Rgba(out))
+            .map(|info| info.is_some())
+    }
+
+    /// Frame berikutnya sebagai BGRA rapat ke buffer pemanggil yang dipakai
+    /// ulang: jalur rekam tercepat menuju `Nv12FrameCache::convert_bgra`,
+    /// tanpa perantara RGBA. `Ok(None)` berarti idle.
+    pub fn next_frame_bgra_into(&self, out: &mut Vec<u8>) -> Result<Option<BgraFrameInfo>, String> {
+        self.next_frame_sink(FrameSink::Bgra(out))
+    }
+
+    fn next_frame_sink(&self, sink: FrameSink<'_>) -> Result<Option<BgraFrameInfo>, String> {
         unsafe {
             match self {
                 Self::Wgc {
@@ -478,6 +665,7 @@ impl VideoCaptureSession {
                     pool,
                     rect,
                     monitor_rect,
+                    staging,
                     ..
                 } => {
                     let Ok(frame) = pool.TryGetNextFrame() else {
@@ -489,7 +677,7 @@ impl VideoCaptureSession {
                             surface.cast().map_err(|error| error.to_string())?;
                         let texture: ID3D11Texture2D =
                             access.GetInterface().map_err(|error| error.to_string())?;
-                        texture_to_image(
+                        sink.write(
                             device,
                             context,
                             &texture,
@@ -499,6 +687,7 @@ impl VideoCaptureSession {
                                 rect.width,
                                 rect.height,
                             ),
+                            staging,
                         )
                     })();
                     let _ = frame.Close();
@@ -510,20 +699,37 @@ impl VideoCaptureSession {
                     duplication,
                     rect,
                     output_rect,
+                    staging,
                 } => {
                     let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
                     let mut resource = None;
-                    if duplication
-                        .AcquireNextFrame(0, &mut info, &mut resource)
-                        .is_err()
-                    {
+                    match duplication.AcquireNextFrame(0, &mut info, &mut resource) {
+                        Ok(()) => {}
+                        Err(error) if error.code() == DXGI_ERROR_WAIT_TIMEOUT => {
+                            // Desktop idle: bukan error, pakai frame terakhir.
+                            return Ok(None);
+                        }
+                        Err(error) => {
+                            // ACCESS_LOST/device berubah harus terlihat oleh
+                            // pemanggil agar sesi dibuka ulang, bukan idle
+                            // selamanya dengan frame beku.
+                            return Err(format!(
+                                "Desktop Duplication gagal (HRESULT {}): {error}",
+                                crate::encode::format_hresult(error.code().0)
+                            ));
+                        }
+                    }
+                    if info.AccumulatedFrames == 0 {
+                        // Hanya pointer yang bergerak / tidak ada present
+                        // baru: perlakukan sebagai idle.
+                        let _ = duplication.ReleaseFrame();
                         return Ok(None);
                     }
                     let result = (|| {
                         let resource = resource.ok_or_else(|| "Resource kosong".to_string())?;
                         let texture: ID3D11Texture2D =
                             resource.cast().map_err(|error| error.to_string())?;
-                        texture_to_image(
+                        sink.write(
                             device,
                             context,
                             &texture,
@@ -533,6 +739,7 @@ impl VideoCaptureSession {
                                 rect.width,
                                 rect.height,
                             ),
+                            staging,
                         )
                     })();
                     let _ = duplication.ReleaseFrame();
@@ -542,7 +749,63 @@ impl VideoCaptureSession {
                     rect,
                     include_cursor,
                     capture,
-                } => capture(*rect, *include_cursor).map(Some),
+                } => {
+                    // GDI tidak memberi sinyal idle; selalu frame baru.
+                    let image = capture(*rect, *include_cursor)?;
+                    let info = BgraFrameInfo {
+                        width: image.width,
+                        height: image.height,
+                        stride: image.width as usize * 4,
+                    };
+                    match sink {
+                        FrameSink::Rgba(out) => *out = Some(image),
+                        FrameSink::Bgra(out) => {
+                            out.resize(image.rgba.len(), 0);
+                            for (dst, src) in out
+                                .as_chunks_mut::<4>()
+                                .0
+                                .iter_mut()
+                                .zip(image.rgba.as_chunks::<4>().0.iter())
+                            {
+                                dst[0] = src[2];
+                                dst[1] = src[1];
+                                dst[2] = src[0];
+                                dst[3] = 255;
+                            }
+                        }
+                    }
+                    Ok(Some(info))
+                }
+            }
+        }
+    }
+}
+
+enum FrameSink<'a> {
+    Rgba(&'a mut Option<ImageBuffer>),
+    Bgra(&'a mut Vec<u8>),
+}
+
+impl FrameSink<'_> {
+    fn write(
+        self,
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        texture: &ID3D11Texture2D,
+        crop: Rect,
+        staging: &RefCell<Option<ID3D11Texture2D>>,
+    ) -> Result<BgraFrameInfo, String> {
+        match self {
+            FrameSink::Rgba(out) => {
+                texture_to_rgba_into(device, context, texture, crop, staging, out)?;
+                Ok(BgraFrameInfo {
+                    width: crop.width,
+                    height: crop.height,
+                    stride: crop.width as usize * 4,
+                })
+            }
+            FrameSink::Bgra(out) => {
+                texture_to_bgra_into(device, context, texture, crop, staging, out)
             }
         }
     }

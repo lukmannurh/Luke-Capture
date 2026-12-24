@@ -370,6 +370,92 @@ impl<T> Default for BoundedFrameQueue<T> {
     }
 }
 
+/// Keputusan pacing untuk satu slot frame yang jatuh tempo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PaceDecision {
+    pub slot: u64,
+    /// Timestamp kanonis slot dalam 100 ns (`slot * 10.000.000 / fps`).
+    pub timestamp_hns: i64,
+    /// Slot yang terlewat sejak keputusan sebelumnya (thread tertahan /
+    /// encoder lambat). Pemanggil menghitungnya sebagai drop, lalu tetap
+    /// mengirim frame terbaru pada slot ini, bukan mengejar slot lama.
+    pub skipped_slots: u64,
+}
+
+/// Pacing rekam eksak berbasis slot integer, tanpa akumulasi drift
+/// `Instant + interval` floating point.
+///
+/// Thread capture memanggil [`Self::poll`] dengan waktu aktif berlalu
+/// (100 ns, sudah dikurangi pause). `Some` berarti satu frame harus
+/// dikirim sekarang: frame baru bila capture memberi frame, atau NV12
+/// terakhir yang sudah dikonversi bila desktop idle. `None` berarti slot
+/// berikutnya belum jatuh tempo; pemanggil tidur singkat, bukan spin.
+#[derive(Debug, Clone)]
+pub struct FramePacer {
+    fps: u32,
+    next_slot: Option<u64>,
+    skipped_total: u64,
+}
+
+impl FramePacer {
+    /// FPS dijepit ke 24 atau 30, sama dengan pipeline encoder.
+    pub fn new(fps: u32) -> Self {
+        Self {
+            fps: if fps <= 24 { 24 } else { 30 },
+            next_slot: None,
+            skipped_total: 0,
+        }
+    }
+
+    pub fn fps(&self) -> u32 {
+        self.fps
+    }
+
+    pub fn skipped_total(&self) -> u64 {
+        self.skipped_total
+    }
+
+    /// Durasi satu slot dalam 100 ns (pembulatan ke bawah; timestamp
+    /// kanonis per slot tetap eksak lewat [`Self::timestamp_for_slot`]).
+    pub fn slot_duration_hns(&self) -> i64 {
+        10_000_000 / self.fps as i64
+    }
+
+    pub fn timestamp_for_slot(&self, slot: u64) -> i64 {
+        (slot as i128 * 10_000_000 / self.fps as i128) as i64
+    }
+
+    /// Slot yang sedang berlaku pada waktu aktif `elapsed_hns`.
+    pub fn slot_at(&self, elapsed_hns: i64) -> u64 {
+        if elapsed_hns <= 0 {
+            return 0;
+        }
+        (elapsed_hns as i128 * self.fps as i128 / 10_000_000) as u64
+    }
+
+    pub fn poll(&mut self, elapsed_hns: i64) -> Option<PaceDecision> {
+        let current = self.slot_at(elapsed_hns);
+        let next = self.next_slot.unwrap_or(current);
+        if current < next {
+            return None;
+        }
+        let skipped = current - next;
+        self.skipped_total = self.skipped_total.saturating_add(skipped);
+        self.next_slot = Some(current + 1);
+        Some(PaceDecision {
+            slot: current,
+            timestamp_hns: self.timestamp_for_slot(current),
+            skipped_slots: skipped,
+        })
+    }
+
+    /// Setelah pause: slot berikutnya dimulai dari waktu aktif sekarang,
+    /// sehingga masa pause tidak menjadi ledakan frame susulan.
+    pub fn reset(&mut self) {
+        self.next_slot = None;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -468,5 +554,42 @@ mod tests {
         assert_eq!(queue.pop().unwrap().timestamp_hns, 666_666);
         assert_eq!(queue.stats().dropped_oldest, 2);
         assert!((queue.drop_rate() - (2.0 / 7.0)).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn frame_pacer_exact_slots_and_idle() {
+        let mut pacer = FramePacer::new(30);
+        assert_eq!(pacer.fps(), 30);
+        let first = pacer.poll(0).unwrap();
+        assert_eq!((first.slot, first.timestamp_hns), (0, 0));
+        // Slot yang sama belum jatuh tempo lagi (desktop idle menunggu).
+        assert_eq!(pacer.poll(100_000), None);
+        assert_eq!(pacer.poll(333_332), None);
+        let second = pacer.poll(333_334).unwrap();
+        assert_eq!((second.slot, second.timestamp_hns), (1, 333_333));
+        let third = pacer.poll(666_667).unwrap();
+        assert_eq!((third.slot, third.timestamp_hns), (2, 666_666));
+        // Satu detik tepat adalah slot 30, tanpa drift.
+        let mut pacer = FramePacer::new(30);
+        assert_eq!(pacer.poll(10_000_000).unwrap().slot, 30);
+    }
+
+    #[test]
+    fn frame_pacer_skips_stale_slots_and_resets_after_pause() {
+        let mut pacer = FramePacer::new(24);
+        assert_eq!(pacer.fps(), 24);
+        assert_eq!(pacer.poll(0).unwrap().slot, 0);
+        // Thread tertahan 0,5 detik: kirim slot terbaru, hitung yang lewat.
+        let decision = pacer.poll(5_000_000).unwrap();
+        assert_eq!(decision.slot, 12);
+        assert_eq!(decision.skipped_slots, 11);
+        assert_eq!(pacer.skipped_total(), 11);
+        assert_eq!(decision.timestamp_hns, 5_000_000);
+        // Setelah pause tidak ada ledakan susulan.
+        pacer.reset();
+        let resumed = pacer.poll(5_100_000).unwrap();
+        assert_eq!(resumed.skipped_slots, 0);
+        // FPS di atas 30 dijepit ke 30 seperti encoder.
+        assert_eq!(FramePacer::new(60).fps(), 30);
     }
 }
