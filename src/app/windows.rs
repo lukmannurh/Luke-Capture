@@ -3585,7 +3585,7 @@ fn editor_inner_size() -> [f32; 2] {
         .unwrap_or(Rect::new(0, 0, 1280, 720));
     [
         (work.width as f32 - 32.0).clamp(760.0, 1180.0),
-        (work.height as f32 - 32.0).clamp(520.0, 760.0),
+        (work.height as f32 - 72.0).clamp(520.0, 760.0),
     ]
 }
 
