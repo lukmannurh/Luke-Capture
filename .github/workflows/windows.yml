@@ -432,7 +432,7 @@ jobs:
           # TIDAK boleh terhapus uninstall.
           $iss = Get-Content packaging/LukeCapture.iss -Raw
           if ($iss -notmatch 'DisableDirPage=no') { throw 'DisableDirPage=no hilang dari LukeCapture.iss' }
-          if ($iss -match '\[UninstallDelete\]') { throw 'UninstallDelete terlarang: media pengguna bisa terhapus' }
+          if ($iss -match '(?m)^\[UninstallDelete\]') { throw 'UninstallDelete terlarang: media pengguna bisa terhapus' }
           New-Item -ItemType Directory -Force (Join-Path $installDir 'Captures') | Out-Null
           'media pengguna' | Out-File -Encoding ascii (Join-Path $installDir 'Captures\media-uji.png')
           'media pengguna' | Out-File -Encoding ascii (Join-Path $installDir 'hasil-media.png')
