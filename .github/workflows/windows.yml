@@ -471,6 +471,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Continue'
           $env:GALLIUM_DRIVER = 'llvmpipe'
+          $env:LUKE_CAPTURE_TOOLBAR_CAPTURABLE = '1'
           New-Item -ItemType Directory -Force screenshots, ci-app | Out-Null
           Copy-Item dist/LukeCapture.exe ci-app/LukeCapture.exe -Force
           Add-Type -AssemblyName System.Windows.Forms

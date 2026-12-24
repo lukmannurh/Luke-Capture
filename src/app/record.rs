@@ -1237,7 +1237,12 @@ fn run_toolbar(state: Arc<RecordState>) {
         let radius = height;
         let region = CreateRoundRectRgn(0, 0, width + 1, height + 1, radius, radius);
         let _ = SetWindowRgn(hwnd, Some(region), true);
-        if supports_exclude_from_capture(windows_build_number()) {
+        // Toolbar is excluded from captures so it never appears in the
+        // recording. CI screenshot inspection opts out explicitly via
+        // env var (never set in normal use) to photograph the toolbar.
+        let capturable_for_ci =
+            std::env::var_os("LUKE_CAPTURE_TOOLBAR_CAPTURABLE").is_some_and(|v| v == "1");
+        if !capturable_for_ci && supports_exclude_from_capture(windows_build_number()) {
             let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
         }
         let _ = SetTimer(Some(hwnd), 1, 200, None);

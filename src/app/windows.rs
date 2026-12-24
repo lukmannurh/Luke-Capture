@@ -3569,6 +3569,26 @@ fn paint_overlay(hwnd: HWND) {
     }
 }
 
+/// Editor window size clamped to the primary monitor work area so it
+/// never opens wider/taller than a small laptop screen (1366x768,
+/// taskbar included). Found by CI screenshot inspection at 1024x768.
+fn editor_inner_size() -> [f32; 2] {
+    let work = list_monitors()
+        .ok()
+        .and_then(|monitors| {
+            monitors
+                .iter()
+                .find(|monitor| monitor.primary)
+                .or_else(|| monitors.first())
+                .map(|monitor| monitor.work_rect)
+        })
+        .unwrap_or(Rect::new(0, 0, 1280, 720));
+    [
+        (work.width as f32 - 32.0).clamp(760.0, 1180.0),
+        (work.height as f32 - 32.0).clamp(520.0, 760.0),
+    ]
+}
+
 fn run_video_editor(argument: Option<PathBuf>) -> Result<(), String> {
     let Some(path) = argument else {
         return Err("Editor video membutuhkan file MP4. Buka dari Recent Captures.".to_string());
@@ -3577,7 +3597,7 @@ fn run_video_editor(argument: Option<PathBuf>) -> Result<(), String> {
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Glow,
         viewport: eframe::egui::ViewportBuilder::default()
-            .with_inner_size([1180.0, 760.0])
+            .with_inner_size(editor_inner_size())
             .with_min_inner_size([820.0, 560.0]),
         ..Default::default()
     };
@@ -3618,7 +3638,7 @@ fn run_editor(argument: Option<PathBuf>) -> Result<(), String> {
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Glow,
         viewport: eframe::egui::ViewportBuilder::default()
-            .with_inner_size([1180.0, 760.0])
+            .with_inner_size(editor_inner_size())
             .with_min_inner_size([760.0, 520.0]),
         ..Default::default()
     };
