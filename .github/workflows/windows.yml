@@ -152,10 +152,39 @@ jobs:
           if ($info.FileVersion -ne $numeric) { throw "FileVersion '$($info.FileVersion)' != '$numeric'" }
           if ($info.ProductVersion -ne $numeric) { throw "ProductVersion '$($info.ProductVersion)' != '$numeric'" }
 
+      - name: Mesa software OpenGL untuk uji GUI CI (runner tanpa GPU)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # windows-latest hanya punya OpenGL 1.1 Microsoft; egui_glow
+          # butuh OpenGL 2.0+. Mesa llvmpipe (opengl32.dll di samping
+          # exe uji ci-app saja, TIDAK masuk artefak rilis) memberi
+          # OpenGL software agar Hub/Editor benar-benar bisa dibuka CI.
+          New-Item -ItemType Directory -Force ci-app, mesa-dl | Out-Null
+          Copy-Item dist/LukeCapture.exe ci-app/LukeCapture.exe -Force
+          gh release download --repo pal1000/mesa-dist-win --pattern 'mesa3d-*-release-msvc.7z' --dir mesa-dl
+          if ($LASTEXITCODE -ne 0) { throw 'Unduh Mesa gagal' }
+          $archive = Get-ChildItem mesa-dl -Filter '*.7z' | Select-Object -First 1
+          Write-Host "Mesa archive: $($archive.Name)"
+          & 'C:\Program Files\7-Zip\7z.exe' x $archive.FullName -omesa-dl\extracted -y | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw 'Ekstrak Mesa gagal' }
+          $dlls = Get-ChildItem mesa-dl\extracted -Recurse -Filter 'opengl32.dll' |
+            Where-Object { $_.FullName -match '\\x64\\' } | Select-Object -First 1
+          if (-not $dlls) { throw 'opengl32.dll x64 tidak ada di arsip Mesa' }
+          $mesaDir = $dlls.Directory.FullName
+          foreach ($name in @('opengl32.dll', 'libgallium_wgl.dll', 'dxil.dll', 'libEGL.dll')) {
+            $src = Join-Path $mesaDir $name
+            if (Test-Path $src) { Copy-Item $src ci-app/ -Force; Write-Host "ci-app/$name" }
+          }
+          if (-not (Test-Path ci-app/opengl32.dll)) { throw 'opengl32.dll tidak tersalin' }
+
       - name: Lifecycle shutdown bersih dan mode tray (spec 1+9)
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          $env:GALLIUM_DRIVER = 'llvmpipe'
           Add-Type -Namespace Win32 -Name Native -MemberDefinition @'
           [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
           [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
@@ -441,6 +470,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Continue'
+          $env:GALLIUM_DRIVER = 'llvmpipe'
           New-Item -ItemType Directory -Force screenshots, ci-app | Out-Null
           Copy-Item dist/LukeCapture.exe ci-app/LukeCapture.exe -Force
           Add-Type -AssemblyName System.Windows.Forms
