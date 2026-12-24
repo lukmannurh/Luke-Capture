@@ -1681,6 +1681,55 @@ pub fn classify_partial_file(file_bytes: u64) -> PartialFileAction {
     }
 }
 
+/// Hapus `path` hanya bila berkas itu ada dan berukuran tepat 0 byte
+/// (RC7 Tahap 1, audit 1.4). Berkas berisi tidak pernah disentuh.
+/// Mengembalikan true bila berkas kosong berhasil dihapus. Dipakai
+/// sesudah Stop/Cancel/Error rekaman dan kegagalan `--encode-test`.
+pub fn remove_file_if_empty(path: &Path) -> bool {
+    let is_empty = std::fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() == 0);
+    if !is_empty {
+        return false;
+    }
+    match std::fs::remove_file(path) {
+        Ok(()) => {
+            crate::logging::log(&format!(
+                "berkas 0 byte dibersihkan otomatis: {}",
+                path.display()
+            ));
+            true
+        }
+        Err(error) => {
+            crate::logging::log(&format!(
+                "berkas 0 byte gagal dibersihkan {}: {error}",
+                path.display()
+            ));
+            false
+        }
+    }
+}
+
+/// Bersihkan semua `*.partial.mp4` 0 byte di `directory` (startup
+/// Hub, RC7 1.4) tanpa dialog: berkas kosong tidak berisi apa pun.
+/// Parsial berisi (>0 byte) dan berkas lain dibiarkan persis apa
+/// adanya untuk pemulihan. Mengembalikan path yang terhapus.
+pub fn remove_empty_partial_files(directory: &Path) -> Vec<PathBuf> {
+    let mut removed = Vec::new();
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return removed;
+    };
+    for entry in entries.filter_map(Result::ok) {
+        let path = entry.path();
+        let is_partial = path
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().ends_with(".partial.mp4"));
+        if is_partial && remove_file_if_empty(&path) {
+            removed.push(path);
+        }
+    }
+    removed.sort();
+    removed
+}
+
 /// Skenario `--encode-test`: video saja dan video+audio sintetis, keduanya
 /// lewat pipeline `IMFSinkWriter` yang sama dengan rekaman asli.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2022,6 +2071,45 @@ mod nv12_tests {
         // Klasifikasi parsial T7.
         assert_eq!(classify_partial_file(0), PartialFileAction::RemoveEmpty);
         assert_eq!(classify_partial_file(1), PartialFileAction::PromptRecovery);
+    }
+
+    #[test]
+    fn empty_partial_cleanup_removes_only_zero_byte_partials() {
+        // RC7 1.4: startup Hub / Stop / Cancel / Error / encode-test
+        // gagal membersihkan 0 byte; berkas berisi tidak disentuh.
+        let dir = std::env::temp_dir().join(format!(
+            "luke-capture-partial-cleanup-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let empty_partial = dir.join("recording-a.partial.mp4");
+        let full_partial = dir.join("recording-b.partial.mp4");
+        let empty_other = dir.join("catatan.txt");
+        let empty_mp4 = dir.join("encode-test.mp4");
+        std::fs::write(&empty_partial, b"").unwrap();
+        std::fs::write(&full_partial, b"isi parsial").unwrap();
+        std::fs::write(&empty_other, b"").unwrap();
+        std::fs::write(&empty_mp4, b"").unwrap();
+
+        // Sapuan folder hanya menghapus *.partial.mp4 0 byte.
+        let removed = remove_empty_partial_files(&dir);
+        assert_eq!(removed, vec![empty_partial.clone()]);
+        assert!(!empty_partial.exists());
+        assert!(full_partial.exists(), "parsial berisi wajib dipertahankan");
+        assert!(empty_other.exists(), "berkas non-parsial tidak disentuh");
+        assert!(empty_mp4.exists(), "sapuan folder khusus .partial.mp4");
+
+        // Jalur berkas tunggal (encode-test gagal / parsial rekaman):
+        // 0 byte terhapus, berisi dipertahankan, hilang = false.
+        assert!(remove_file_if_empty(&empty_mp4));
+        assert!(!empty_mp4.exists());
+        assert!(!remove_file_if_empty(&full_partial));
+        assert!(full_partial.exists());
+        assert!(!remove_file_if_empty(&dir.join("tidak-ada.mp4")));
+        // Folder tidak ada: tidak panik, tidak menghapus apa pun.
+        assert!(remove_empty_partial_files(&dir.join("tidak-ada")).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

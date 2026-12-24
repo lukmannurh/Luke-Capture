@@ -96,15 +96,15 @@ Name: "{userdesktop}\Luke Capture"; Filename: "{app}\{#AppExeName}"; Tasks: desk
 [Run]
 Filename: "{app}\{#AppExeName}"; Description: "Launch Luke Capture"; Flags: nowait postinstall skipifsilent unchecked
 
-[Code]
-// RC6: cabut entri Startup (Registry Run) yang mungkin dibuat aplikasi
-// atas pilihan pengguna sendiri, agar uninstall bersih total.
-procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
-begin
-  if CurUninstallStep = usUninstall then
-    RegDeleteValue(HKEY_CURRENT_USER,
-      'Software\Microsoft\Windows\CurrentVersion\Run', 'LukeCapture');
-end;
+; RC7 Tahap 1 (audit RC6 1.1): cabut nilai Run\LukeCapture saat
+; uninstall, termasuk bila pengguna pernah mengaktifkan "Jalankan
+; saat Windows menyala" sendiri di Pengaturan. ValueType: none +
+; dontcreatekey = installer TIDAK membuat kunci/nilai apa pun saat
+; install (anti-background: tidak ada entri Startup default);
+; uninsdeletevalue hanya dicatat ke uninstall log untuk dihapus
+; saat uninstall. Dibuktikan langkah CI "dummy Run -> uninstall".
+[Registry]
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "LukeCapture"; Flags: uninsdeletevalue dontcreatekey noerror
 
 [Messages]
 FinishedLabel=Luke Capture terpasang. Buka dari Start Menu atau ikon Luke Capture di system tray (^). Klik kiri ikon tray membuka Control Hub.

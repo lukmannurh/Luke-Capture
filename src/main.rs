@@ -159,7 +159,12 @@ fn check_update(channel_arg: Option<&str>) -> Result<(), String> {
     };
     let current = luke_capture::updater::Version::current();
     match luke_capture::updater::check_for_update(channel) {
-        Ok(Some(release)) => {
+        // RC7 1.2: stable 404 = pesan tenang, exit 0, bukan error.
+        Ok(luke_capture::updater::UpdateCheck::NoStableRelease) => {
+            println!("{}", luke_capture::updater::NO_STABLE_RELEASE_MESSAGE);
+            Ok(())
+        }
+        Ok(luke_capture::updater::UpdateCheck::Available(release)) => {
             println!(
                 "Pembaruan tersedia: {} (sekarang {}, kanal {})",
                 release.tag,
@@ -173,7 +178,7 @@ fn check_update(channel_arg: Option<&str>) -> Result<(), String> {
             ));
             Ok(())
         }
-        Ok(None) => {
+        Ok(luke_capture::updater::UpdateCheck::UpToDate) => {
             println!(
                 "Sudah versi terbaru: {} (kanal {})",
                 current,

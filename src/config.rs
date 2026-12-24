@@ -202,6 +202,108 @@ impl Default for RecordingConfig {
     }
 }
 
+/// FPS rekaman yang diizinkan (RC7 Tahap 1, audit 1.4). Profil
+/// adaptif perangkat (Tahap 2) boleh merekomendasikan salah satunya,
+/// tetapi nilai di luar daftar ini tidak pernah dipakai apa adanya.
+pub const ALLOWED_FPS: [u32; 3] = [24, 30, 60];
+
+/// Clamp/snap FPS ke nilai terizinkan terdekat: 999 -> 60, 0 -> 24,
+/// nilai sah tidak berubah. Seri (mis. 45) memilih yang lebih rendah
+/// agar beban CPU/iGPU lama tidak naik tanpa diminta.
+pub fn clamp_fps(fps: u32) -> u32 {
+    let mut best = ALLOWED_FPS[0];
+    for candidate in ALLOWED_FPS {
+        if fps.abs_diff(candidate) < fps.abs_diff(best) {
+            best = candidate;
+        }
+    }
+    best
+}
+
+/// Kunci TOML yang dikenal Luke Capture, untuk peringatan kunci
+/// asing (RC7 1.4): kunci di luar daftar ini tidak dibuang diam-diam
+/// saat save, melainkan diperingatkan di log/banner non-blocking.
+const KNOWN_TOP_LEVEL_KEYS: &[&str] = &[
+    "output_directory",
+    "always_ask_save_location",
+    "last_save_folder",
+    "check_updates_auto",
+    "update_channel",
+    "theme",
+    "image_format",
+    "filename_pattern",
+    "delay_seconds",
+    "include_cursor",
+    "copy_to_clipboard",
+    "open_editor_after_capture",
+    "cleanup_temp_files",
+    "tray_left_click",
+    "close_to_tray",
+    "run_at_startup",
+    "auto_save_screenshots",
+    "language",
+    "hotkeys",
+    "recording",
+];
+const KNOWN_HOTKEY_KEYS: &[&str] = &[
+    "screenshot_region",
+    "screenshot_fullscreen",
+    "toggle_recording",
+    "print_screen",
+];
+const KNOWN_RECORDING_KEYS: &[&str] = &[
+    "preset",
+    "fps",
+    "system_audio",
+    "microphone",
+    "countdown_seconds",
+];
+
+/// Daftar kunci asing dalam teks config.toml (mis. `kunci_asing`,
+/// `recording.fps_maks`), terurut agar pesan log/banner stabil.
+/// Teks TOML rusak menghasilkan daftar kosong (error parse-nya
+/// ditangani jalur K1, bukan di sini). Logika murni, diuji unit test.
+pub fn unknown_config_keys(text: &str) -> Vec<String> {
+    let Ok(table) = text.parse::<toml::Table>() else {
+        return Vec::new();
+    };
+    let mut unknown = Vec::new();
+    for (key, value) in &table {
+        if !KNOWN_TOP_LEVEL_KEYS.contains(&key.as_str()) {
+            unknown.push(key.clone());
+            continue;
+        }
+        let known_nested = match key.as_str() {
+            "hotkeys" => Some(KNOWN_HOTKEY_KEYS),
+            "recording" => Some(KNOWN_RECORDING_KEYS),
+            _ => None,
+        };
+        if let (Some(known), Some(nested)) = (known_nested, value.as_table()) {
+            for nested_key in nested.keys() {
+                if !known.contains(&nested_key.as_str()) {
+                    unknown.push(format!("{key}.{nested_key}"));
+                }
+            }
+        }
+    }
+    unknown.sort();
+    unknown
+}
+
+/// Peringatan non-blocking kunci asing untuk log/banner. `None`
+/// bila tidak ada kunci asing.
+pub fn unknown_keys_warning(text: &str) -> Option<String> {
+    let unknown = unknown_config_keys(text);
+    if unknown.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "Peringatan: kunci config asing tidak dikenal Luke Capture dan akan diabaikan/dihapus saat pengaturan disimpan: {}",
+            unknown.join(", ")
+        ))
+    }
+}
+
 /// Hasil memuat config yang membedakan tiga keadaan (K1). UI wajib
 /// memakai ini (bukan `unwrap_or_default()`) agar config rusak tidak
 /// pernah diam-diam ditimpa nilai default.
@@ -338,8 +440,25 @@ impl Config {
 
     /// Parse TOML text already read by the caller (preference merging
     /// checks key presence on the same snapshot it parses).
+    ///
+    /// RC7 1.4: `recording.fps` langsung di-clamp ke 24/30/60 saat
+    /// load (fps = 999 tidak lagi lolos sampai halaman Pengaturan
+    /// dibuka), dan kunci asing diperingatkan di log, bukan dibuang
+    /// diam-diam. Keduanya non-blocking: config tetap dimuat.
     pub fn parse(text: &str) -> Result<Self, ConfigError> {
-        Ok(toml::from_str(text)?)
+        let mut config: Self = toml::from_str(text)?;
+        let clamped = clamp_fps(config.recording.fps);
+        if clamped != config.recording.fps {
+            crate::logging::log(&format!(
+                "config: recording.fps={} di luar nilai terizinkan 24/30/60, di-clamp ke {clamped}",
+                config.recording.fps
+            ));
+            config.recording.fps = clamped;
+        }
+        if let Some(warning) = unknown_keys_warning(text) {
+            crate::logging::log(&warning);
+        }
+        Ok(config)
     }
 
     /// Simpan config. K1: bila file yang ada di disk RUSAK (gagal parse),
@@ -348,14 +467,20 @@ impl Config {
     /// adalah konfirmasi eksplisit Reset ke Default
     /// (`reset_to_default` / `save_after_explicit_reset`).
     pub fn save(&self, path: &Path) -> Result<(), ConfigError> {
-        if let Ok(existing) = fs::read_to_string(path)
-            && let Err(error) = Self::parse(&existing)
-        {
-            return Err(ConfigError::CorruptExisting {
-                path: path.to_path_buf(),
-                backup_path: backup_config_file(path),
-                error: error.to_string(),
-            });
+        if let Ok(existing) = fs::read_to_string(path) {
+            // RC7 1.4: kunci asing pada berkas lama diperingatkan di
+            // log sebelum save menimpanya (non-blocking, save lanjut);
+            // banner-nya ditampilkan Hub dari unknown_keys_warning.
+            if let Some(warning) = unknown_keys_warning(&existing) {
+                crate::logging::log(&format!("config save {}: {warning}", path.display()));
+            }
+            if let Err(error) = Self::parse(&existing) {
+                return Err(ConfigError::CorruptExisting {
+                    path: path.to_path_buf(),
+                    backup_path: backup_config_file(path),
+                    error: error.to_string(),
+                });
+            }
         }
         self.write_atomic(path)
     }
@@ -381,7 +506,11 @@ impl Config {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let text = toml::to_string_pretty(self)?;
+        // RC7 1.4: fps tidak sah tidak pernah ikut tertulis ke disk,
+        // dari jalur save mana pun.
+        let mut clamped = self.clone();
+        clamped.recording.fps = clamp_fps(clamped.recording.fps);
+        let text = toml::to_string_pretty(&clamped)?;
         let temp = path.with_extension("toml.tmp");
         fs::write(&temp, text)?;
         // rename menimpa tujuan di Windows maupun Unix untuk file biasa;
@@ -1390,6 +1519,59 @@ mod tests {
             Err(HotkeyError::UnknownKey(_))
         ));
         assert_eq!(parse_hotkey("F9").unwrap().vk, 0x78);
+    }
+
+    #[test]
+    fn fps_clamped_to_allowed_values_on_load_and_save() {
+        // RC7 1.4: fps = 999 di-clamp langsung saat load, bukan
+        // menunggu halaman Pengaturan dibuka.
+        assert_eq!(clamp_fps(999), 60);
+        assert_eq!(clamp_fps(0), 24);
+        assert_eq!(clamp_fps(1), 24);
+        assert_eq!(clamp_fps(24), 24);
+        assert_eq!(clamp_fps(30), 30);
+        assert_eq!(clamp_fps(60), 60);
+        assert_eq!(clamp_fps(45), 30, "seri memilih beban lebih rendah");
+        assert_eq!(clamp_fps(59), 60);
+        let parsed = Config::parse("[recording]\nfps = 999\n").unwrap();
+        assert_eq!(parsed.recording.fps, 60);
+        let parsed = Config::parse("[recording]\nfps = 24\n").unwrap();
+        assert_eq!(parsed.recording.fps, 24);
+        // Jalur save pun tidak menulis fps tidak sah ke disk.
+        let path = temp_config_path("fps-clamp");
+        let mut config = Config::default();
+        config.recording.fps = 999;
+        config.save(&path).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("fps = 60"), "{text}");
+        assert_eq!(Config::load(&path).unwrap().recording.fps, 60);
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn unknown_config_keys_warned_not_silently_dropped() {
+        // RC7 1.4: kunci asing terdeteksi (termasuk bersarang) untuk
+        // peringatan log/banner non-blocking; kunci sah tidak ditandai.
+        let text = "language = \"id\"\nkunci_asing = 1\n[recording]\nfps = 30\nfps_maks = 999\n[hotkeys]\nscreenshot_region = \"Ctrl+Shift+S\"\nterbang = \"F9\"\n";
+        assert_eq!(
+            unknown_config_keys(text),
+            vec![
+                "hotkeys.terbang".to_string(),
+                "kunci_asing".to_string(),
+                "recording.fps_maks".to_string(),
+            ]
+        );
+        let warning = unknown_keys_warning(text).unwrap();
+        assert!(warning.contains("kunci_asing"), "{warning}");
+        assert!(warning.contains("recording.fps_maks"), "{warning}");
+        // Config sah + contoh bawaan: tanpa peringatan.
+        assert!(unknown_keys_warning("language = \"en\"\n[recording]\nfps = 60\n").is_none());
+        assert!(unknown_keys_warning(include_str!("../config.example.toml")).is_none());
+        // TOML rusak: bukan urusan peringatan kunci asing (jalur K1).
+        assert!(unknown_config_keys("[recording\nfps =").is_empty());
+        // Kunci asing tidak memblokir load.
+        let parsed = Config::parse(text).unwrap();
+        assert_eq!(parsed.recording.fps, 30);
     }
 
     #[test]

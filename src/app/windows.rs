@@ -663,19 +663,25 @@ fn spawn_update_check(
     std::thread::spawn(move || {
         set_status("Memeriksa pembaruan...".to_string());
         match crate::updater::check_for_update(channel) {
-            Ok(None) => set_status(format!(
+            // RC7 1.2: stable 404 = belum ada rilis stabil, status
+            // tenang (bukan galat), tampil juga pada cek otomatis.
+            Ok(crate::updater::UpdateCheck::NoStableRelease) => {
+                set_status(crate::updater::NO_STABLE_RELEASE_MESSAGE.to_string());
+                crate::logging::log("update check: belum ada rilis stabil (404 releases/latest)");
+            }
+            Ok(crate::updater::UpdateCheck::UpToDate) => set_status(format!(
                 "Sudah versi terbaru ({}, kanal {}).",
                 crate::updater::Version::current(),
                 channel.as_str()
             )),
-            Ok(Some(release)) if !apply => {
+            Ok(crate::updater::UpdateCheck::Available(release)) if !apply => {
                 set_status(format!(
                     "Pembaruan tersedia: {}. Tekan Cek Pembaruan untuk memasang.",
                     release.tag
                 ));
                 crate::logging::log(&format!("update available {}", release.tag));
             }
-            Ok(Some(release)) => {
+            Ok(crate::updater::UpdateCheck::Available(release)) => {
                 set_status(format!(
                     "Mengunduh dan memverifikasi pembaruan {}...",
                     release.tag
@@ -808,10 +814,18 @@ impl HubApp {
         if let Err(error) = apply_run_at_startup(self.config.run_at_startup) {
             crate::logging::log(&format!("Registry Run startup gagal diatur: {error}"));
         }
+        // RC7 1.4: banner non-blocking bila config.toml lama memuat
+        // kunci asing yang akan terhapus oleh save ini (detail di log).
+        let unknown_warning = std::fs::read_to_string(default_config_path())
+            .ok()
+            .and_then(|text| crate::config::unknown_keys_warning(&text));
         let config_result = self.config.save(&default_config_path());
         let prefs_result = save_ui_prefs(&self.prefs);
         self.status = match (config_result, prefs_result) {
-            (Ok(()), Ok(())) => "Pengaturan tersimpan.".to_string(),
+            (Ok(()), Ok(())) => match unknown_warning {
+                Some(warning) => format!("Pengaturan tersimpan. {warning}"),
+                None => "Pengaturan tersimpan.".to_string(),
+            },
             (Err(error), _) => format!("Gagal menyimpan: {error}"),
             (_, Err(error)) => format!("Gagal menyimpan preferensi: {error}"),
         };
@@ -1283,12 +1297,12 @@ impl HubApp {
                     .on_hover_cursor(eframe::egui::CursorIcon::PointingHand)
                     .on_hover_text(tooltip);
             }
-            if !matches!(self.config.recording.fps, 24 | 30) {
-                self.config.recording.fps = 30;
-            }
+            // RC7 1.4: fps sudah di-clamp 24/30/60 saat config load;
+            // UI menawarkan ketiganya (60 tidak lagi dipaksa ke 30).
+            self.config.recording.fps = crate::config::clamp_fps(self.config.recording.fps);
             ui.horizontal(|ui| {
                 ui.label("FPS");
-                for fps in [24u32, 30] {
+                for fps in crate::config::ALLOWED_FPS {
                     ui.radio_value(&mut self.config.recording.fps, fps, format!("{fps}"))
                         .on_hover_cursor(eframe::egui::CursorIcon::PointingHand);
                 }
@@ -1827,6 +1841,10 @@ fn run_hub(initial_view: HubView) -> Result<(), String> {
     if crate::capture::RecordingPreset::parse(&config.recording.preset).is_none() {
         config.recording.preset = "hemat".to_string();
     }
+    // RC7 1.4: bersihkan *.partial.mp4 0 byte sisa sesi sebelumnya
+    // saat startup Hub (tanpa dialog; parsial berisi tetap untuk
+    // pemulihan saat rekaman berikutnya dimulai).
+    let _ = crate::encode::remove_empty_partial_files(&config.resolved_output_directory());
     let prefs = load_ui_prefs();
     // Merged prefs (config primary, legacy fallback) become the config
     // values the Hub shows and the auto-update toggle obeys.

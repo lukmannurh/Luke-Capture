@@ -23,6 +23,11 @@ pub enum UpdateError {
     RateLimited(String),
     /// Respons tidak sesuai harapan (JSON/aset tidak ditemukan).
     Unexpected(String),
+    /// HTTP 404 dari GitHub. Untuk `releases/latest` kanal stable ini
+    /// berarti belum ada rilis stabil (semua masih pre-release) dan
+    /// ditangani tenang oleh `check_for_update`; untuk unduhan aset
+    /// tetap error biasa.
+    NotFound(String),
     /// SHA-256 unduhan tidak cocok; berkas tidak dieksekusi.
     HashMismatch {
         file: String,
@@ -46,6 +51,7 @@ impl std::fmt::Display for UpdateError {
             Self::Unexpected(message) => {
                 write!(f, "Respons pembaruan tidak dikenali: {message}")
             }
+            Self::NotFound(message) => write!(f, "{message}"),
             Self::HashMismatch {
                 file,
                 expected,
@@ -331,9 +337,52 @@ fn releases_url(channel: UpdateChannel) -> String {
     }
 }
 
-/// Cek pembaruan. `Ok(None)` = sudah versi terbaru pada kanal itu.
-pub fn check_for_update(channel: UpdateChannel) -> Result<Option<Release>, UpdateError> {
-    let body = http_get(&releases_url(channel), "application/vnd.github+json")?;
+/// Status tenang kanal stable saat GitHub `releases/latest`
+/// mengembalikan 404 karena seluruh rilis masih pre-release (RC7
+/// Tahap 1, audit 1.2). Ini bukan error koneksi dan tidak boleh
+/// tampil sebagai galat merah di UI / exit non-zero di CLI.
+pub const NO_STABLE_RELEASE_MESSAGE: &str =
+    "Belum ada rilis stabil. Gunakan kanal Pre-release untuk pembaruan RC.";
+
+/// Hasil cek pembaruan yang membedakan "belum ada rilis stabil"
+/// dari "sudah versi terbaru" dan dari error sungguhan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateCheck {
+    /// Sudah versi terbaru pada kanal itu.
+    UpToDate,
+    /// Ada rilis lebih baru pada kanal itu.
+    Available(Release),
+    /// Kanal stable, tetapi belum ada satu pun rilis stabil (404).
+    NoStableRelease,
+}
+
+impl UpdateCheck {
+    /// Pesan status siap tampil untuk `NoStableRelease`, selain itu
+    /// `None` (pemanggil menyusun pesan versi/kanalnya sendiri).
+    pub fn calm_status(&self) -> Option<&'static str> {
+        match self {
+            Self::NoStableRelease => Some(NO_STABLE_RELEASE_MESSAGE),
+            Self::UpToDate | Self::Available(_) => None,
+        }
+    }
+}
+
+/// Petakan error HTTP saat cek pembaruan: 404 HANYA tenang pada
+/// kanal stable (`releases/latest`); 404 kanal pre-release dan
+/// error lain tetap error. Logika murni, diuji unit test.
+fn map_check_error(channel: UpdateChannel, error: UpdateError) -> Result<UpdateCheck, UpdateError> {
+    match (channel, error) {
+        (UpdateChannel::Stable, UpdateError::NotFound(_)) => Ok(UpdateCheck::NoStableRelease),
+        (_, error) => Err(error),
+    }
+}
+
+/// Cek pembaruan pada kanal terpilih.
+pub fn check_for_update(channel: UpdateChannel) -> Result<UpdateCheck, UpdateError> {
+    let body = match http_get(&releases_url(channel), "application/vnd.github+json") {
+        Ok(body) => body,
+        Err(error) => return map_check_error(channel, error),
+    };
     let text = String::from_utf8_lossy(&body);
     let releases = parse_releases(&text);
     if releases.is_empty() {
@@ -341,7 +390,12 @@ pub fn check_for_update(channel: UpdateChannel) -> Result<Option<Release>, Updat
             "daftar rilis GitHub kosong atau tidak terbaca".to_string(),
         ));
     }
-    Ok(select_update(&releases, channel, &Version::current()))
+    Ok(
+        match select_update(&releases, channel, &Version::current()) {
+            Some(release) => UpdateCheck::Available(release),
+            None => UpdateCheck::UpToDate,
+        },
+    )
 }
 
 /// Parse berkas SHA256SUMS (`<hash>  <nama>` per baris).
@@ -744,7 +798,10 @@ fn http_get(url: &str, accept: &str) -> Result<Vec<u8>, UpdateError> {
                 )));
             }
             404 => {
-                return Err(UpdateError::Unexpected(format!(
+                // Dibedakan sebagai NotFound agar check_for_update
+                // dapat menenangkan 404 releases/latest kanal stable;
+                // jalur unduhan aset tetap memperlakukannya error.
+                return Err(UpdateError::NotFound(format!(
                     "HTTP 404 dari {host}: rilis/aset tidak ditemukan"
                 )));
             }
@@ -1278,6 +1335,45 @@ mod tests {
             "release-assets.githubusercontent.com"
         ));
         assert!(!redirect_host_allowed("notgithubusercontent.com"));
+    }
+
+    #[test]
+    fn stable_404_is_calm_no_stable_release_not_error() {
+        // RC7 1.2: releases/latest 404 pada kanal stable (semua rilis
+        // masih pre-release) -> status tenang persis kalimat spesifikasi.
+        let mapped = map_check_error(
+            UpdateChannel::Stable,
+            UpdateError::NotFound(
+                "HTTP 404 dari api.github.com: rilis/aset tidak ditemukan".to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(mapped, UpdateCheck::NoStableRelease);
+        assert_eq!(
+            mapped.calm_status(),
+            Some("Belum ada rilis stabil. Gunakan kanal Pre-release untuk pembaruan RC.")
+        );
+        assert_eq!(
+            NO_STABLE_RELEASE_MESSAGE,
+            "Belum ada rilis stabil. Gunakan kanal Pre-release untuk pembaruan RC."
+        );
+        // 404 kanal pre-release tetap error; error jaringan kanal
+        // stable juga tetap error (tidak ditelan jadi tenang).
+        assert!(matches!(
+            map_check_error(
+                UpdateChannel::PreRelease,
+                UpdateError::NotFound("HTTP 404".to_string())
+            ),
+            Err(UpdateError::NotFound(_))
+        ));
+        assert!(matches!(
+            map_check_error(
+                UpdateChannel::Stable,
+                UpdateError::Network("DNS gagal".to_string())
+            ),
+            Err(UpdateError::Network(_))
+        ));
+        assert_eq!(UpdateCheck::UpToDate.calm_status(), None);
     }
 
     #[test]

@@ -1295,6 +1295,19 @@ pub fn run_encode_test(
     path: &Path,
     scenario: EncodeTestScenario,
 ) -> Result<EncodeTestReport, String> {
+    let result = run_encode_test_inner(path, scenario);
+    if result.is_err() {
+        // RC7 1.4: inisialisasi/encode gagal tidak meninggalkan
+        // output 0 byte; output berisi dipertahankan untuk diagnosis.
+        let _ = super::remove_file_if_empty(path);
+    }
+    result
+}
+
+fn run_encode_test_inner(
+    path: &Path,
+    scenario: EncodeTestScenario,
+) -> Result<EncodeTestReport, String> {
     const WIDTH: u32 = 640;
     const HEIGHT: u32 = 360;
     const FPS: u32 = 30;

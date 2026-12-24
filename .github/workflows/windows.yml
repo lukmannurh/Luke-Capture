@@ -146,6 +146,12 @@ jobs:
           if ($r.Text -match '0x80070057') { throw "check-update masih 0x80070057: $($r.Text)" }
           if ($r.ExitCode -ne 0) { throw "check-update gagal $($r.ExitCode): $($r.Text)" }
           Write-Host "check-update OK tanpa 0x80070057: $($r.Text)"
+          # RC7 Tahap 1 (1.2): kanal stable tanpa rilis stabil = HTTP 404
+          # dari releases/latest; harus status tenang exit 0, bukan error.
+          $r = Invoke-Cli @('--check-update', 'stable') 60
+          if ($r.ExitCode -ne 0) { throw "check-update stable harus exit 0 (pesan tenang), dapat $($r.ExitCode): $($r.Text)" }
+          if ($r.Text -match '0x80070057|gagal|HTTP 404') { throw "check-update stable masih menampilkan error: $($r.Text)" }
+          Write-Host "check-update stable OK (tenang): $($r.Text)"
           # T5: VS_FIXEDFILEINFO terbaca dan sama dengan versi numerik.
           $info = (Get-Item dist/LukeCapture.exe).VersionInfo
           Write-Host "VS_FIXEDFILEINFO FileVersion=$($info.FileVersion) ProductVersion=$($info.ProductVersion) ProductName=$($info.ProductName)"
@@ -419,11 +425,25 @@ jobs:
             if ($services.Count -gt 0) { throw "$Stage membuat Windows Service: $($services.Name)" }
             Write-Host "$Stage OK: tanpa Startup Run / Scheduled Task / Service"
           }
-          Assert-NoBackgroundPersistence 'Setup.exe RC6 (upgrade)'
+          Assert-NoBackgroundPersistence 'Setup.exe (upgrade, install tidak membuat Run)'
+
+          # RC7 Tahap 1 (1.1): dummy Run\LukeCapture (seolah pengguna
+          # mengaktifkan autostart sendiri) WAJIB hilang saat uninstall
+          # Inno lewat [Registry] uninsdeletevalue.
+          $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+          New-ItemProperty -Path $runKey -Name 'LukeCapture' -Value '"C:\dummy\LukeCapture.exe" --tray' -Force | Out-Null
+          $run = Get-ItemProperty $runKey
+          if ($run.PSObject.Properties.Name -notcontains 'LukeCapture') { throw 'Dummy Run LukeCapture gagal ditulis sebelum uji uninstall Inno' }
+          Write-Host "Dummy Run LukeCapture terpasang sebelum uninstall Inno: $($run.LukeCapture)"
 
           $uninstaller = Get-ChildItem $installDir -Filter 'unins*.exe' | Select-Object -First 1
           $process = Start-Process $uninstaller.FullName -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait -PassThru
           if ($process.ExitCode -ne 0) { throw "Silent uninstall gagal: $($process.ExitCode)" }
+          $run = Get-ItemProperty $runKey -ErrorAction SilentlyContinue
+          if ($run -and $run.PSObject.Properties.Name -contains 'LukeCapture') {
+            throw "Run\LukeCapture TERTINGGAL setelah uninstall Inno: $($run.LukeCapture)"
+          }
+          Write-Host 'Run\LukeCapture hilang setelah uninstall Inno (uninsdeletevalue terbukti)'
           Assert-NoBackgroundPersistence 'Setelah uninstall setup.exe'
 
       - name: MSI ProductVersion dan tanpa background persistence (T4, spec 9)
@@ -463,8 +483,20 @@ jobs:
           $services = @(Get-Service -ErrorAction SilentlyContinue | Where-Object { $_.Name -match 'Luke' })
           if ($services.Count -gt 0) { throw 'MSI membuat Windows Service' }
           Write-Host 'MSI OK: tanpa Startup Run / Scheduled Task / Service'
+          # RC7 Tahap 1 (1.1): dummy Run\LukeCapture WAJIB hilang saat
+          # uninstall MSI lewat RemoveRegistryValue removeOnUninstall.
+          $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+          New-ItemProperty -Path $runKey -Name 'LukeCapture' -Value '"C:\dummy\LukeCapture.exe" --tray' -Force | Out-Null
+          $run = Get-ItemProperty $runKey
+          if ($run.PSObject.Properties.Name -notcontains 'LukeCapture') { throw 'Dummy Run LukeCapture gagal ditulis sebelum uji uninstall MSI' }
+          Write-Host "Dummy Run LukeCapture terpasang sebelum uninstall MSI: $($run.LukeCapture)"
           $process = Start-Process msiexec.exe -ArgumentList '/x',"`"$((Resolve-Path $msi).Path)`"",'/qn','/norestart' -Wait -PassThru
           if ($process.ExitCode -ne 0) { throw "MSI silent uninstall gagal: $($process.ExitCode)" }
+          $run = Get-ItemProperty $runKey -ErrorAction SilentlyContinue
+          if ($run -and $run.PSObject.Properties.Name -contains 'LukeCapture') {
+            throw "Run\LukeCapture TERTINGGAL setelah uninstall MSI: $($run.LukeCapture)"
+          }
+          Write-Host 'Run\LukeCapture hilang setelah uninstall MSI (RemoveRegistryValue terbukti)'
 
       - name: Screenshot UI wajib inspeksi visual (spec 9)
         shell: pwsh

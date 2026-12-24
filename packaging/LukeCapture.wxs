@@ -36,6 +36,12 @@
       <Shortcut Id="StartMenuShortcutFile" Name="Luke Capture" Target="[INSTALLFOLDER]LukeCapture.exe" WorkingDirectory="INSTALLFOLDER" />
       <RemoveFolder Id="RemoveAppProgramMenuFolder" On="uninstall" />
       <RegistryValue Root="HKCU" Key="Software\LukeCapture" Name="installed" Type="integer" Value="1" KeyPath="yes" />
+      <!-- RC7 Tahap 1 (audit RC6 1.1): MSI tidak pernah membuat nilai
+           Run\LukeCapture saat install (anti-background), tetapi wajib
+           mencabutnya saat uninstall bila pengguna pernah mengaktifkan
+           "Jalankan saat Windows menyala" sendiri di Pengaturan.
+           Dibuktikan langkah CI "dummy Run -> uninstall MSI". -->
+      <RemoveRegistryValue Root="HKCU" Key="Software\Microsoft\Windows\CurrentVersion\Run" Name="LukeCapture" Action="removeOnUninstall" />
     </Component>
   </Package>
 </Wix>

@@ -12,7 +12,8 @@ use crate::config::{Config, default_config_path};
 use crate::encode::windows::{Mp4Writer, validate_mp4};
 use crate::encode::{
     DropCounterGate, Mp4FinalizeReport, Mp4ValidationError, Nv12FrameCache, PartialFileAction,
-    classify_partial_file, drop_badge_visible, format_record_timer, scale_bgra_nearest_into,
+    classify_partial_file, drop_badge_visible, format_record_timer, remove_file_if_empty,
+    scale_bgra_nearest_into,
 };
 use crate::geometry::Rect;
 use std::path::{Path, PathBuf};
@@ -548,6 +549,8 @@ fn run_record_inner(args: &[String]) -> Result<(), String> {
         let _ = capture.join();
         let _ = audio.join();
         let _ = encoder.join();
+        // RC7 1.4: error inisialisasi tidak meninggalkan parsial 0 byte.
+        let _ = remove_file_if_empty(&partial);
         spawn_mode("--hub");
         return Err(format!("Capture gagal diinisialisasi: {error}"));
     }
@@ -577,6 +580,8 @@ fn run_record_inner(args: &[String]) -> Result<(), String> {
             let _ = capture.join();
             let _ = audio.join();
             let _ = encoder.join();
+            // RC7 1.4: parsial 0 byte dibersihkan; yang berisi tetap.
+            let cleaned_empty = remove_file_if_empty(&partial);
             spawn_mode("--hub");
             let message = state
                 .init_error
@@ -584,10 +589,14 @@ fn run_record_inner(args: &[String]) -> Result<(), String> {
                 .ok()
                 .and_then(|slot| slot.clone())
                 .unwrap_or_else(|| "Encoder MP4 gagal diinisialisasi".to_string());
-            return Err(format!(
-                "{message}\nFile parsial dipertahankan: {}",
-                partial.display()
-            ));
+            return Err(if cleaned_empty {
+                format!("{message}\nFile parsial 0 byte dibersihkan otomatis.")
+            } else {
+                format!(
+                    "{message}\nFile parsial dipertahankan: {}",
+                    partial.display()
+                )
+            });
         }
     }
 
@@ -626,6 +635,20 @@ fn run_record_inner(args: &[String]) -> Result<(), String> {
     let report = match encoder_result {
         Ok(report) => report,
         Err(EncodeFailure::Validation(error)) => {
+            // RC7 1.4: parsial 0 byte sesudah Stop/Error dibersihkan
+            // tanpa dialog pemulihan (tidak ada yang bisa dipulihkan).
+            if remove_file_if_empty(&partial) {
+                crate::logging::log(&format!(
+                    "Validasi MP4 gagal dan file parsial 0 byte dibersihkan: {error}"
+                ));
+                clear_zoom_markers();
+                toast(
+                    "Rekaman gagal",
+                    "File hasil kosong (0 byte) sudah dibersihkan otomatis.",
+                );
+                spawn_mode("--hub");
+                return Ok(());
+            }
             // Validation failed after Finalize: the .partial file stays
             // exactly where it is for recovery; show stage + HRESULT
             // and offer the log instead of a generic failure box.
@@ -639,13 +662,23 @@ fn run_record_inner(args: &[String]) -> Result<(), String> {
             return Ok(());
         }
         Err(EncodeFailure::Message(message)) => {
+            // RC7 1.4: parsial 0 byte dibersihkan; yang berisi tetap.
+            let cleaned_empty = remove_file_if_empty(&partial);
             spawn_mode("--hub");
-            return Err(format!(
-                "{message}\nFile parsial dipertahankan: {}",
-                partial.display()
-            ));
+            return Err(if cleaned_empty {
+                format!("{message}\nFile parsial 0 byte dibersihkan otomatis.")
+            } else {
+                format!(
+                    "{message}\nFile parsial dipertahankan: {}",
+                    partial.display()
+                )
+            });
         }
     };
+    if capture_result.is_err() {
+        // RC7 1.4: jalur error sesudah Stop juga bebas parsial 0 byte.
+        let _ = remove_file_if_empty(&partial);
+    }
     capture_result?;
     crate::logging::log(&format!(
         "record finalized path={} bytes={} duration_hns={} {}x{} audio={} encoder={} frames={} dropped_duplicates={} silence={}",
