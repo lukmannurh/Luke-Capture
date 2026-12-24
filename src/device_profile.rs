@@ -213,24 +213,35 @@ impl DeviceProfile {
         })
     }
 
-    /// Satu baris ringkas untuk Pre-Record & Pengaturan.
+    /// Satu baris ringkas untuk Pre-Record & Pengaturan (ID).
     pub fn summary_line(&self) -> String {
+        self.summary_line_lang("id")
+    }
+
+    /// Varian mengikuti `config.language` (RC7 Tahap 4, master 1.3).
+    pub fn summary_line_lang(&self, language: &str) -> String {
+        let pick = |id: &'static str, en: &'static str| crate::config::pick(language, id, en);
         let preset_label = match self.recommended_preset {
-            "hemat" => "Hemat 720p",
-            "seimbang" => "Seimbang 1080p",
-            _ => "Tajam native",
+            "hemat" => pick("Hemat 720p", "Saver 720p"),
+            "seimbang" => pick("Seimbang 1080p", "Balanced 1080p"),
+            _ => pick("Tajam native", "Sharp native"),
         };
         let encoder = match self.facts.hw_encoder_vendor() {
             Some(vendor) => format!("HW encoder {}", vendor.label()),
-            None => "encoder software".to_string(),
+            None => pick("encoder software", "software encoder").to_string(),
         };
         let refresh = if self.facts.refresh_hz > 0 {
-            format!(", layar {} Hz", self.facts.refresh_hz)
+            format!(
+                ", {} {} Hz",
+                pick("layar", "display"),
+                self.facts.refresh_hz
+            )
         } else {
             String::new()
         };
         format!(
-            "Otomatis: {} — {} {} FPS, {}{}",
+            "{}: {} — {} {} FPS, {}{}",
+            pick("Otomatis", "Automatic"),
             self.class.label(),
             preset_label,
             self.recommended_fps,
@@ -339,6 +350,9 @@ mod windows_detect {
     const ENUM_CURRENT_SETTINGS: u32 = 0xFFFF_FFFF;
 
     #[link(name = "user32")]
+    // SAFETY: deklarasi FFI read-only (EnumDisplaySettingsW/
+    // GlobalMemoryStatusEx/RtlGetVersion); layout struct sesuai
+    // dokumentasi Win32 dan buffer dimiliki pemanggil.
     unsafe extern "system" {
         fn EnumDisplaySettingsW(
             device_name: *const u16,

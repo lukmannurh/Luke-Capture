@@ -1,8 +1,8 @@
 # Luke Capture
 
-## [⬇ Download Luke Capture untuk Windows 10/11 (Installer — Direkomendasikan)](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc6/LukeCapture-v2.0.0-rc6-windows-x64-setup.exe)
+## [⬇ Download Luke Capture untuk Windows 10/11 (Installer — Direkomendasikan)](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc7/LukeCapture-v2.0.0-rc7-windows-x64-setup.exe)
 
-[Versi Portable langsung jalan tanpa install (.exe)](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc6/LukeCapture-v2.0.0-rc6-windows-x64.exe) · [Semua Format Download](https://github.com/lukmannurh/Luke-Capture/releases/tag/v2.0.0-rc6)
+[Versi Portable langsung jalan tanpa install (.exe)](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc7/LukeCapture-v2.0.0-rc7-windows-x64.exe) · [Semua Format Download](https://github.com/lukmannurh/Luke-Capture/releases/tag/v2.0.0-rc7)
 
 ### Cara Install & Pakai (Untuk Pemula)
 1. Klik tombol Download di atas, lalu buka file setup.
@@ -22,7 +22,7 @@ Lokal/offline. Tanpa telemetri. Tanpa Electron/Tauri/WebView2. Tanpa auto-downlo
 
 - Tidak berjalan diam-diam di latar belakang: tombol X menutup Luke Capture sepenuhnya secara default (`close_to_tray = false`). System tray + hotkey global hanya aktif bila toggle "Tetap aktif di system tray" di Pengaturan dinyalakan; "Jalankan saat Windows menyala" juga default mati.
 - Hotkey global dari konfigurasi (default `Ctrl+Shift+S` area, `Ctrl+Shift+F` layar penuh, `Ctrl+Shift+R` mulai/stop rekam, PrintScreen opsional), dengan deteksi konflik di Pengaturan.
-- Bahasa antarmuka Indonesia / English (`language = "id"` / `"en"`).
+- Bahasa antarmuka Indonesia / English menyeluruh (`language = "id"` / `"en"`): Hub, Pengaturan, Pre-Record, Editor Gambar, Video Editor, Overlay, Toolbar Rekam, status pembaruan, dan dialog hasil/error.
 - Screenshot area dengan loupe, dimensi real-time, snap tepi jendela, Esc batal; layar penuh; monitor tertentu; jendela tertentu.
 - Backend capture WGC -> DXGI Desktop Duplication -> GDI BitBlt. Windows 10 LTSC 2019/build lama otomatis turun ke DXGI/GDI.
 - PNG/JPEG/WebP, clipboard, toast, Recent Captures, timer tunda, toggle kursor.
@@ -44,6 +44,7 @@ Mode CLI: `--tray`, `--overlay`, `--fullscreen`, `--monitor N`, `--window N`, `-
 
 - Aplikasi dapat memeriksa pembaruan dari GitHub Releases (kanal `stable`/`pre-release`, dapat dimatikan lewat `check_updates_auto = false`). Unduhan hanya dipasang bila SHA-256-nya cocok dengan `SHA256SUMS` rilis; hash tidak cocok berarti berkas dihapus dan tidak dijalankan.
 - Upgrade installer menimpa versi lama di folder yang sama (satu entri di Apps & features, tanpa UAC). `config.toml` dan hasil capture/rekaman tidak ditimpa.
+- Installer menampilkan halaman lokasi instalasi dan opsi folder media default (`Pictures\Luke Capture` atau folder instalasi `Captures` bila dapat ditulis tanpa Admin). Uninstall tidak menghapus screenshot/rekaman pengguna, termasuk yang disimpan di folder instalasi.
 - Screenshot TIDAK auto-simpan secara default (`auto_save_screenshots = false`): hasil disalin ke clipboard dan/atau dibuka di editor; file hanya ditulis saat Anda klik Simpan / Simpan Sebagai. Dialog Save As punya filter terpisah Gambar PNG / JPEG / WebP dan nama default `LukeCapture_YYYY-MM-DD_HH-mm-ss`.
 - Secara default setiap simpan menampilkan dialog Save As (`always_ask_save_location = true`) yang dibuka di folder terakhir (`last_save_folder`); matikan toggle itu untuk simpan langsung. Folder default adalah folder Pictures Windows (Known Folder, mengikuti pengalihan OneDrive) + `Luke Capture`.
 - Bila `config.toml` rusak, aplikasi membuat cadangan `config.toml.bak`, menampilkan error-nya, dan tidak menimpa pengaturan Anda sebelum Anda memilih Reset ke Default secara eksplisit.
@@ -72,14 +73,14 @@ Tanpa FFmpeg, aplikasi tidak mengklaim lossless trim.
 
 MIT. Lihat `LICENSE`.
 
-## Unduh v2.0.0-rc6
+## Unduh v2.0.0-rc7
 
-- [Standalone portable langsung jalan (.exe)](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc6/LukeCapture-v2.0.0-rc6-windows-x64.exe)
-- [Installer Windows per-user tanpa UAC (setup.exe)](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc6/LukeCapture-v2.0.0-rc6-windows-x64-setup.exe)
-- [Portable lengkap (.zip)](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc6/LukeCapture-v2.0.0-rc6-windows-x64.zip)
-- [Portable hemat (.7z)](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc6/LukeCapture-v2.0.0-rc6-windows-x64.7z)
-- [Portable CLI (.tar.gz)](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc6/LukeCapture-v2.0.0-rc6-windows-x64.tar.gz)
-- [Checksum SHA256SUMS](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc6/SHA256SUMS-v2.0.0-rc6.txt)
+- [Standalone portable langsung jalan (.exe)](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc7/LukeCapture-v2.0.0-rc7-windows-x64.exe)
+- [Installer Windows per-user tanpa UAC (setup.exe)](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc7/LukeCapture-v2.0.0-rc7-windows-x64-setup.exe)
+- [Portable lengkap (.zip)](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc7/LukeCapture-v2.0.0-rc7-windows-x64.zip)
+- [Portable hemat (.7z)](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc7/LukeCapture-v2.0.0-rc7-windows-x64.7z)
+- [Portable CLI (.tar.gz)](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc7/LukeCapture-v2.0.0-rc7-windows-x64.tar.gz)
+- [Checksum SHA256SUMS](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc7/SHA256SUMS-v2.0.0-rc7.txt)
 
 ### Code-signing (jujur)
 

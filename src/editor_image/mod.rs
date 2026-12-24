@@ -843,6 +843,31 @@ impl EditorDocument {
         copy.render(base)
     }
 
+    /// Ada objek Blur/Pixelate? Preview-nya dihitung worker latar
+    /// (master 1.5/S7), bukan di thread UI.
+    pub fn has_censor_objects(&self) -> bool {
+        self.state
+            .objects
+            .iter()
+            .any(|object| matches!(object.shape, Shape::Blur { .. } | Shape::Pixelate { .. }))
+    }
+
+    /// Render hanya objek Blur/Pixelate di atas base (crop/flip/
+    /// rotate/padding sama seperti render penuh). Dipakai worker
+    /// preview latar: UI menggambar objek vektor lain di atasnya,
+    /// jadi tidak ada gambar ganda dan thread UI tidak pernah
+    /// menjalankan blur area besar.
+    pub fn render_censor_only(&self, base: &ImageBuffer) -> Result<ImageBuffer, EditorError> {
+        let mut copy = self.clone();
+        copy.undo_stack.clear();
+        copy.redo_stack.clear();
+        copy.selection = None;
+        copy.state
+            .objects
+            .retain(|object| matches!(object.shape, Shape::Blur { .. } | Shape::Pixelate { .. }));
+        copy.render(base)
+    }
+
     // -- Rendering -----------------------------------------------------------
 
     /// Renders the document over the base image into a new [`ImageBuffer`].
@@ -1326,9 +1351,13 @@ fn blur_region(canvas: &mut Canvas, rect: RectF, radius: u32) {
     }
     // Downscale-blur for big radii: shrink by `factor`, blur there with a
     // small radius, then expand back. Same visual destruction, far less work.
-    let factor = if radius >= 24 {
+    // Downscale juga mengikuti LUAS area (RC7 Tahap 4): blur
+    // radius kecil di area 4K tetap berat di CPU lama, padahal
+    // detail memang dihancurkan. Area >2 MP -> /4, >0,5 MP -> /2.
+    let area = width.saturating_mul(height);
+    let factor = if radius >= 24 || area > 2_000_000 {
         4usize
-    } else if radius >= 12 {
+    } else if radius >= 12 || area > 500_000 {
         2
     } else {
         1
@@ -1602,8 +1631,12 @@ impl CropPreset {
     ];
 
     pub fn label(self) -> &'static str {
+        self.label_lang("id")
+    }
+
+    pub fn label_lang(self, language: &str) -> &'static str {
         match self {
-            Self::Free => "Bebas",
+            Self::Free => crate::config::pick(language, "Bebas", "Free"),
             Self::Square => "1:1",
             Self::Wide16x9 => "16:9",
             Self::Classic4x3 => "4:3",
@@ -1961,21 +1994,26 @@ pub enum EditorTool {
 }
 
 impl EditorTool {
-    /// Indonesian label for tooltips and the contextual sub-bar.
+    /// Label tooltip/sub-bar (ID default; EN via `label_lang`).
     pub fn label(self) -> &'static str {
+        self.label_lang("id")
+    }
+
+    pub fn label_lang(self, language: &str) -> &'static str {
+        let pick = |id: &'static str, en: &'static str| crate::config::pick(language, id, en);
         match self {
-            Self::Select => "Pilih",
-            Self::Crop => "Crop / Potong",
-            Self::Arrow => "Panah",
-            Self::Line => "Garis",
-            Self::Rectangle => "Kotak",
-            Self::Ellipse => "Elips",
-            Self::Pen => "Pena",
-            Self::Highlighter => "Stabilo",
+            Self::Select => pick("Pilih", "Select"),
+            Self::Crop => pick("Crop / Potong", "Crop"),
+            Self::Arrow => pick("Panah", "Arrow"),
+            Self::Line => pick("Garis", "Line"),
+            Self::Rectangle => pick("Kotak", "Rectangle"),
+            Self::Ellipse => pick("Elips", "Ellipse"),
+            Self::Pen => pick("Pena", "Pen"),
+            Self::Highlighter => pick("Stabilo", "Highlighter"),
             Self::Blur => "Blur",
             Self::Pixelate => "Pixelate",
-            Self::Text => "Teks",
-            Self::Number => "Nomor",
+            Self::Text => pick("Teks", "Text"),
+            Self::Number => pick("Nomor", "Number"),
         }
     }
 
@@ -2399,6 +2437,46 @@ mod tests {
         let out = doc.render(&base).unwrap();
         let p = pixel(&out, 8, 8);
         assert!(p.r > 90 && p.r < 170, "blur average, got {p:?}");
+    }
+
+    #[test]
+    fn censor_only_render_and_large_blur_destroy_detail() {
+        // Area besar (1200x900 = 1,08 MP) memicu downscale-blur;
+        // detail checkerboard wajib hancur, dimensi utuh.
+        let (w, h) = (1200u32, 900u32);
+        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let v = if (x + y) % 2 == 0 { 0 } else { 255 };
+                rgba.extend_from_slice(&[v, v, v, 255]);
+            }
+        }
+        let base = ImageBuffer::new(w, h, rgba).unwrap();
+        let mut doc = EditorDocument::new(w, h);
+        assert!(!doc.has_censor_objects());
+        doc.add_object(
+            Shape::Blur {
+                rect: RectF::new(0.0, 0.0, w as f32, h as f32),
+                radius: 6,
+            },
+            Color::BLACK,
+            1.0,
+        );
+        // Objek vektor lain tidak ikut render censor-only.
+        doc.add_object(
+            Shape::Rectangle {
+                rect: RectF::new(10.0, 10.0, 50.0, 50.0),
+                filled: true,
+            },
+            Color::RED,
+            1.0,
+        );
+        assert!(doc.has_censor_objects());
+        let out = doc.render_censor_only(&base).unwrap();
+        assert_eq!((out.width, out.height), (w, h));
+        let p = pixel(&out, 600, 450);
+        assert!(p.r > 90 && p.r < 170, "large blur average, got {p:?}");
+        assert_ne!(pixel(&out, 30, 30), Color::RED);
     }
 
     #[test]

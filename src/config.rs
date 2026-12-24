@@ -747,6 +747,23 @@ impl Language {
     pub fn t(self, key: TextKey) -> &'static str {
         translate(self, key)
     }
+
+    /// Pilih teks ID/EN di titik pakai (RC7 Tahap 4, master 1.3):
+    /// untuk string berformat/kontekstual yang tidak cocok jadi
+    /// kunci `TextKey` tetap. Kedua varian wajib diisi pemanggil,
+    /// jadi tidak ada jalur yang diam-diam tetap Indonesia.
+    pub fn pick(self, id: &'static str, en: &'static str) -> &'static str {
+        match self {
+            Self::En => en,
+            Self::Id => id,
+        }
+    }
+}
+
+/// Varian `pick` untuk pemanggil yang memegang `config.language`
+/// sebagai string ("id"/"en", mis. UiPrefs). Nilai asing = ID.
+pub fn pick(language: &str, id: &'static str, en: &'static str) -> &'static str {
+    Language::parse(language).unwrap_or_default().pick(id, en)
 }
 
 /// Kunci teks layar utama. Tabel ID/EN di `translate` bersifat
@@ -827,6 +844,21 @@ pub enum TextKey {
     AskLocation,
     AutoSaveShort,
     SaveSettings,
+    NoStableRelease,
+    Copied,
+    Ready,
+    Saved,
+    Thickness,
+    Undo,
+    Redo,
+    Close,
+    OpenImage,
+    ChooseFolder,
+    ScreenshotDone,
+    RecordingDone,
+    ExportVideoAs,
+    SaveRecordingAs,
+    SaveScreenshotAs,
 }
 
 impl TextKey {
@@ -904,6 +936,21 @@ impl TextKey {
         Self::AskLocation,
         Self::AutoSaveShort,
         Self::SaveSettings,
+        Self::NoStableRelease,
+        Self::Copied,
+        Self::Ready,
+        Self::Saved,
+        Self::Thickness,
+        Self::Undo,
+        Self::Redo,
+        Self::Close,
+        Self::OpenImage,
+        Self::ChooseFolder,
+        Self::ScreenshotDone,
+        Self::RecordingDone,
+        Self::ExportVideoAs,
+        Self::SaveRecordingAs,
+        Self::SaveScreenshotAs,
     ];
 }
 
@@ -1068,6 +1115,40 @@ pub fn translate(language: Language, key: TextKey) -> &'static str {
         (En, AutoSaveShort) => "Auto-save",
         (Id, SaveSettings) => "Simpan Pengaturan",
         (En, SaveSettings) => "Save Settings",
+        (Id, NoStableRelease) => {
+            "Belum ada rilis stabil. Gunakan kanal Pre-release untuk pembaruan RC."
+        }
+        (En, NoStableRelease) => {
+            "No stable release yet. Use the Pre-release channel for RC updates."
+        }
+        (Id, Copied) => "✓ Tersalin!",
+        (En, Copied) => "✓ Copied!",
+        (Id, Ready) => "Siap",
+        (En, Ready) => "Ready",
+        (Id, Saved) => "Tersimpan",
+        (En, Saved) => "Saved",
+        (Id, Thickness) => "Tebal",
+        (En, Thickness) => "Thickness",
+        (Id, Undo) => "Urungkan",
+        (En, Undo) => "Undo",
+        (Id, Redo) => "Ulangi",
+        (En, Redo) => "Redo",
+        (Id, Close) => "Tutup",
+        (En, Close) => "Close",
+        (Id, OpenImage) => "Buka Gambar",
+        (En, OpenImage) => "Open Image",
+        (Id, ChooseFolder) => "Pilih Folder...",
+        (En, ChooseFolder) => "Choose Folder...",
+        (Id, ScreenshotDone) => "Screenshot Selesai",
+        (En, ScreenshotDone) => "Screenshot Done",
+        (Id, RecordingDone) => "Rekaman Selesai",
+        (En, RecordingDone) => "Recording Done",
+        (Id, ExportVideoAs) => "Export Video Sebagai",
+        (En, ExportVideoAs) => "Export Video As",
+        (Id, SaveRecordingAs) => "Simpan Rekaman Sebagai",
+        (En, SaveRecordingAs) => "Save Recording As",
+        (Id, SaveScreenshotAs) => "Simpan Screenshot Sebagai",
+        (En, SaveScreenshotAs) => "Save Screenshot As",
     }
 }
 
@@ -1630,13 +1711,31 @@ mod tests {
 
     #[test]
     fn translations_id_en_complete_and_nonempty() {
-        assert!(!TextKey::ALL.is_empty());
+        assert!(TextKey::ALL.len() >= 80, "tabel kunci menyusut?");
+        // Tidak ada kunci ganda di ALL (kunci ganda = kunci lain
+        // hilang dari uji kelengkapan tanpa ketahuan).
+        let mut seen = std::collections::HashSet::new();
+        for &key in TextKey::ALL {
+            assert!(seen.insert(format!("{key:?}")), "kunci ganda {key:?}");
+        }
+        // ID dan EN wajib berbeda, kecuali istilah yang memang sama
+        // di kedua bahasa; ini menangkap EN yang lupa diterjemahkan
+        // (disalin dari ID) yang lolos uji non-kosong saja.
+        let same_in_both = ["FPS", "Area", "Audio", "Edit"];
         for &key in TextKey::ALL {
             let id = translate(Language::Id, key);
             let en = translate(Language::En, key);
             assert!(!id.trim().is_empty(), "ID kosong untuk {key:?}");
             assert!(!en.trim().is_empty(), "EN kosong untuk {key:?}");
+            if !same_in_both.contains(&id) {
+                assert_ne!(id, en, "EN sama dengan ID untuk {key:?}: {id:?}");
+            }
         }
+        // pick() mengikuti bahasa, nilai asing jatuh ke ID.
+        assert_eq!(pick("en", "Simpan", "Save"), "Save");
+        assert_eq!(pick("id", "Simpan", "Save"), "Simpan");
+        assert_eq!(pick("xx", "Simpan", "Save"), "Simpan");
+        assert_eq!(Language::En.pick("Tebal", "Thickness"), "Thickness");
         assert_eq!(Language::Id.t(TextKey::CaptureArea), "Ambil Area");
         assert_eq!(Language::En.t(TextKey::CaptureArea), "Capture Area");
         assert_eq!(Language::parse("english"), Some(Language::En));

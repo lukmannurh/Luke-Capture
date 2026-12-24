@@ -6,7 +6,25 @@
 //! lolos verifikasi SHA-256 terhadap aset `SHA256SUMS*` sebelum
 //! dieksekusi; hash tidak cocok = berkas dihapus dan tidak dijalankan.
 
-use crate::config::UpdateChannel;
+use crate::config::{Language, UpdateChannel};
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+
+/// Bahasa pesan error/status pembaruan (RC7 Tahap 4, master 1.3).
+/// Di-set dari `config.language` sebelum cek pembaruan; default ID.
+/// Atomik sederhana: hanya memilih string, tanpa sinkronisasi lain.
+static UI_ENGLISH: AtomicBool = AtomicBool::new(false);
+
+pub fn set_ui_language(language: Language) {
+    UI_ENGLISH.store(language == Language::En, AtomicOrdering::Relaxed);
+}
+
+fn pick(id: &'static str, en: &'static str) -> &'static str {
+    if UI_ENGLISH.load(AtomicOrdering::Relaxed) {
+        en
+    } else {
+        id
+    }
+}
 use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
 
@@ -42,14 +60,29 @@ impl std::fmt::Display for UpdateError {
         match self {
             Self::Network(message) => write!(
                 f,
-                "Tidak dapat menghubungi GitHub untuk cek pembaruan. Periksa koneksi internet lalu coba lagi. ({message})"
+                "{} ({message})",
+                pick(
+                    "Tidak dapat menghubungi GitHub untuk cek pembaruan. Periksa koneksi internet lalu coba lagi.",
+                    "Could not reach GitHub to check for updates. Check your internet connection and try again.",
+                )
             ),
             Self::RateLimited(message) => write!(
                 f,
-                "GitHub membatasi jumlah permintaan (rate limit). Tunggu beberapa menit lalu coba lagi. ({message})"
+                "{} ({message})",
+                pick(
+                    "GitHub membatasi jumlah permintaan (rate limit). Tunggu beberapa menit lalu coba lagi.",
+                    "GitHub is rate-limiting requests. Wait a few minutes and try again.",
+                )
             ),
             Self::Unexpected(message) => {
-                write!(f, "Respons pembaruan tidak dikenali: {message}")
+                write!(
+                    f,
+                    "{}: {message}",
+                    pick(
+                        "Respons pembaruan tidak dikenali",
+                        "Unrecognized update response",
+                    )
+                )
             }
             Self::NotFound(message) => write!(f, "{message}"),
             Self::HashMismatch {
@@ -58,9 +91,26 @@ impl std::fmt::Display for UpdateError {
                 actual,
             } => write!(
                 f,
-                "Verifikasi SHA-256 gagal untuk {file}: diharapkan {expected}, didapat {actual}. Berkas dihapus dan TIDAK dijalankan."
+                "{} {file}: {} {expected}, {} {actual}. {}",
+                pick(
+                    "Verifikasi SHA-256 gagal untuk",
+                    "SHA-256 verification failed for"
+                ),
+                pick("diharapkan", "expected"),
+                pick("didapat", "got"),
+                pick(
+                    "Berkas dihapus dan TIDAK dijalankan.",
+                    "The file was deleted and NOT run.",
+                )
             ),
-            Self::Io(error) => write!(f, "Kesalahan berkas saat pembaruan: {error}"),
+            Self::Io(error) => write!(
+                f,
+                "{}: {error}",
+                pick(
+                    "Kesalahan berkas saat pembaruan",
+                    "File error during update"
+                )
+            ),
         }
     }
 }
@@ -119,8 +169,10 @@ impl Version {
                         return None;
                     }
                     identifiers.push(numeric.trim_start_matches('0').to_string());
-                    if identifiers.last().is_some_and(|last| last.is_empty()) {
-                        *identifiers.last_mut().unwrap() = "0".to_string();
+                    if let Some(last) = identifiers.last_mut()
+                        && last.is_empty()
+                    {
+                        *last = "0".to_string();
                     }
                 }
             }
@@ -134,7 +186,18 @@ impl Version {
     }
 
     pub fn current() -> Self {
-        Self::parse(env!("CARGO_PKG_VERSION")).expect("versi Cargo valid")
+        // Versi Cargo selalu semver; fallback 0.0.0 + log lebih aman
+        // daripada panic di jalur pembaruan (RC7 Tahap 4: tanpa
+        // unwrap/expect produksi).
+        Self::parse(env!("CARGO_PKG_VERSION")).unwrap_or_else(|| {
+            crate::logging::log("versi Cargo tidak terparse; fallback 0.0.0");
+            Self {
+                major: 0,
+                minor: 0,
+                patch: 0,
+                prerelease: Vec::new(),
+            }
+        })
     }
 
     pub fn is_prerelease(&self) -> bool {
@@ -343,6 +406,13 @@ fn releases_url(channel: UpdateChannel) -> String {
 /// tampil sebagai galat merah di UI / exit non-zero di CLI.
 pub const NO_STABLE_RELEASE_MESSAGE: &str =
     "Belum ada rilis stabil. Gunakan kanal Pre-release untuk pembaruan RC.";
+pub const NO_STABLE_RELEASE_MESSAGE_EN: &str =
+    "No stable release yet. Use the Pre-release channel for RC updates.";
+
+/// Pesan 404 kanal stable mengikuti bahasa antarmuka (master 1.3).
+pub fn no_stable_release_message() -> &'static str {
+    pick(NO_STABLE_RELEASE_MESSAGE, NO_STABLE_RELEASE_MESSAGE_EN)
+}
 
 /// Hasil cek pembaruan yang membedakan "belum ada rilis stabil"
 /// dari "sudah versi terbaru" dan dari error sungguhan.

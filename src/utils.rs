@@ -182,6 +182,8 @@ pub fn local_parts(_seconds: u64) -> (i64, u32, u32, u32, u32, u32) {
             second: u16,
             milliseconds: u16,
         }
+        // SAFETY: deklarasi FFI Win32; pemanggil menjaga buffer
+        // tetap hidup selama panggilan sinkron.
         unsafe extern "system" {
             fn GetLocalTime(time: *mut SystemTime);
         }

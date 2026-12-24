@@ -3,7 +3,7 @@ use super::windows::{
     capture_gdi_cursor, centered_column, clear_zoom_markers, copy_text_to_clipboard, dpi_scale,
     hub_button, hub_button_state, last_save_dir_or, list_monitors, load_ui_prefs,
     move_file_with_fallback, read_zoom_markers, run_countdown, save_as_dialog, scaled, segoe_font,
-    spawn_mode, spawn_mode_args_list, toast, unix_ms_now, virtual_screen_rect,
+    spawn_mode, spawn_mode_args_list, toast, tr, ui_language, unix_ms_now, virtual_screen_rect,
 };
 use crate::audio::windows::WasapiCapture;
 use crate::audio::{SourceSettings, f32_slice_to_i16, mix_system_and_microphone};
@@ -879,19 +879,27 @@ fn write_sidecar(video_path: &Path, telemetry: &crate::telemetry::Telemetry) {
 /// kept for recovery, and Buka Log opens the exact log file.
 fn record_validation_failure_dialog(partial: &Path, error: &Mp4ValidationError) {
     let body = format!(
-        "Rekaman gagal divalidasi.\n\n{error}\n\nFile parsial tetap disimpan untuk pemulihan:\n{}\n\nLog: {}",
+        "{}\n\n{error}\n\n{}:\n{}\n\nLog: {}",
+        tr(
+            "Rekaman gagal divalidasi.",
+            "The recording failed validation."
+        ),
+        tr(
+            "File parsial tetap disimpan untuk pemulihan",
+            "The partial file is kept for recovery",
+        ),
         partial.display(),
         crate::logging::log_path().display()
     );
     loop {
         match action_dialog(
-            "Rekaman Gagal Divalidasi",
+            tr("Rekaman Gagal Divalidasi", "Recording Validation Failed"),
             &body,
             &[
-                "Cek Validitas MP4",
-                "Buka Log",
-                "Buka Folder",
-                "Kembali ke Hub",
+                tr("Cek Validitas MP4", "Check MP4 Validity"),
+                tr("Buka Log", "Open Log"),
+                tr("Buka Folder", "Open Folder"),
+                tr("Kembali ke Hub", "Back to Hub"),
             ],
         ) {
             Some(0) => check_mp4_validity_dialog(partial),
@@ -902,7 +910,10 @@ fn record_validation_failure_dialog(partial: &Path, error: &Mp4ValidationError) 
                     .spawn()
                 {
                     crate::logging::log(&format!("Log gagal dibuka: {error}"));
-                    toast("Luke Capture", "Gagal membuka log.");
+                    toast(
+                        "Luke Capture",
+                        tr("Gagal membuka log.", "Failed to open the log."),
+                    );
                 }
             }
             Some(2) => {
@@ -934,21 +945,28 @@ fn review_recording(
 ) {
     let validation = &report.validation;
     let summary = format!(
-        "Validasi Source Reader: OK\nDurasi {:.1} detik, {}x{}, {:.1} MB, audio {}, encoder {}.\nFrame video {}, duplikat dibuang {}, silence {}.",
+        "{}: OK\n{} {:.1} {}, {}x{}, {:.1} MB, audio {}, encoder {}.\n{} {}, {} {}, silence {}.",
+        tr("Validasi Source Reader", "Source Reader validation"),
+        tr("Durasi", "Duration"),
         validation.duration_seconds(),
+        tr("detik", "seconds"),
         validation.video_width,
         validation.video_height,
         validation.file_bytes as f64 / 1_000_000.0,
         if validation.has_audio {
             match (validation.audio_sample_rate, validation.audio_channels) {
-                (Some(rate), Some(channels)) => format!("AAC {rate} Hz {channels} kanal"),
-                _ => "ada".to_string(),
+                (Some(rate), Some(channels)) => {
+                    format!("AAC {rate} Hz {channels} {}", tr("kanal", "channels"))
+                }
+                _ => tr("ada", "present").to_string(),
             }
         } else {
-            "tidak ada".to_string()
+            tr("tidak ada", "none").to_string()
         },
         report.encoder_mode.name(),
+        tr("Frame video", "Video frames"),
         report.video_frames_written,
+        tr("duplikat dibuang", "duplicates dropped"),
         report.dropped_duplicate_video_frames,
         report.silence_frames_written,
     );
@@ -984,7 +1002,10 @@ fn review_recording(
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Glow,
         viewport: eframe::egui::ViewportBuilder::default()
-            .with_title("Luke Capture - Review Rekaman")
+            .with_title(tr(
+                "Luke Capture - Review Rekaman",
+                "Luke Capture - Recording Review",
+            ))
             .with_inner_size([640.0, 640.0])
             .with_min_inner_size([520.0, 480.0])
             .with_maximize_button(true)
@@ -1032,7 +1053,11 @@ impl ReviewApp {
     fn save_to(&mut self, chosen: PathBuf) {
         let source = self.current_path().to_path_buf();
         if chosen == source {
-            self.status = "Rekaman sudah berada di lokasi itu.".to_string();
+            self.status = tr(
+                "Rekaman sudah berada di lokasi itu.",
+                "The recording is already at that location.",
+            )
+            .to_string();
             return;
         }
         let old_sidecar = sidecar_path(&source);
@@ -1044,14 +1069,22 @@ impl ReviewApp {
                     write_sidecar(&chosen, &self.telemetry);
                 }
                 self.saved_path = Some(chosen.clone());
-                self.status = format!("Tersimpan: {}", chosen.display());
-                toast("Rekaman tersimpan", &chosen.display().to_string());
+                self.status = format!("{}: {}", tr("Tersimpan", "Saved"), chosen.display());
+                toast(
+                    tr("Rekaman tersimpan", "Recording saved"),
+                    &chosen.display().to_string(),
+                );
             }
             Err(error) => {
                 crate::logging::log(&format!("Review simpan gagal: {error}"));
                 self.status = format!(
-                    "Gagal menyimpan ke {}: {error}\nRekaman masih aman di temp Review.",
-                    chosen.display()
+                    "{} {}: {error}\n{}",
+                    tr("Gagal menyimpan ke", "Failed to save to"),
+                    chosen.display(),
+                    tr(
+                        "Rekaman masih aman di temp Review.",
+                        "The recording is still safe in Review temp.",
+                    )
                 );
             }
         }
@@ -1067,7 +1100,7 @@ impl ReviewApp {
             .to_string();
         let initial = last_save_dir_or(&self.output_dir);
         match save_as_dialog(
-            "Simpan Rekaman Sebagai",
+            tr("Simpan Rekaman Sebagai", "Save Recording As"),
             &initial,
             &default_name,
             "Video MP4 (*.mp4)",
@@ -1079,10 +1112,20 @@ impl ReviewApp {
             // menyimpan ke lokasi default.
             None => {
                 self.status = if self.saved_path.is_some() {
-                    format!("Simpan dibatalkan. File tetap di {}", current.display())
+                    format!(
+                        "{} {}",
+                        tr(
+                            "Simpan dibatalkan. File tetap di",
+                            "Save cancelled. The file stays at"
+                        ),
+                        current.display()
+                    )
                 } else {
-                    "Simpan dibatalkan. Rekaman masih di temp Review, belum disimpan permanen."
-                        .to_string()
+                    tr(
+                        "Simpan dibatalkan. Rekaman masih di temp Review, belum disimpan permanen.",
+                        "Save cancelled. The recording is still in Review temp, not saved permanently.",
+                    )
+                    .to_string()
                 };
             }
         }
@@ -1108,15 +1151,24 @@ impl ReviewApp {
 
     fn discard(&mut self) {
         if self.saved_path.is_some() {
-            self.status =
-                "Rekaman sudah tersimpan permanen; Buang hanya untuk temp Review.".to_string();
+            self.status = tr(
+                "Rekaman sudah tersimpan permanen; Buang hanya untuk temp Review.",
+                "The recording is already saved permanently; Discard is only for Review temp.",
+            )
+            .to_string();
             return;
         }
         match std::fs::remove_file(&self.temp_path) {
-            Ok(()) => toast("Luke Capture", "Rekaman dibuang"),
+            Ok(()) => toast("Luke Capture", tr("Rekaman dibuang", "Recording discarded")),
             Err(error) => {
                 crate::logging::log(&format!("Review buang gagal: {error}"));
-                toast("Luke Capture", "Gagal membuang rekaman temp.");
+                toast(
+                    "Luke Capture",
+                    tr(
+                        "Gagal membuang rekaman temp.",
+                        "Failed to discard the temp recording.",
+                    ),
+                );
             }
         }
         let _ = remove_empty_review_files(&crate::paths::review_temp_dir());
@@ -1133,8 +1185,12 @@ impl ReviewApp {
                 self.temp_path.display()
             ));
             toast(
-                "Rekaman belum disimpan",
-                &format!("Tetap di temp Review: {}", self.temp_path.display()),
+                tr("Rekaman belum disimpan", "Recording not saved"),
+                &format!(
+                    "{}: {}",
+                    tr("Tetap di temp Review", "Kept in Review temp"),
+                    self.temp_path.display()
+                ),
             );
         }
         let _ = remove_empty_review_files(&crate::paths::review_temp_dir());
@@ -1155,7 +1211,16 @@ impl ReviewApp {
             Err(error) => {
                 crate::logging::log(&format!("Review putar gagal {}: {error}", path.display()));
                 self.play_error = Some(format!(
-                    "Pemutar default Windows gagal membuka file (\"Server execution failed\" dapat terjadi di Windows 10 LTSC debloat dan tidak selalu berarti file rusak).\nSeret file ke browser Brave / VLC untuk memutarnya.\n{error}\nPath lengkap:\n{}",
+                    "{}\n{}\n{error}\n{}:\n{}",
+                    tr(
+                        "Pemutar default Windows gagal membuka file (\"Server execution failed\" dapat terjadi di Windows 10 LTSC debloat dan tidak selalu berarti file rusak).",
+                        "The default Windows player failed to open the file (\"Server execution failed\" can happen on debloated Windows 10 LTSC and does not always mean the file is damaged).",
+                    ),
+                    tr(
+                        "Seret file ke browser Brave / VLC untuk memutarnya.",
+                        "Drag the file into the Brave browser / VLC to play it.",
+                    ),
+                    tr("Path lengkap", "Full path"),
                     path.display()
                 ));
             }
@@ -1193,7 +1258,7 @@ impl eframe::App for ReviewApp {
             // Maximize/fullscreen: konten terpusat max-width,
             // tombol tidak melar (master 3.1).
             centered_column(ui, 760.0, |ui| {
-                ui.heading("Review Rekaman");
+                ui.heading(tr("Review Rekaman", "Recording Review"));
                 ui.label(&self.summary);
                 ui.add_space(6.0);
                 if self.texture.is_none()
@@ -1221,14 +1286,21 @@ impl eframe::App for ReviewApp {
                         ),
                     ));
                 } else {
-                    ui.label("Thumbnail frame pertama tidak tersedia; validasi Source Reader di atas tetap berlaku.");
+                    ui.label(tr(
+                        "Thumbnail frame pertama tidak tersedia; validasi Source Reader di atas tetap berlaku.",
+                        "First-frame thumbnail unavailable; the Source Reader validation above still applies.",
+                    ));
                 }
                 ui.add_space(6.0);
                 if let Some(saved) = &self.saved_path {
-                    ui.label(format!("Tersimpan: {}", saved.display()));
+                    ui.label(format!("{}: {}", tr("Tersimpan", "Saved"), saved.display()));
                 } else {
                     ui.label(format!(
-                        "Belum disimpan permanen (temp Review): {}",
+                        "{}: {}",
+                        tr(
+                            "Belum disimpan permanen (temp Review)",
+                            "Not saved permanently yet (Review temp)",
+                        ),
                         self.temp_path.display()
                     ));
                 }
@@ -1245,10 +1317,10 @@ impl eframe::App for ReviewApp {
                 // tersalin (master 3.3).
                 ui.horizontal_wrapped(|ui| {
                     let size = eframe::egui::vec2(168.0, 42.0);
-                    if hub_button(ui, dark, "Putar", "Putar rekaman", size, 0).clicked() {
+                    if hub_button(ui, dark, tr("Putar", "Play"), tr("Putar rekaman", "Play the recording"), size, 0).clicked() {
                         self.play();
                     }
-                    if hub_button(ui, dark, "Edit / Trim Video", "Buka editor video", size, 0)
+                    if hub_button(ui, dark, "Edit / Trim Video", tr("Buka editor video", "Open the video editor"), size, 0)
                         .clicked()
                     {
                         self.edit_trim();
@@ -1257,8 +1329,8 @@ impl eframe::App for ReviewApp {
                         ui,
                         dark,
                         None,
-                        "Simpan",
-                        "Simpan rekaman permanen",
+                        tr("Simpan", "Save"),
+                        tr("Simpan rekaman permanen", "Save the recording permanently"),
                         size,
                         1,
                         !saved,
@@ -1270,8 +1342,8 @@ impl eframe::App for ReviewApp {
                     if hub_button(
                         ui,
                         dark,
-                        "Simpan Sebagai...",
-                        "Pilih lokasi simpan",
+                        tr("Simpan Sebagai...", "Save As..."),
+                        tr("Pilih lokasi simpan", "Choose where to save"),
                         size,
                         0,
                     )
@@ -1284,8 +1356,9 @@ impl eframe::App for ReviewApp {
                         ui,
                         dark,
                         Some(HubIcon::Copy),
-                        self.copied.label(now_ms, "Salin Path"),
-                        "Salin path file ke clipboard",
+                        self.copied
+                            .label_lang(now_ms, tr("Salin Path", "Copy Path"), ui_language()),
+                        tr("Salin path file ke clipboard", "Copy the file path to the clipboard"),
                         size,
                         if copied_active { 3 } else { 0 },
                         true,
@@ -1296,11 +1369,11 @@ impl eframe::App for ReviewApp {
                         match copy_text_to_clipboard(&path) {
                             Ok(()) => {
                                 self.copied.trigger(now_ms);
-                                self.status = "✓ Path tersalin ke clipboard.".to_string();
+                                self.status = tr("✓ Path tersalin ke clipboard.", "✓ Path copied to clipboard.").to_string();
                             }
                             Err(error) => {
                                 self.copied.clear();
-                                self.status = format!("Gagal menyalin path: {error}");
+                                self.status = format!("{}: {error}", tr("Gagal menyalin path", "Failed to copy the path"));
                             }
                         }
                     }
@@ -1308,8 +1381,8 @@ impl eframe::App for ReviewApp {
                         ui,
                         dark,
                         None,
-                        "Buang",
-                        "Buang rekaman temp",
+                        tr("Buang", "Discard"),
+                        tr("Buang rekaman temp", "Discard the temp recording"),
                         size,
                         2,
                         !saved,
@@ -1318,7 +1391,7 @@ impl eframe::App for ReviewApp {
                     {
                         self.discard();
                     }
-                    if hub_button(ui, dark, "Kembali ke Hub", "Kembali ke Menu Utama", size, 0)
+                    if hub_button(ui, dark, tr("Kembali ke Hub", "Back to Hub"), tr("Kembali ke Menu Utama", "Back to Main Menu"), size, 0)
                         .clicked()
                     {
                         self.back_to_hub();
@@ -1346,39 +1419,46 @@ fn review_fallback_dialog(
     let mut saved = false;
     loop {
         let body = format!(
-            "{}\n\nValidasi Source Reader: OK\nDurasi {:.1} detik, {}x{}, {:.1} MB, audio {}, encoder {}.",
+            "{}\n\n{}: OK\n{} {:.1} {}, {}x{}, {:.1} MB, audio {}, encoder {}.",
             if saved {
-                format!("Tersimpan:\n{}", current.display())
+                format!("{}:\n{}", tr("Tersimpan", "Saved"), current.display())
             } else {
                 format!(
-                    "Belum disimpan permanen (temp Review):\n{}",
+                    "{}:\n{}",
+                    tr(
+                        "Belum disimpan permanen (temp Review)",
+                        "Not saved permanently yet (Review temp)",
+                    ),
                     current.display()
                 )
             },
+            tr("Validasi Source Reader", "Source Reader validation"),
+            tr("Durasi", "Duration"),
             validation.duration_seconds(),
+            tr("detik", "seconds"),
             validation.video_width,
             validation.video_height,
             validation.file_bytes as f64 / 1_000_000.0,
             if validation.has_audio {
-                "ada"
+                tr("ada", "present")
             } else {
-                "tidak ada"
+                tr("tidak ada", "none")
             },
             report.encoder_mode.name(),
         );
         // Salin Path (indeks 4) di dalam dialog: hijau
         // "✓ Tersalin!" + toast, dialog tetap terbuka (master 3.3).
         match action_dialog_with_copy(
-            "Review Rekaman",
+            tr("Review Rekaman", "Recording Review"),
             &body,
             &[
-                "Putar",
+                tr("Putar", "Play"),
                 "Edit / Trim Video",
-                "Simpan",
-                "Simpan Sebagai...",
-                "Salin Path",
-                "Buang",
-                "Kembali ke Hub",
+                tr("Simpan", "Save"),
+                tr("Simpan Sebagai...", "Save As..."),
+                tr("Salin Path", "Copy Path"),
+                tr("Buang", "Discard"),
+                tr("Kembali ke Hub", "Back to Hub"),
             ],
             4,
             ActionCopy::Text(current.display().to_string()),
@@ -1406,7 +1486,7 @@ fn review_fallback_dialog(
                     let initial =
                         last_save_dir_or(current.parent().unwrap_or_else(|| Path::new(".")));
                     save_as_dialog(
-                        "Simpan Rekaman Sebagai",
+                        tr("Simpan Rekaman Sebagai", "Save Recording As"),
                         &initial,
                         &default_name,
                         "Video MP4 (*.mp4)",
@@ -1433,28 +1513,42 @@ fn review_fallback_dialog(
                             write_sidecar(&chosen, telemetry);
                             current = chosen;
                             saved = true;
-                            toast("Rekaman tersimpan", &current.display().to_string());
+                            toast(
+                                tr("Rekaman tersimpan", "Recording saved"),
+                                &current.display().to_string(),
+                            );
                         }
                         Err(error) => {
                             crate::logging::log(&format!("Review simpan gagal: {error}"));
-                            toast("Luke Capture", "Gagal menyimpan rekaman.");
+                            toast(
+                                "Luke Capture",
+                                tr("Gagal menyimpan rekaman.", "Failed to save the recording."),
+                            );
                         }
                     }
                 }
             }
             Some(4) => match copy_text_to_clipboard(&current.display().to_string()) {
-                Ok(()) => toast("Luke Capture", "Path tersalin ke clipboard."),
+                Ok(()) => toast(
+                    "Luke Capture",
+                    tr("Path tersalin ke clipboard.", "Path copied to clipboard."),
+                ),
                 Err(error) => toast("Luke Capture", &error),
             },
             Some(5) => {
                 if saved {
                     toast(
                         "Luke Capture",
-                        "Rekaman sudah tersimpan permanen; Buang hanya untuk temp Review.",
+                        tr(
+                            "Rekaman sudah tersimpan permanen; Buang hanya untuk temp Review.",
+                            "The recording is already saved permanently; Discard is only for Review temp.",
+                        ),
                     );
                 } else {
                     match std::fs::remove_file(&current) {
-                        Ok(()) => toast("Luke Capture", "Rekaman dibuang"),
+                        Ok(()) => {
+                            toast("Luke Capture", tr("Rekaman dibuang", "Recording discarded"))
+                        }
                         Err(error) => {
                             crate::logging::log(&format!("Review buang gagal: {error}"));
                         }
@@ -1467,8 +1561,12 @@ fn review_fallback_dialog(
             _ => {
                 if !saved {
                     toast(
-                        "Rekaman belum disimpan",
-                        &format!("Tetap di temp Review: {}", current.display()),
+                        tr("Rekaman belum disimpan", "Recording not saved"),
+                        &format!(
+                            "{}: {}",
+                            tr("Tetap di temp Review", "Kept in Review temp"),
+                            current.display()
+                        ),
                     );
                 }
                 let _ = remove_empty_review_files(&crate::paths::review_temp_dir());
@@ -1516,14 +1614,26 @@ fn play_video_or_help(path: &Path) {
     };
     crate::logging::log(&format!("Video gagal diputar {}: {error}", path.display()));
     let body = format!(
-        "Pemutar default Windows gagal membuka file. Ini dapat terjadi pada pemutar Windows 10 LTSC yang di-debloat (\"Server execution failed\") dan tidak selalu berarti file rusak.\n\nCoba seret file ke browser Brave / VLC, atau klik Cek Validitas MP4 untuk memeriksa file langsung.\n\nFile:\n{}\n\n{error}",
+        "{}\n\n{}\n\nFile:\n{}\n\n{error}",
+        tr(
+            "Pemutar default Windows gagal membuka file. Ini dapat terjadi pada pemutar Windows 10 LTSC yang di-debloat (\"Server execution failed\") dan tidak selalu berarti file rusak.",
+            "The default Windows player failed to open the file. This can happen with a debloated Windows 10 LTSC player (\"Server execution failed\") and does not always mean the file is damaged.",
+        ),
+        tr(
+            "Coba seret file ke browser Brave / VLC, atau klik Cek Validitas MP4 untuk memeriksa file langsung.",
+            "Try dragging the file into the Brave browser / VLC, or click Check MP4 Validity to inspect the file directly.",
+        ),
         path.display()
     );
     loop {
         match action_dialog(
-            "Pemutar Default Gagal",
+            tr("Pemutar Default Gagal", "Default Player Failed"),
             &body,
-            &["Cek Validitas MP4", "Buka Folder", "Tutup"],
+            &[
+                tr("Cek Validitas MP4", "Check MP4 Validity"),
+                tr("Buka Folder", "Open Folder"),
+                tr("Tutup", "Close"),
+            ],
         ) {
             Some(0) => check_mp4_validity_dialog(path),
             Some(1) => {
@@ -1548,19 +1658,29 @@ fn check_mp4_validity_dialog(path: &Path) {
     match validate_mp4(path) {
         Ok(validation) => {
             let body = format!(
-                "File MP4 valid dan frame pertama berhasil di-decode.\n\n{}\n\nDurasi {:.1} detik, {}x{}, {:.1} MB, audio {}.",
+                "{}\n\n{}\n\n{} {:.1} {}, {}x{}, {:.1} MB, audio {}.",
+                tr(
+                    "File MP4 valid dan frame pertama berhasil di-decode.",
+                    "The MP4 file is valid and the first frame decoded successfully.",
+                ),
                 path.display(),
+                tr("Durasi", "Duration"),
                 validation.duration_seconds(),
+                tr("detik", "seconds"),
                 validation.video_width,
                 validation.video_height,
                 validation.file_bytes as f64 / 1_000_000.0,
                 if validation.has_audio {
-                    "ada"
+                    tr("ada", "present")
                 } else {
-                    "tidak ada"
+                    tr("tidak ada", "none")
                 }
             );
-            let _ = action_dialog("Cek Validitas MP4", &body, &["Tutup"]);
+            let _ = action_dialog(
+                tr("Cek Validitas MP4", "Check MP4 Validity"),
+                &body,
+                &[tr("Tutup", "Close")],
+            );
         }
         Err(error) => {
             crate::logging::log(&format!(
@@ -1568,10 +1688,18 @@ fn check_mp4_validity_dialog(path: &Path) {
                 path.display()
             ));
             let body = format!(
-                "File MP4 tidak lolos pemeriksaan Source Reader.\n\n{}\n\n{error}",
+                "{}\n\n{}\n\n{error}",
+                tr(
+                    "File MP4 tidak lolos pemeriksaan Source Reader.",
+                    "The MP4 file did not pass the Source Reader check.",
+                ),
                 path.display()
             );
-            let _ = action_dialog("Cek Validitas MP4", &body, &["Tutup"]);
+            let _ = action_dialog(
+                tr("Cek Validitas MP4", "Check MP4 Validity"),
+                &body,
+                &[tr("Tutup", "Close")],
+            );
         }
     }
 }
@@ -1623,16 +1751,25 @@ fn recover_partial_files(config: &Config) {
         .collect::<Vec<_>>()
         .join("\n");
     let body = format!(
-        "Ditemukan {} rekaman parsial dari sesi sebelumnya:\n\n{listing}\n\nMP4 parsial Media Foundation tidak selalu dapat dibuka semua player tanpa FFmpeg. Hapus semua, lanjut rekam dan abaikan sementara, atau pulihkan menjadi .recovered.mp4.",
-        prompt.len()
+        "{} {} {}:\n\n{listing}\n\n{}",
+        tr("Ditemukan", "Found"),
+        prompt.len(),
+        tr(
+            "rekaman parsial dari sesi sebelumnya",
+            "partial recording(s) from a previous session",
+        ),
+        tr(
+            "MP4 parsial Media Foundation tidak selalu dapat dibuka semua player tanpa FFmpeg. Hapus semua, lanjut rekam dan abaikan sementara, atau pulihkan menjadi .recovered.mp4.",
+            "Media Foundation partial MP4s cannot always be opened by every player without FFmpeg. Delete all, continue recording and ignore for now, or recover as .recovered.mp4.",
+        )
     );
     match action_dialog(
-        "Pemulihan Rekaman Parsial",
+        tr("Pemulihan Rekaman Parsial", "Partial Recording Recovery"),
         &body,
         &[
-            "Hapus Semua Parsial",
-            "Lanjut Rekam",
-            "Pulihkan Jadi .recovered.mp4",
+            tr("Hapus Semua Parsial", "Delete All Partials"),
+            tr("Lanjut Rekam", "Continue Recording"),
+            tr("Pulihkan Jadi .recovered.mp4", "Recover as .recovered.mp4"),
         ],
     ) {
         Some(0) => {
@@ -1648,7 +1785,10 @@ fn recover_partial_files(config: &Config) {
                     )),
                 }
             }
-            toast("Luke Capture", "Semua file parsial dihapus.");
+            toast(
+                "Luke Capture",
+                tr("Semua file parsial dihapus.", "All partial files deleted."),
+            );
         }
         Some(2) => {
             for (path, _) in &prompt {
@@ -1806,6 +1946,9 @@ fn toolbar_button_at(x: i32, y: i32, scale: f32) -> Option<ToolbarButton> {
     toolbar_button_index_at(x, y, scale).map(|index| TOOLBAR_BUTTONS[index].0)
 }
 
+// SAFETY: window proc toolbar rekam; state bersama lewat
+// Arc<RecordState> atomik (TOOLBAR_STATE), sisanya thread_local/
+// atomik. Handle GDI dibuat dan dihapus dalam paint yang sama.
 unsafe extern "system" fn toolbar_proc(
     hwnd: HWND,
     message: u32,
@@ -1987,7 +2130,9 @@ fn paint_toolbar(hwnd: HWND) {
             let _ = DeleteObject(pen.into());
         }
         let _ = SetTextColor(hdc, COLORREF(0x0026_26DC));
-        let rec_label: Vec<u16> = if paused { "JEDA" } else { "REC" }.encode_utf16().collect();
+        let rec_label: Vec<u16> = if paused { tr("JEDA", "PAUSED") } else { "REC" }
+            .encode_utf16()
+            .collect();
         let _ = TextOutW(hdc, s(58), s(18), &rec_label);
 
         // Tabular monospace timer.
@@ -2011,15 +2156,27 @@ fn paint_toolbar(hwnd: HWND) {
                 bottom: s(TOOLBAR_HEIGHT - 8),
             };
             let (label, active): (String, Option<bool>) = match button {
-                ToolbarButton::Pause => (if paused { "Lanjut" } else { "Jeda" }.to_string(), None),
-                ToolbarButton::Stop => ("Berhenti".to_string(), None),
-                ToolbarButton::Discard => ("Buang".to_string(), None),
+                ToolbarButton::Pause => (
+                    if paused {
+                        tr("Lanjut", "Resume")
+                    } else {
+                        tr("Jeda", "Pause")
+                    }
+                    .to_string(),
+                    None,
+                ),
+                ToolbarButton::Stop => (tr("Berhenti", "Stop").to_string(), None),
+                ToolbarButton::Discard => (tr("Buang", "Discard").to_string(), None),
                 ToolbarButton::Microphone => (
                     format!("Mic {}", if mic_on { "ON" } else { "OFF" }),
                     Some(mic_on),
                 ),
                 ToolbarButton::SystemAudio => (
-                    format!("Suara {}", if system_on { "ON" } else { "OFF" }),
+                    format!(
+                        "{} {}",
+                        tr("Suara", "Audio"),
+                        if system_on { "ON" } else { "OFF" }
+                    ),
                     Some(system_on),
                 ),
                 ToolbarButton::Zoom => ("Zoom".to_string(), None),

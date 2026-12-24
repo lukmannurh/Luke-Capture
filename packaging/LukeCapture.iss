@@ -35,7 +35,11 @@ DefaultGroupName=Luke Capture
 UsePreviousAppDir=yes
 UsePreviousGroup=yes
 UsePreviousTasks=yes
-DisableDirPage=auto
+; RC7 Tahap 4 (master 3.7): halaman lokasi instalasi SELALU
+; tampil pada instalasi baru; pada upgrade UsePreviousAppDir
+; mengisi folder lama sebagai pilihan awal (tanpa uninstall
+; manual), pengguna tetap bebas mengubahnya.
+DisableDirPage=no
 DisableProgramGroupPage=yes
 LicenseFile={#SourceDir}\LICENSE
 OutputDir={#OutputDir}
@@ -88,6 +92,10 @@ Source: "{#SourceDir}\SHA256SUMS.txt"; DestDir: "{app}"; Flags: ignoreversion
 ; config.toml pengguna dan hasil capture/rekaman TIDAK PERNAH terdaftar
 ; di sini, jadi upgrade/reinstall tidak menimpa atau menghapusnya.
 ; Folder hasil pengguna juga tidak disentuh uninstaller.
+; WAJIB (master 3.7): TIDAK ada [UninstallDelete] untuk media —
+; uninstall hanya mencabut berkas yang dipasang installer, jadi
+; screenshot/rekaman di {app} atau {app}\Captures tetap aman.
+; Dibuktikan langkah CI "media aman saat uninstall".
 
 [Icons]
 Name: "{userprograms}\Luke Capture\Luke Capture"; Filename: "{app}\{#AppExeName}"
@@ -110,3 +118,96 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 
 [Messages]
 FinishedLabel=Luke Capture terpasang. Buka dari Start Menu atau ikon Luke Capture di system tray (^). Klik kiri ikon tray membuka Control Hub.
+
+; RC7 Tahap 4 (master 3.7): opsi folder media default di wizard.
+; Default Pictures\Luke Capture (FOLDERID_Pictures via konstanta
+; {userpictures}, mengikuti pengalihan Known Folder/OneDrive);
+; alternatif FolderInstalasi\Captures hanya bila writable tanpa
+; Admin (diuji tulis nyata saat Next). Pilihan ditulis ke
+; config.toml HANYA pada instalasi baru tanpa config.toml —
+; upgrade tidak pernah menimpa output_directory pengguna, dan
+; halaman ini dilewati pada upgrade.
+[Code]
+var
+  MediaPage: TInputOptionWizardPage;
+  { Ditangkap di InitializeSetup SEBELUM installer menulis entri
+    uninstall-nya sendiri; memeriksa registry di ssPostInstall
+    akan selalu terlihat seperti upgrade. }
+  WasUpgradeInstall: Boolean;
+
+function IsUpgradeInstall: Boolean;
+var
+  InstallLocation: String;
+begin
+  Result := RegQueryStringValue(HKCU,
+    'Software\Microsoft\Windows\CurrentVersion\Uninstall\{7F3D2E4A-9B61-4C2D-8E5A-1A2B3C4D5E6F}_is1',
+    'InstallLocation', InstallLocation);
+end;
+
+function InitializeSetup: Boolean;
+begin
+  WasUpgradeInstall := IsUpgradeInstall;
+  Result := True;
+end;
+
+procedure InitializeWizard;
+begin
+  MediaPage := CreateInputOptionPage(wpSelectDir,
+    'Folder media',
+    'Di mana hasil screenshot dan rekaman disimpan secara default?',
+    'Pilihan ini hanya menulis output_directory awal di config.toml dan dapat diubah kapan pun di Pengaturan.',
+    True, False);
+  MediaPage.Add('Pictures\Luke Capture (default, mengikuti folder Pictures Windows)');
+  MediaPage.Add('Folder instalasi\Captures (hanya bila dapat ditulis tanpa Admin)');
+  MediaPage.SelectedValueIndex := 0;
+end;
+
+function ShouldSkipPage(PageID: Integer): Boolean;
+begin
+  Result := (MediaPage <> nil) and (PageID = MediaPage.ID) and WasUpgradeInstall;
+end;
+
+function NextButtonClick(CurPageID: Integer): Boolean;
+var
+  CapturesDir: String;
+  ProbeFile: String;
+begin
+  Result := True;
+  if (MediaPage <> nil) and (CurPageID = MediaPage.ID) and (MediaPage.SelectedValueIndex = 1) then
+  begin
+    CapturesDir := AddBackslash(WizardDirValue) + 'Captures';
+    ProbeFile := CapturesDir + '\.luke-capture-write-probe';
+    if (not ForceDirectories(CapturesDir)) or
+       (not SaveStringToFile(ProbeFile, 'probe', False)) then
+    begin
+      MsgBox('Folder instalasi tidak dapat ditulis tanpa Admin, jadi Captures di folder instalasi tidak dapat dipakai. Pilih Pictures\Luke Capture atau ubah lokasi instalasi.',
+        mbError, MB_OK);
+      Result := False;
+      Exit;
+    end;
+    DeleteFile(ProbeFile);
+  end;
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  ConfigPath: String;
+  MediaDir: String;
+  EscapedDir: String;
+begin
+  if CurStep <> ssPostInstall then
+    Exit;
+  ConfigPath := ExpandConstant('{app}\config.toml');
+  { Upgrade / config yang sudah ada: jangan pernah ditimpa. }
+  if FileExists(ConfigPath) or WasUpgradeInstall then
+    Exit;
+  if (not WizardSilent) and (MediaPage <> nil) and (MediaPage.SelectedValueIndex = 1) then
+    MediaDir := ExpandConstant('{app}\Captures')
+  else
+    MediaDir := ExpandConstant('{userpictures}\Luke Capture');
+  ForceDirectories(MediaDir);
+  EscapedDir := MediaDir;
+  StringChangeEx(EscapedDir, '\', '\\', True);
+  SaveStringToFile(ConfigPath,
+    'output_directory = "' + EscapedDir + '"' + #13#10, False);
+end;

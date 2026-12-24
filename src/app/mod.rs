@@ -287,6 +287,22 @@ pub const IMAGE_SAVE_FILTERS: &[(&str, &str)] = &[
     ("Gambar WebP (*.webp)", "*.webp"),
 ];
 
+pub const IMAGE_SAVE_FILTERS_EN: &[(&str, &str)] = &[
+    ("PNG Image (*.png)", "*.png"),
+    ("JPEG Image (*.jpg;*.jpeg)", "*.jpg;*.jpeg"),
+    ("WebP Image (*.webp)", "*.webp"),
+];
+
+/// Filter Save As gambar mengikuti bahasa; selalu 3 pilihan
+/// terpisah PNG/JPEG/WebP (master 3.8).
+pub fn image_save_filters(language: &str) -> &'static [(&'static str, &'static str)] {
+    if crate::config::Language::parse(language) == Some(crate::config::Language::En) {
+        IMAGE_SAVE_FILTERS_EN
+    } else {
+        IMAGE_SAVE_FILTERS
+    }
+}
+
 /// 1-based filter index for an extension, for the native dialog.
 pub fn image_filter_index(extension: &str) -> u32 {
     match extension
@@ -470,6 +486,33 @@ pub fn text<'a>(language: &str, key: &'a str) -> &'a str {
         "save" => Save,
         "save_as" => SaveAs,
         "version" => VersionLabel,
+        "up_to_date" => UpToDate,
+        "update_available" => UpdateAvailable,
+        "no_stable_release" => NoStableRelease,
+        "copied" => Copied,
+        "ready" => Ready,
+        "saved" => Saved,
+        "thickness" => Thickness,
+        "undo" => Undo,
+        "redo" => Redo,
+        "close" => Close,
+        "cancel" => Cancel,
+        "pause" => Pause,
+        "resume" => Resume,
+        "stop" => Stop,
+        "discard" => Discard,
+        "play" => PlayVideo,
+        "open_folder" => OpenFolder,
+        "edit" => Edit,
+        "drag_select" => DragToSelectArea,
+        "recording" => Recording,
+        "open_image" => OpenImage,
+        "choose_folder" => ChooseFolder,
+        "screenshot_done" => ScreenshotDone,
+        "recording_done" => RecordingDone,
+        "export_video_as" => ExportVideoAs,
+        "save_recording_as" => SaveRecordingAs,
+        "save_screenshot_as" => SaveScreenshotAs,
         _ => return key,
     };
     let language = crate::config::Language::parse(language).unwrap_or_default();
@@ -505,6 +548,17 @@ pub const COPIED_FEEDBACK_MS: u64 = 1_800;
 
 /// Label tombol saat umpan balik salin aktif.
 pub const COPIED_LABEL: &str = "✓ Tersalin!";
+
+/// Label "✓ Tersalin!"/"✓ Copied!" mengikuti bahasa antarmuka
+/// (RC7 Tahap 4). `COPIED_LABEL` tetap untuk jalur ID lama.
+pub fn copied_label(language: &str) -> &'static str {
+    text(language, "copied")
+}
+
+/// Pintasan `config::pick` untuk layar egui/Win32 (master 1.3).
+pub fn pick(language: &str, id: &'static str, en: &'static str) -> &'static str {
+    crate::config::pick(language, id, en)
+}
 
 /// Mesin state umpan balik tombol Salin, murni dan dapat diuji:
 /// diam -> aktif (salin berhasil) -> diam lagi setelah
@@ -551,8 +605,13 @@ impl CopiedFeedback {
 
     /// Label yang harus digambar tombol pada `now_ms`.
     pub fn label<'a>(&self, now_ms: u64, normal: &'a str) -> &'a str {
+        self.label_lang(now_ms, normal, "id")
+    }
+
+    /// Varian mengikuti bahasa antarmuka (master 1.3).
+    pub fn label_lang<'a>(&self, now_ms: u64, normal: &'a str, language: &str) -> &'a str {
         if self.is_active(now_ms) {
-            COPIED_LABEL
+            copied_label(language)
         } else {
             normal
         }
@@ -742,6 +801,9 @@ mod tests {
         assert_eq!(image_filter_index(".jpg"), 2);
         assert_eq!(image_filter_index("jpeg"), 2);
         assert_eq!(image_filter_index("webp"), 3);
+        assert_eq!(image_save_filters("en").len(), 3);
+        assert_eq!(image_save_filters("en")[0].0, "PNG Image (*.png)");
+        assert_eq!(image_save_filters("id"), IMAGE_SAVE_FILTERS);
     }
 
     #[test]
@@ -809,6 +871,33 @@ mod tests {
             "save",
             "save_as",
             "version",
+            "up_to_date",
+            "update_available",
+            "no_stable_release",
+            "copied",
+            "ready",
+            "saved",
+            "thickness",
+            "undo",
+            "redo",
+            "close",
+            "cancel",
+            "pause",
+            "resume",
+            "stop",
+            "discard",
+            "play",
+            "open_folder",
+            "edit",
+            "drag_select",
+            "recording",
+            "open_image",
+            "choose_folder",
+            "screenshot_done",
+            "recording_done",
+            "export_video_as",
+            "save_recording_as",
+            "save_screenshot_as",
         ] {
             assert_ne!(text("id", key), key, "ID belum diterjemahkan: {key}");
             assert_ne!(text("en", key), key, "EN belum diterjemahkan: {key}");
@@ -816,6 +905,9 @@ mod tests {
             assert!(!text("en", key).trim().is_empty());
         }
         assert_eq!(text("en", "capture_area"), "Capture Area");
+        assert_eq!(text("en", "up_to_date"), "Already up to date");
+        assert_eq!(copied_label("en"), "✓ Copied!");
+        assert_eq!(pick("en", "Tebal", "Thickness"), "Thickness");
         assert_eq!(text("id", "kunci-asing"), "kunci-asing");
     }
 

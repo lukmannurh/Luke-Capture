@@ -38,6 +38,8 @@ pub struct VideoEditorApp {
     progress_rx: Option<mpsc::Receiver<String>>,
     ffmpeg: Option<PathBuf>,
     style_applied: bool,
+    /// Bahasa antarmuka dari config.language (master 1.3).
+    language: String,
 }
 
 impl VideoEditorApp {
@@ -57,7 +59,9 @@ impl VideoEditorApp {
         let candidates = ffmpeg_candidates(Some(&exe_dir), std::env::var_os("PATH").as_deref());
         let ffmpeg = first_existing_candidate(&candidates, |path| path.is_file())
             .map(|candidate| candidate.path.clone());
+        let language = crate::app::windows::load_ui_prefs().language;
         Ok(Self {
+            language: language.clone(),
             source,
             reader,
             edit,
@@ -76,9 +80,14 @@ impl VideoEditorApp {
             gif_fps: 12,
             gif_width: 640,
             status: if ffmpeg.is_some() {
-                "FFmpeg terdeteksi".to_string()
+                crate::app::pick(&language, "FFmpeg terdeteksi", "FFmpeg detected").to_string()
             } else {
-                "FFmpeg tidak ada: export MP4 re-encode Media Foundation/FFmpeg tidak tersedia; tambahkan ffmpeg.exe manual untuk fitur lanjut".to_string()
+                crate::app::pick(
+                    &language,
+                    "FFmpeg tidak ada: export MP4 re-encode Media Foundation/FFmpeg tidak tersedia; tambahkan ffmpeg.exe manual untuk fitur lanjut",
+                    "FFmpeg not found: MP4 re-encode export via Media Foundation/FFmpeg is unavailable; add ffmpeg.exe manually for advanced features",
+                )
+                .to_string()
             },
             frame_error: None,
             progress: 0.0,
@@ -87,6 +96,10 @@ impl VideoEditorApp {
             ffmpeg,
             style_applied: false,
         })
+    }
+
+    fn t(&self, id: &'static str, en: &'static str) -> &'static str {
+        crate::app::pick(&self.language, id, en)
     }
 
     fn apply_edit(&mut self) -> Result<(), String> {
@@ -151,9 +164,14 @@ impl VideoEditorApp {
                 self.child = Some(child);
                 self.progress_rx = Some(receiver);
                 self.progress = 0.0;
-                self.status = "Export berjalan".to_string();
+                self.status = self.t("Export berjalan", "Export running").to_string();
             }
-            Err(error) => self.status = format!("FFmpeg gagal dijalankan: {error}"),
+            Err(error) => {
+                self.status = format!(
+                    "{}: {error}",
+                    self.t("FFmpeg gagal dijalankan", "FFmpeg failed to start")
+                )
+            }
         }
     }
 
@@ -163,7 +181,12 @@ impl VideoEditorApp {
             return;
         }
         let Some(ffmpeg) = self.ffmpeg.clone() else {
-            self.status = "Tambahkan ffmpeg.exe di folder Luke Capture atau PATH. Tanpa FFmpeg, lossless trim/GIF/WebM tidak diklaim tersedia.".to_string();
+            self.status = self
+                .t(
+                    "Tambahkan ffmpeg.exe di folder Luke Capture atau PATH. Tanpa FFmpeg, lossless trim/GIF/WebM tidak diklaim tersedia.",
+                    "Add ffmpeg.exe to the Luke Capture folder or PATH. Without FFmpeg, lossless trim/GIF/WebM are not claimed available.",
+                )
+                .to_string();
             return;
         };
         // RC7 Tahap 2 (3.8): Export menghormati opsi "Selalu tanya
@@ -192,7 +215,7 @@ impl VideoEditorApp {
             let filter_label = format!("Video (*.{extension})");
             let filter_pattern = format!("*.{extension}");
             match crate::app::windows::save_as_dialog(
-                "Export Video Sebagai",
+                self.t("Export Video Sebagai", "Export Video As"),
                 &initial,
                 &default_name,
                 &filter_label,
@@ -201,7 +224,12 @@ impl VideoEditorApp {
             ) {
                 Some(chosen) => chosen,
                 None => {
-                    self.status = "Export dibatalkan; tidak ada file yang ditulis.".to_string();
+                    self.status = self
+                        .t(
+                            "Export dibatalkan; tidak ada file yang ditulis.",
+                            "Export cancelled; no file was written.",
+                        )
+                        .to_string();
                     return;
                 }
             }
@@ -302,9 +330,13 @@ impl eframe::App for VideoEditorApp {
             && let Ok(Some(status)) = child.try_wait()
         {
             self.status = if status.success() {
-                "Export selesai dan file output terverifikasi ada".to_string()
+                self.t(
+                    "Export selesai dan file output terverifikasi ada",
+                    "Export finished and the output file is verified present",
+                )
+                .to_string()
             } else {
-                format!("Export gagal: {status}")
+                format!("{}: {status}", self.t("Export gagal", "Export failed"))
             };
             self.child = None;
             self.progress = if status.success() { 1.0 } else { 0.0 };
@@ -374,23 +406,23 @@ impl eframe::App for VideoEditorApp {
                 ui.add(
                     egui::DragValue::new(&mut self.trim_start)
                         .speed(0.1)
-                        .prefix("mulai "),
+                        .prefix(crate::app::windows::tr("mulai ", "start ")),
                 );
                 ui.add(
                     egui::DragValue::new(&mut self.trim_end)
                         .speed(0.1)
-                        .prefix("akhir "),
+                        .prefix(crate::app::windows::tr("akhir ", "end ")),
                 );
-                ui.label("Potong tengah");
+                ui.label(self.t("Potong tengah", "Cut middle"));
                 ui.add(
                     egui::DragValue::new(&mut self.cut_start)
                         .speed(0.1)
-                        .prefix("mulai "),
+                        .prefix(crate::app::windows::tr("mulai ", "start ")),
                 );
                 ui.add(
                     egui::DragValue::new(&mut self.cut_end)
                         .speed(0.1)
-                        .prefix("akhir "),
+                        .prefix(crate::app::windows::tr("akhir ", "end ")),
                 );
             });
             ui.horizontal_wrapped(|ui| {
@@ -402,7 +434,7 @@ impl eframe::App for VideoEditorApp {
                 ui.checkbox(&mut self.muted, "Mute")
                     .on_hover_cursor(egui::CursorIcon::PointingHand);
                 ui.add(egui::Slider::new(&mut self.volume, 0.0..=2.0).text("Volume"));
-                egui::ComboBox::from_label("Kecepatan")
+                egui::ComboBox::from_label(crate::app::windows::tr("Kecepatan", "Speed"))
                     .selected_text(self.speed.label())
                     .show_ui(ui, |ui| {
                         for speed in [
@@ -433,7 +465,7 @@ impl eframe::App for VideoEditorApp {
                     self.export("lossless");
                 }
                 ui.add(egui::Slider::new(&mut self.gif_fps, 5..=30).text("GIF FPS"));
-                ui.add(egui::Slider::new(&mut self.gif_width, 240..=1280).text("GIF lebar"));
+                ui.add(egui::Slider::new(&mut self.gif_width, 240..=1280).text(crate::app::windows::tr("GIF lebar", "GIF width")));
                 if ui
                     .button("Export GIF")
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -457,7 +489,7 @@ impl eframe::App for VideoEditorApp {
                 }
                 if self.child.is_some()
                     && ui
-                        .button("Batalkan export")
+                        .button(self.t("Batalkan export", "Cancel export"))
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
                         .clicked()
                 {
@@ -466,16 +498,19 @@ impl eframe::App for VideoEditorApp {
                         let _ = child.wait();
                     }
                     self.child = None;
-                    self.status = "Export dibatalkan".to_string();
+                    self.status = self.t("Export dibatalkan", "Export cancelled").to_string();
                 }
             });
             ui.add(egui::ProgressBar::new(self.progress).show_percentage());
-            ui.label(format!("Sumber: {}", self.source.display()));
+            ui.label(format!("{}: {}", self.t("Sumber", "Source"), self.source.display()));
             ui.label(&self.status);
             if let Some(error) = &self.frame_error {
                 ui.label(error);
             }
-            ui.label("File sumber tidak ditimpa. Tanpa FFmpeg tidak ada klaim lossless trim.");
+            ui.label(self.t(
+                "File sumber tidak ditimpa. Tanpa FFmpeg tidak ada klaim lossless trim.",
+                "The source file is never overwritten. Without FFmpeg there is no lossless-trim claim.",
+            ));
         });
         egui::CentralPanel::default().show(ui, |ui| {
             if self.texture.is_none() {
@@ -515,7 +550,11 @@ impl eframe::App for VideoEditorApp {
                 ));
             } else {
                 ui.label(format!(
-                    "Preview frame tidak tersedia dari Media Foundation: {}",
+                    "{}: {}",
+                    self.t(
+                        "Preview frame tidak tersedia dari Media Foundation",
+                        "Preview frame unavailable from Media Foundation",
+                    ),
                     self.source.display()
                 ));
             }

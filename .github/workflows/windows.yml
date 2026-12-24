@@ -427,6 +427,16 @@ jobs:
           }
           Assert-NoBackgroundPersistence 'Setup.exe (upgrade, install tidak membuat Run)'
 
+          # RC7 Tahap 4 (master 3.7): DisableDirPage=no wajib, dan
+          # media pengguna di folder instalasi (root + Captures)
+          # TIDAK boleh terhapus uninstall.
+          $iss = Get-Content packaging/LukeCapture.iss -Raw
+          if ($iss -notmatch 'DisableDirPage=no') { throw 'DisableDirPage=no hilang dari LukeCapture.iss' }
+          if ($iss -match '\[UninstallDelete\]') { throw 'UninstallDelete terlarang: media pengguna bisa terhapus' }
+          New-Item -ItemType Directory -Force (Join-Path $installDir 'Captures') | Out-Null
+          'media pengguna' | Out-File -Encoding ascii (Join-Path $installDir 'Captures\media-uji.png')
+          'media pengguna' | Out-File -Encoding ascii (Join-Path $installDir 'hasil-media.png')
+
           # RC7 Tahap 1 (1.1): dummy Run\LukeCapture (seolah pengguna
           # mengaktifkan autostart sendiri) WAJIB hilang saat uninstall
           # Inno lewat [Registry] uninsdeletevalue.
@@ -447,6 +457,34 @@ jobs:
           }
           Write-Host 'Run\LukeCapture hilang setelah uninstall Inno (uninsdeletevalue terbukti)'
           Assert-NoBackgroundPersistence 'Setelah uninstall setup.exe'
+          foreach ($media in @('Captures\media-uji.png', 'hasil-media.png', 'config.toml')) {
+            if (-not (Test-Path (Join-Path $installDir $media))) {
+              throw "Media/config pengguna TERHAPUS uninstall Inno: $media"
+            }
+          }
+          Write-Host 'Media pengguna di folder instalasi + config.toml aman setelah uninstall Inno'
+
+          # Instalasi BARU senyap: config.toml awal menunjuk
+          # Pictures\Luke Capture (default wizard folder media),
+          # lalu media di Captures aman saat uninstall juga.
+          $freshDir = Join-Path $env:LOCALAPPDATA 'Programs\LukeCapture-CI-Fresh'
+          if (Test-Path $freshDir) { Remove-Item $freshDir -Recurse -Force }
+          $process = Start-Process $setup -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',"/DIR=$freshDir" -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw "Fresh install gagal: $($process.ExitCode)" }
+          $freshConfig = Join-Path $freshDir 'config.toml'
+          if (-not (Test-Path $freshConfig)) { throw 'Instalasi baru tidak menulis config.toml awal' }
+          $freshText = Get-Content $freshConfig -Raw
+          if ($freshText -notmatch 'Pictures\\\\Luke Capture') { throw "config.toml awal bukan Pictures\Luke Capture: $freshText" }
+          Write-Host "Fresh install config.toml OK: $freshText"
+          New-Item -ItemType Directory -Force (Join-Path $freshDir 'Captures') | Out-Null
+          'media pengguna' | Out-File -Encoding ascii (Join-Path $freshDir 'Captures\media-uji.mp4')
+          $freshUninstaller = Get-ChildItem $freshDir -Filter 'unins*.exe' | Select-Object -First 1
+          $process = Start-Process $freshUninstaller.FullName -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw "Fresh uninstall gagal: $($process.ExitCode)" }
+          if (-not (Test-Path (Join-Path $freshDir 'Captures\media-uji.mp4'))) {
+            throw 'Media pengguna TERHAPUS uninstall instalasi baru'
+          }
+          Write-Host 'Media aman uninstall instalasi baru OK'
 
       - name: MSI ProductVersion dan tanpa background persistence (T4, spec 9)
         shell: pwsh

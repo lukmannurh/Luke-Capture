@@ -183,6 +183,14 @@ pub struct ImageEditorApp {
     /// S6: size estimate runs on a background thread; result arrives here
     /// tagged with the document revision it was computed for.
     estimate_rx: Option<std::sync::mpsc::Receiver<(u64, Option<u64>)>>,
+    /// S7/Tahap 4: preview Blur/Pixelate dihitung worker latar
+    /// (separable + downscale di `blur_region`), hasil ditandai
+    /// revisi dokumen; thread UI tidak pernah membeku oleh blur
+    /// area besar. Selama worker berjalan, kotak sensor abu-abu
+    /// lama tetap tampil sebagai placeholder jujur.
+    censor_rx: Option<std::sync::mpsc::Receiver<(u64, Option<ImageBuffer>)>>,
+    censor_texture: Option<egui::TextureHandle>,
+    censor_revision: Option<u64>,
     /// Revision at last successful save; != document revision = unsaved.
     saved_revision: u64,
     /// True when the source is a temp screenshot not yet saved to disk.
@@ -247,11 +255,15 @@ impl ImageEditorApp {
             always_ask_location,
             saved_path: None,
             last_dir,
-            status: "Siap".to_string(),
+            status: crate::app::text(&crate::app::windows::load_ui_prefs().language, "ready")
+                .to_string(),
             status_is_error: false,
             estimate_bytes: None,
             estimate_due: Some(0.0),
             estimate_rx: None,
+            censor_rx: None,
+            censor_texture: None,
+            censor_revision: None,
             saved_revision: 0,
             source_is_temp,
             language: crate::app::windows::load_ui_prefs().language,
@@ -267,6 +279,11 @@ impl ImageEditorApp {
             cleanup,
             copy_callback,
         }
+    }
+
+    /// Teks ID/EN mengikuti `config.language` (master 1.3).
+    fn t(&self, id: &'static str, en: &'static str) -> &'static str {
+        crate::app::pick(&self.language, id, en)
     }
 
     fn set_status(&mut self, status: impl Into<String>, is_error: bool) {
@@ -335,6 +352,61 @@ impl ImageEditorApp {
                 });
                 ctx.request_repaint_after(std::time::Duration::from_millis(60));
             }
+        }
+    }
+
+    /// Jadwalkan + ambil hasil worker preview Blur/Pixelate.
+    /// Satu worker sekaligus; hasil revisi basi dibuang.
+    fn poll_censor_preview(&mut self, ctx: &egui::Context) {
+        if let Some(rx) = &self.censor_rx {
+            match rx.try_recv() {
+                Ok((revision, image)) => {
+                    if revision == self.document.revision()
+                        && let Some(image) = image
+                    {
+                        let color_image = egui::ColorImage::from_rgba_unmultiplied(
+                            [image.width as usize, image.height as usize],
+                            &image.rgba,
+                        );
+                        match &mut self.censor_texture {
+                            Some(texture) => texture.set(color_image, egui::TextureOptions::LINEAR),
+                            None => {
+                                self.censor_texture = Some(ctx.load_texture(
+                                    "luke-capture-editor-censor",
+                                    color_image,
+                                    egui::TextureOptions::LINEAR,
+                                ));
+                            }
+                        }
+                        self.censor_revision = Some(revision);
+                    }
+                    self.censor_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(60));
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.censor_rx = None;
+                }
+            }
+        }
+        let revision = self.document.revision();
+        if self.censor_rx.is_none()
+            && self.document.has_censor_objects()
+            && self.censor_revision != Some(revision)
+        {
+            let document = self.document.clone();
+            let base = self.base.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            self.censor_rx = Some(rx);
+            std::thread::spawn(move || {
+                let image = document.render_censor_only(&base).ok();
+                let _ = tx.send((revision, image));
+            });
+            ctx.request_repaint_after(std::time::Duration::from_millis(60));
+        }
+        if !self.document.has_censor_objects() {
+            self.censor_revision = None;
         }
     }
 
@@ -470,7 +542,10 @@ impl ImageEditorApp {
                 // Master 3.3: tombol hijau "✓ Tersalin!" 1,8 detik
                 // + status bar hijau.
                 self.copied.trigger(self.frame_now_ms);
-                self.set_status("✓ Tersalin ke clipboard", false);
+                self.set_status(
+                    self.t("✓ Tersalin ke clipboard", "✓ Copied to clipboard"),
+                    false,
+                );
             }
             Err(error) => {
                 self.copied.clear();
@@ -521,7 +596,7 @@ impl ImageEditorApp {
                         .unwrap_or_else(|| self.timestamp_name()),
                     None => self.timestamp_name(),
                 };
-                match native_save_dialog(&initial_dir, &initial_name, self.format) {
+                match native_save_dialog(&initial_dir, &initial_name, self.format, &self.language) {
                     SaveDialogResult::Picked(path) => {
                         // The chosen extension wins over the format combo.
                         if let Some(format) = format_from_path(&path) {
@@ -530,10 +605,16 @@ impl ImageEditorApp {
                         self.write_to(path);
                     }
                     SaveDialogResult::Cancelled => {
-                        self.set_status("Simpan dibatalkan", false);
+                        self.set_status(self.t("Simpan dibatalkan", "Save cancelled"), false);
                     }
                     SaveDialogResult::Failed(error) => {
-                        self.set_status(format!("Dialog simpan gagal: {error}"), true);
+                        self.set_status(
+                            format!(
+                                "{}: {error}",
+                                self.t("Dialog simpan gagal", "Save dialog failed")
+                            ),
+                            true,
+                        );
                     }
                 }
             }
@@ -582,10 +663,13 @@ impl ImageEditorApp {
                         self.saved_path = Some(path);
                         self.saved_revision = self.document.revision();
                         self.source_is_temp = false;
-                        self.set_status("Tersimpan", false);
+                        self.set_status(crate::app::text(&self.language, "saved"), false);
                     }
                     Err(error) => {
-                        self.set_status(format!("Gagal menyimpan: {error}"), true);
+                        self.set_status(
+                            format!("{}: {error}", self.t("Gagal menyimpan", "Save failed")),
+                            true,
+                        );
                     }
                 }
             }
@@ -605,7 +689,7 @@ impl ImageEditorApp {
             // Leaving crop mode without Terapkan discards the session.
             self.crop = None;
             self.crop_drag = None;
-            self.set_status("Crop dibatalkan", false);
+            self.set_status(self.t("Crop dibatalkan", "Crop cancelled"), false);
         }
         self.tool = tool;
         if matches!(tool, EditorTool::Blur | EditorTool::Pixelate) {
@@ -623,7 +707,10 @@ impl ImageEditorApp {
             self.zoom = None;
             self.pan = egui::Vec2::ZERO;
             self.set_status(
-                "Mode crop: seret kotak atau handle, Enter terapkan, Esc batal",
+                self.t(
+                    "Mode crop: seret kotak atau handle, Enter terapkan, Esc batal",
+                    "Crop mode: drag the box or handles, Enter applies, Esc cancels",
+                ),
                 false,
             );
         }
@@ -638,7 +725,13 @@ impl ImageEditorApp {
             self.zoom = None;
             self.pan = egui::Vec2::ZERO;
             let (width, height) = self.document.output_dimensions();
-            self.set_status(format!("Crop diterapkan: {width} × {height} px"), false);
+            self.set_status(
+                format!(
+                    "{}: {width} × {height} px",
+                    self.t("Crop diterapkan", "Crop applied")
+                ),
+                false,
+            );
             self.mark_dirty(ctx);
         }
     }
@@ -647,7 +740,7 @@ impl ImageEditorApp {
         self.crop = None;
         self.crop_drag = None;
         self.tool = EditorTool::Select;
-        self.set_status("Crop dibatalkan", false);
+        self.set_status(self.t("Crop dibatalkan", "Crop cancelled"), false);
     }
 
     fn undo(&mut self, ctx: &egui::Context) {
@@ -702,7 +795,10 @@ impl ImageEditorApp {
             had_focus: false,
         });
         self.set_status(
-            "Menulis di kanvas — Ctrl+Enter atau klik luar untuk selesai",
+            self.t(
+                "Menulis di kanvas — Ctrl+Enter atau klik luar untuk selesai",
+                "Writing on canvas — Ctrl+Enter or click outside to finish",
+            ),
             false,
         );
     }
@@ -716,15 +812,15 @@ impl ImageEditorApp {
         };
         if edit.draft.trim().is_empty() {
             if self.document.selected_text().is_some() && self.document.delete_selected() {
-                self.set_status("Teks kosong dihapus", false);
+                self.set_status(self.t("Teks kosong dihapus", "Empty text removed"), false);
             }
         } else {
             self.settings.text = edit.draft;
             self.set_status(
                 if edit.is_new {
-                    "Teks baru selesai"
+                    self.t("Teks baru selesai", "New text done")
                 } else {
-                    "Teks selesai"
+                    self.t("Teks selesai", "Text done")
                 },
                 false,
             );
@@ -782,7 +878,11 @@ impl ImageEditorApp {
                                     .corner_radius(6)
                                     .inner_margin(egui::Margin::symmetric(8, 5)),
                             )
-                            .hint_text("Ketik teks..."),
+                            .hint_text(crate::app::pick(
+                                crate::app::windows::ui_language(),
+                                "Ketik teks...",
+                                "Type text...",
+                            )),
                     );
                     if needs_focus {
                         response.request_focus();
@@ -910,7 +1010,7 @@ impl ImageEditorApp {
             input.key_pressed(egui::Key::Delete) || input.key_pressed(egui::Key::Backspace)
         }) && self.document.delete_selected()
         {
-            self.set_status("Objek dihapus", false);
+            self.set_status(self.t("Objek dihapus", "Object deleted"), false);
             self.mark_dirty(ctx);
         }
         if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
@@ -959,7 +1059,7 @@ impl ImageEditorApp {
                     egui::vec2(96.0, 36.0),
                     1,
                     true,
-                    "Simpan lalu tutup",
+                    self.t("Simpan lalu tutup", "Save then close"),
                 ) {
                     action = Some("save");
                 }
@@ -973,7 +1073,7 @@ impl ImageEditorApp {
                     egui::vec2(140.0, 36.0),
                     0,
                     true,
-                    "Tutup tanpa menyimpan",
+                    self.t("Tutup tanpa menyimpan", "Close without saving"),
                 ) {
                     action = Some("discard");
                 }
@@ -983,7 +1083,7 @@ impl ImageEditorApp {
                     egui::vec2(88.0, 36.0),
                     0,
                     true,
-                    "Tetap di editor",
+                    self.t("Tetap di editor", "Stay in the editor"),
                 ) {
                     action = Some("cancel");
                 }
@@ -1097,15 +1197,24 @@ fn native_save_dialog(
     initial_dir: &std::path::Path,
     initial_name: &str,
     format: ImageFormat,
+    language: &str,
 ) -> SaveDialogResult {
     debug_assert_eq!(std::mem::size_of::<OpenFileNameW>(), 152);
-    // Double-NUL terminated filter pairs.
-    let filter: Vec<u16> =
-        "Gambar PNG (*.png)\0*.png\0Gambar JPEG (*.jpg;*.jpeg)\0*.jpg;*.jpeg\0Gambar WebP (*.webp)\0*.webp\0\0"
-            .encode_utf16()
-            .collect();
+    // Double-NUL terminated filter pairs, 3 pilihan terpisah
+    // PNG/JPEG/WebP mengikuti bahasa (master 1.3 + 3.8).
+    let filter: Vec<u16> = crate::app::pick(
+        language,
+        "Gambar PNG (*.png)\0*.png\0Gambar JPEG (*.jpg;*.jpeg)\0*.jpg;*.jpeg\0Gambar WebP (*.webp)\0*.webp\0\0",
+        "PNG Image (*.png)\0*.png\0JPEG Image (*.jpg;*.jpeg)\0*.jpg;*.jpeg\0WebP Image (*.webp)\0*.webp\0\0",
+    )
+    .encode_utf16()
+    .collect();
     let initial_dir_w = wide(&initial_dir.to_string_lossy());
-    let title_w = wide("Simpan Screenshot");
+    let title_w = wide(crate::app::pick(
+        language,
+        "Simpan Screenshot",
+        "Save Screenshot",
+    ));
     let def_ext_w = wide(format.extension());
     let mut file_buffer: Vec<u16> = vec![0; 4096];
     let name_w: Vec<u16> = initial_name.encode_utf16().collect();
@@ -1174,7 +1283,10 @@ fn native_save_dialog(
         // User pressed Cancel / closed the dialog: not an error.
         SaveDialogResult::Cancelled
     } else {
-        SaveDialogResult::Failed(format!("kode dialog {error:#x}"))
+        SaveDialogResult::Failed(format!(
+            "{} {error:#x}",
+            crate::app::pick(language, "kode dialog", "dialog code")
+        ))
     }
 }
 
@@ -1310,7 +1422,10 @@ impl ImageEditorApp {
                         egui::vec2(128.0, 38.0),
                         0,
                         true,
-                        "Kembali ke Menu Utama (Alt+Left)",
+                        self.t(
+                            "Kembali ke Menu Utama (Alt+Left)",
+                            "Back to Main Menu (Alt+Left)",
+                        ),
                     ) {
                         let ctx = ui.ctx().clone();
                         self.request_back_to_hub(&ctx);
@@ -1330,11 +1445,21 @@ impl ImageEditorApp {
                     ui.separator();
                     let can_undo = self.crop.is_none() && self.document.can_undo();
                     let can_redo = self.crop.is_none() && self.document.can_redo();
-                    if self.icon_button(ui, Icon::Undo, can_undo, "Urungkan (Ctrl+Z)") {
+                    if self.icon_button(
+                        ui,
+                        Icon::Undo,
+                        can_undo,
+                        self.t("Urungkan (Ctrl+Z)", "Undo (Ctrl+Z)"),
+                    ) {
                         let ctx = ui.ctx().clone();
                         self.undo(&ctx);
                     }
-                    if self.icon_button(ui, Icon::Redo, can_redo, "Ulangi (Ctrl+Y)") {
+                    if self.icon_button(
+                        ui,
+                        Icon::Redo,
+                        can_redo,
+                        self.t("Ulangi (Ctrl+Y)", "Redo (Ctrl+Y)"),
+                    ) {
                         let ctx = ui.ctx().clone();
                         self.redo(&ctx);
                     }
@@ -1347,7 +1472,7 @@ impl ImageEditorApp {
                             egui::vec2(104.0, 38.0),
                             1,
                             true,
-                            "Simpan (Ctrl+S)",
+                            self.t("Simpan (Ctrl+S)", "Save (Ctrl+S)"),
                         ) {
                             self.save(false);
                         }
@@ -1357,7 +1482,7 @@ impl ImageEditorApp {
                             egui::vec2(140.0, 38.0),
                             0,
                             true,
-                            "Simpan Sebagai (Ctrl+Shift+S)",
+                            self.t("Simpan Sebagai (Ctrl+Shift+S)", "Save As (Ctrl+Shift+S)"),
                         ) {
                             self.save(true);
                         }
@@ -1365,12 +1490,15 @@ impl ImageEditorApp {
                         let copied_active = self.copied.is_active(self.frame_now_ms);
                         if self.action_button(
                             ui,
-                            self.copied
-                                .label(self.frame_now_ms, crate::app::text(&self.language, "copy")),
+                            self.copied.label_lang(
+                                self.frame_now_ms,
+                                crate::app::text(&self.language, "copy"),
+                                &self.language,
+                            ),
                             egui::vec2(if copied_active { 124.0 } else { 88.0 }, 38.0),
                             if copied_active { 3 } else { 0 },
                             true,
-                            "Salin ke clipboard (Ctrl+C)",
+                            self.t("Salin ke clipboard (Ctrl+C)", "Copy to clipboard (Ctrl+C)"),
                         ) {
                             self.copy_to_clipboard();
                         }
@@ -1381,7 +1509,7 @@ impl ImageEditorApp {
 
     fn tool_button(&mut self, ui: &mut egui::Ui, tool: EditorTool) {
         let selected = self.tool == tool;
-        let tooltip = format!("{} ({})", tool.label(), tool.shortcut());
+        let tooltip = format!("{} ({})", tool.label_lang(&self.language), tool.shortcut());
         if self.paint_tool_button(ui, tool, selected, 38.0, &tooltip) {
             self.switch_tool(tool);
         }
@@ -1390,7 +1518,13 @@ impl ImageEditorApp {
     /// Crop gets a wide, labelled button so it cannot be missed.
     fn crop_button(&mut self, ui: &mut egui::Ui) {
         let selected = self.crop.is_some();
-        if self.paint_tool_button(ui, EditorTool::Crop, selected, 92.0, "Crop / Potong (C)") {
+        if self.paint_tool_button(
+            ui,
+            EditorTool::Crop,
+            selected,
+            92.0,
+            self.t("Crop / Potong (C)", "Crop (C)"),
+        ) {
             self.enter_crop();
         }
     }
@@ -1552,16 +1686,20 @@ impl ImageEditorApp {
         let Some(session) = self.crop else {
             return;
         };
-        ui.label(egui::RichText::new("Rasio:").size(14.0).color(pal.muted));
+        ui.label(
+            egui::RichText::new(self.t("Rasio:", "Ratio:"))
+                .size(14.0)
+                .color(pal.muted),
+        );
         for preset in CropPreset::ALL {
             let selected = session.preset() == preset;
             if self.action_button(
                 ui,
-                preset.label(),
+                preset.label_lang(&self.language),
                 egui::vec2(52.0, 32.0),
                 if selected { 1 } else { 0 },
                 true,
-                "Rasio crop",
+                self.t("Rasio crop", "Crop ratio"),
             ) && let Some(session) = &mut self.crop
             {
                 session.set_preset(preset);
@@ -1569,30 +1707,33 @@ impl ImageEditorApp {
         }
         let (width, height) = session.dimensions();
         ui.label(
-            egui::RichText::new(format!("Hasil: {width} × {height} px"))
-                .size(14.0)
-                .strong()
-                .color(pal.text),
+            egui::RichText::new(format!(
+                "{}: {width} × {height} px",
+                self.t("Hasil", "Result")
+            ))
+            .size(14.0)
+            .strong()
+            .color(pal.text),
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             if self.action_button(
                 ui,
-                "Batal",
+                self.t("Batal", "Cancel"),
                 egui::vec2(80.0, 34.0),
                 0,
                 true,
-                "Batal crop (Esc)",
+                self.t("Batal crop (Esc)", "Cancel crop (Esc)"),
             ) {
                 self.cancel_crop();
             }
             if self.action_button(
                 ui,
-                "Terapkan Crop",
+                self.t("Terapkan Crop", "Apply Crop"),
                 egui::vec2(140.0, 34.0),
                 1,
                 true,
-                "Terapkan crop (Enter)",
+                self.t("Terapkan crop (Enter)", "Apply crop (Enter)"),
             ) {
                 let ctx = ui.ctx().clone();
                 self.apply_crop(&ctx);
@@ -1600,11 +1741,11 @@ impl ImageEditorApp {
             if self.document.crop().is_some()
                 && self.action_button(
                     ui,
-                    "Hapus Crop",
+                    self.t("Hapus Crop", "Remove Crop"),
                     egui::vec2(104.0, 34.0),
                     0,
                     true,
-                    "Kembalikan gambar penuh",
+                    self.t("Kembalikan gambar penuh", "Restore the full image"),
                 )
             {
                 self.document.set_crop(None);
@@ -1617,6 +1758,7 @@ impl ImageEditorApp {
 
     fn tool_sub_bar(&mut self, ui: &mut egui::Ui, narrow: bool) {
         let pal = palette(ui.visuals().dark_mode);
+        let lang = self.language.clone();
         // Colour picker: every new object takes this colour.
         let mut rgb = [
             self.settings.color.r,
@@ -1626,7 +1768,10 @@ impl ImageEditorApp {
         if ui
             .color_edit_button_srgb(&mut rgb)
             .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .on_hover_text("Warna objek baru / objek terpilih")
+            .on_hover_text(self.t(
+                "Warna objek baru / objek terpilih",
+                "Colour of new / selected objects",
+            ))
             .changed()
         {
             self.settings.color = EditorColor::rgb(rgb[0], rgb[1], rgb[2]);
@@ -1640,27 +1785,32 @@ impl ImageEditorApp {
                 self.mark_dirty(&ctx);
             }
         }
-        ui.label(egui::RichText::new("Warna").size(14.0).color(pal.muted));
+        ui.label(
+            egui::RichText::new(self.t("Warna", "Colour"))
+                .size(14.0)
+                .color(pal.muted),
+        );
         ui.separator();
 
         match self.tool {
             EditorTool::Select => {
                 if !narrow {
                     ui.label(
-                        egui::RichText::new(
+                        egui::RichText::new(self.t(
                             "Klik objek untuk memilih, seret untuk memindah, klik dua kali teks untuk mengedit",
-                        )
+                            "Click an object to select, drag to move, double-click text to edit",
+                        ))
                         .size(14.0)
                         .color(pal.muted),
                     );
                 }
                 if self.action_button(
                     ui,
-                    "Putar 90°",
+                    self.t("Putar 90°", "Rotate 90°"),
                     egui::vec2(88.0, 32.0),
                     0,
                     true,
-                    "Putar gambar 90 derajat",
+                    self.t("Putar gambar 90 derajat", "Rotate image 90 degrees"),
                 ) {
                     self.document.rotate_cw();
                     let ctx = ui.ctx().clone();
@@ -1672,7 +1822,7 @@ impl ImageEditorApp {
                     egui::vec2(68.0, 32.0),
                     0,
                     true,
-                    "Balik horizontal",
+                    self.t("Balik horizontal", "Flip horizontally"),
                 ) {
                     self.document.toggle_flip_horizontal();
                     let ctx = ui.ctx().clone();
@@ -1684,7 +1834,7 @@ impl ImageEditorApp {
                     egui::vec2(68.0, 32.0),
                     0,
                     true,
-                    "Balik vertikal",
+                    self.t("Balik vertikal", "Flip vertically"),
                 ) {
                     self.document.toggle_flip_vertical();
                     let ctx = ui.ctx().clone();
@@ -1693,11 +1843,14 @@ impl ImageEditorApp {
                 let has_selection = self.document.selection().is_some();
                 if self.action_button(
                     ui,
-                    "Hapus Objek",
+                    self.t("Hapus Objek", "Delete Object"),
                     egui::vec2(112.0, 32.0),
                     0,
                     has_selection,
-                    "Hapus objek terpilih (Delete)",
+                    self.t(
+                        "Hapus objek terpilih (Delete)",
+                        "Delete selected object (Delete)",
+                    ),
                 ) && self.document.delete_selected()
                 {
                     let ctx = ui.ctx().clone();
@@ -1711,9 +1864,15 @@ impl ImageEditorApp {
                 if !narrow {
                     ui.label(
                         egui::RichText::new(if self.inline_text.is_some() {
-                            "Menulis di kanvas — Ctrl+Enter/klik luar selesai"
+                            self.t(
+                                "Menulis di kanvas — Ctrl+Enter/klik luar selesai",
+                                "Writing on canvas — Ctrl+Enter/click outside to finish",
+                            )
                         } else {
-                            "Klik kanvas untuk menulis, klik teks lama untuk mengedit"
+                            self.t(
+                                "Klik kanvas untuk menulis, klik teks lama untuk mengedit",
+                                "Click the canvas to write, click existing text to edit",
+                            )
                         })
                         .size(14.0)
                         .color(pal.muted),
@@ -1721,14 +1880,21 @@ impl ImageEditorApp {
                 }
                 let mut edited = false;
                 if ui
-                    .checkbox(&mut self.settings.text_background, "Latar")
+                    .checkbox(
+                        &mut self.settings.text_background,
+                        crate::app::pick(&lang, "Latar", "Background"),
+                    )
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .on_hover_text("Latar di belakang teks")
+                    .on_hover_text(self.t("Latar di belakang teks", "Background behind the text"))
                     .changed()
                 {
                     edited = true;
                 }
-                ui.label(egui::RichText::new("Ukuran").size(14.0).color(pal.muted));
+                ui.label(
+                    egui::RichText::new(self.t("Ukuran", "Size"))
+                        .size(14.0)
+                        .color(pal.muted),
+                );
                 if ui
                     .add(
                         egui::Slider::new(&mut self.settings.font_size, 14.0..=72.0)
@@ -1764,12 +1930,16 @@ impl ImageEditorApp {
                         egui::vec2(80.0, 32.0),
                         if selected { 1 } else { 0 },
                         true,
-                        "Mode sensor area",
+                        self.t("Mode sensor area", "Area censor mode"),
                     ) {
                         self.switch_tool(tool);
                     }
                 }
-                ui.label(egui::RichText::new("Kekuatan").size(14.0).color(pal.muted));
+                ui.label(
+                    egui::RichText::new(self.t("Kekuatan", "Strength"))
+                        .size(14.0)
+                        .color(pal.muted),
+                );
                 if self.tool == EditorTool::Blur {
                     ui.add(
                         egui::Slider::new(&mut self.settings.blur_radius, 4..=32).show_value(false),
@@ -1792,14 +1962,20 @@ impl ImageEditorApp {
                 }
                 if !narrow {
                     ui.label(
-                        egui::RichText::new("Seret di atas data sensitif")
-                            .size(14.0)
-                            .color(pal.muted),
+                        egui::RichText::new(
+                            self.t("Seret di atas data sensitif", "Drag over sensitive data"),
+                        )
+                        .size(14.0)
+                        .color(pal.muted),
                     );
                 }
             }
             EditorTool::Number => {
-                ui.label(egui::RichText::new("Ukuran").size(14.0).color(pal.muted));
+                ui.label(
+                    egui::RichText::new(self.t("Ukuran", "Size"))
+                        .size(14.0)
+                        .color(pal.muted),
+                );
                 ui.add(
                     egui::Slider::new(&mut self.settings.number_radius, 10.0..=40.0)
                         .show_value(false),
@@ -1811,16 +1987,22 @@ impl ImageEditorApp {
                 );
                 if !narrow {
                     ui.label(
-                        egui::RichText::new("Klik untuk menaruh nomor berikutnya")
-                            .size(14.0)
-                            .color(pal.muted),
+                        egui::RichText::new(self.t(
+                            "Klik untuk menaruh nomor berikutnya",
+                            "Click to place the next number",
+                        ))
+                        .size(14.0)
+                        .color(pal.muted),
                     );
                 }
             }
             EditorTool::Rectangle | EditorTool::Ellipse => {
                 self.thickness_slider(ui, &pal);
-                ui.checkbox(&mut self.settings.filled, "Isi")
-                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                ui.checkbox(
+                    &mut self.settings.filled,
+                    crate::app::pick(&lang, "Isi", "Fill"),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
             }
             _ => {
                 self.thickness_slider(ui, &pal);
@@ -1843,15 +2025,71 @@ impl ImageEditorApp {
                 egui::Stroke::new(*width, pal.text),
             );
         }
-        ui.label(egui::RichText::new("Tebal").size(14.0).color(pal.muted));
-        let response =
-            ui.add(egui::Slider::new(&mut self.settings.thickness, 1.0..=24.0).show_value(false));
+        ui.label(
+            egui::RichText::new(crate::app::text(&self.language, "thickness"))
+                .size(14.0)
+                .color(pal.muted),
+        );
+        // Thumb slider kontras tinggi (RC7 Tahap 4, master 1.5):
+        // slider bawaan egui menggambar thumb putih di atas trek
+        // terang (kapsul putih temuan audit). Slider custom ini:
+        // trek = muted, isian = teal, thumb = pal.text dengan
+        // cincin pal.surface — kontras >=7:1 di Terang maupun
+        // Gelap karena pal.text/pal.surface memang pasangan
+        // teks/latar tema. Drag/klik + panah keyboard didukung.
+        let (slider_rect, response) =
+            ui.allocate_exact_size(egui::vec2(120.0, 32.0), egui::Sense::click_and_drag());
+        let (min_v, max_v) = (1.0f32, 24.0f32);
+        let mut changed = false;
+        if (response.dragged() || response.clicked())
+            && let Some(pos) = response.interact_pointer_pos()
+        {
+            let t = ((pos.x - slider_rect.left()) / slider_rect.width()).clamp(0.0, 1.0);
+            let value = min_v + t * (max_v - min_v);
+            if (value - self.settings.thickness).abs() > f32::EPSILON {
+                self.settings.thickness = value;
+                changed = true;
+            }
+        }
+        if response.has_focus() {
+            let step = if ui.input(|input| input.key_pressed(egui::Key::ArrowRight)) {
+                1.0
+            } else if ui.input(|input| input.key_pressed(egui::Key::ArrowLeft)) {
+                -1.0
+            } else {
+                0.0
+            };
+            if step != 0.0 {
+                self.settings.thickness = (self.settings.thickness + step).clamp(min_v, max_v);
+                changed = true;
+            }
+        }
+        {
+            let painter = ui.painter();
+            let cy = slider_rect.center().y;
+            let track = egui::Rect::from_min_max(
+                egui::pos2(slider_rect.left(), cy - 3.0),
+                egui::pos2(slider_rect.right(), cy + 3.0),
+            );
+            painter.rect_filled(track, egui::CornerRadius::same(3), pal.muted);
+            let t = ((self.settings.thickness - min_v) / (max_v - min_v)).clamp(0.0, 1.0);
+            let thumb_x = slider_rect.left() + t * slider_rect.width();
+            let filled = egui::Rect::from_min_max(track.min, egui::pos2(thumb_x, track.bottom()));
+            painter.rect_filled(filled, egui::CornerRadius::same(3), TEAL);
+            let thumb_center = egui::pos2(thumb_x, cy);
+            painter.circle_filled(thumb_center, 9.0, pal.text);
+            painter.circle_stroke(thumb_center, 9.0, egui::Stroke::new(2.5, pal.surface));
+            if response.hovered() || response.has_focus() {
+                painter.circle_stroke(thumb_center, 12.0, egui::Stroke::new(1.5, TEAL_ACCENT));
+            }
+        }
+        let response_changed = changed;
         ui.label(
             egui::RichText::new(format!("{:.1}", self.settings.thickness))
                 .size(14.0)
                 .color(pal.text),
         );
-        if response.changed() && self.document.selection().is_some() {
+        if response_changed && self.document.selection().is_some() {
             if !self.property_snapshot_taken {
                 self.document.record_history_snapshot();
                 self.property_snapshot_taken = true;
@@ -1886,14 +2124,21 @@ impl ImageEditorApp {
     }
 
     fn save_options_sub_bar(&mut self, ui: &mut egui::Ui) {
+        let lang = self.language.clone();
         let pal = palette(ui.visuals().dark_mode);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             // Right-to-left: first added sits furthest right.
             if ui
-                .checkbox(&mut self.always_ask_location, "Tanya lokasi")
+                .checkbox(
+                    &mut self.always_ask_location,
+                    crate::app::pick(&lang, "Tanya lokasi", "Ask location"),
+                )
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text("Selalu tanya lokasi saat Simpan")
+                .on_hover_text(self.t(
+                    "Selalu tanya lokasi saat Simpan",
+                    "Always ask where to save",
+                ))
                 .changed()
             {
                 self.persist_save_prefs(None);
@@ -1905,7 +2150,7 @@ impl ImageEditorApp {
                 egui::vec2(84.0, 32.0),
                 if padding_on { 1 } else { 0 },
                 true,
-                "Padding 24 px + bingkai teal",
+                self.t("Padding 24 px + bingkai teal", "24 px padding + teal frame"),
             ) {
                 if padding_on {
                     self.document.set_padding(Padding::default());
@@ -1930,7 +2175,11 @@ impl ImageEditorApp {
                         let ctx = ui.ctx().clone();
                         self.schedule_estimate(&ctx);
                     }
-                    ui.label(egui::RichText::new("Kualitas").size(14.0).color(pal.muted));
+                    ui.label(
+                        egui::RichText::new(self.t("Kualitas", "Quality"))
+                            .size(14.0)
+                            .color(pal.muted),
+                    );
                 }
                 ImageFormat::Webp => {
                     if ui
@@ -1995,7 +2244,7 @@ impl ImageEditorApp {
                             egui::vec2(30.0, 28.0),
                             0,
                             self.last_effective_scale > 0.051,
-                            "Perkecil",
+                            self.t("Perkecil", "Zoom out"),
                         ) {
                             self.zoom = Some((self.last_effective_scale / 1.25).clamp(0.05, 8.0));
                         }
@@ -2017,7 +2266,7 @@ impl ImageEditorApp {
                             egui::vec2(30.0, 28.0),
                             0,
                             self.last_effective_scale < 7.99,
-                            "Perbesar",
+                            self.t("Perbesar", "Zoom in"),
                         ) {
                             self.zoom = Some((self.last_effective_scale * 1.25).clamp(0.05, 8.0));
                         }
@@ -2027,7 +2276,7 @@ impl ImageEditorApp {
                             egui::vec2(48.0, 28.0),
                             if self.zoom.is_none() { 1 } else { 0 },
                             true,
-                            "Pas ke jendela",
+                            self.t("Pas ke jendela", "Fit to window"),
                         ) {
                             self.zoom = None;
                             self.pan = egui::Vec2::ZERO;
@@ -2037,12 +2286,16 @@ impl ImageEditorApp {
                     columns[1].vertical_centered(|ui| {
                         let estimate = match self.estimate_bytes {
                             Some(bytes) => format!("± {}", format_bytes_id(bytes)),
-                            None => "menghitung…".to_string(),
+                            None => self.t("menghitung…", "calculating…").to_string(),
                         };
                         let text = match self.format {
                             ImageFormat::Png => format!("PNG • {estimate}"),
                             ImageFormat::Jpeg => {
-                                format!("JPEG • Kualitas {} • {estimate}", self.jpeg_quality)
+                                format!(
+                                    "JPEG • {} {} • {estimate}",
+                                    self.t("Kualitas", "Quality"),
+                                    self.jpeg_quality
+                                )
                             }
                             ImageFormat::Webp => {
                                 if self.webp_lossless {
@@ -2293,8 +2546,12 @@ impl ImageEditorApp {
                 if self.base_has_alpha {
                     draw_checkerboard(painter, image_rect, &pal);
                 }
+                let censor_ready = self.censor_revision == Some(self.document.revision())
+                    && self.document.has_censor_objects();
                 let texture = if self.crop.is_some() {
                     self.base_texture.as_ref().or(self.texture.as_ref())
+                } else if censor_ready {
+                    self.censor_texture.as_ref().or(self.texture.as_ref())
                 } else {
                     self.texture.as_ref()
                 };
@@ -2361,7 +2618,19 @@ impl ImageEditorApp {
     }
 
     fn draw_objects(&self, painter: &egui::Painter, view: &View) {
+        // Preview worker sudah memuat blur/pixelate asli; kotak
+        // placeholder hanya digambar selama worker belum selesai.
+        let censor_ready = self.censor_revision == Some(self.document.revision());
         for object in self.document.objects() {
+            if censor_ready
+                && matches!(
+                    object.shape,
+                    crate::editor_image::Shape::Blur { .. }
+                        | crate::editor_image::Shape::Pixelate { .. }
+                )
+            {
+                continue;
+            }
             draw_shape(
                 painter,
                 view,
@@ -3084,6 +3353,8 @@ impl eframe::App for ImageEditorApp {
 
         // S6: debounced (350 ms) background-thread size estimate.
         self.poll_estimate(&ctx);
+        // S7: preview blur/pixelate dari worker latar.
+        self.poll_censor_preview(&ctx);
         // X with unsaved changes: confirm Simpan / Buang & Keluar / Batal
         // instead of silently killing the editor.
         if ctx.input(|input| input.viewport().close_requested())
