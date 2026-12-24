@@ -565,11 +565,11 @@ jobs:
           public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
           public static void ClickAt(int x, int y) {
             SetCursorPos(x, y);
-            System.Threading.Thread.Sleep(300);
+            System.Threading.Thread.Sleep(900);
             mouse_event(0x0002, 0, 0, 0, IntPtr.Zero);
-            System.Threading.Thread.Sleep(120);
+            System.Threading.Thread.Sleep(450);
             mouse_event(0x0004, 0, 0, 0, IntPtr.Zero);
-            System.Threading.Thread.Sleep(600);
+            System.Threading.Thread.Sleep(900);
           }
           public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
           public static IntPtr FindVisibleWindow(int pid, string title) {
