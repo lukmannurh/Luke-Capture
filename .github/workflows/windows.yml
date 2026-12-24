@@ -685,7 +685,9 @@ jobs:
               [Win32.Cursor]::GetWindowRect($hwnd, [ref]$rect) | Out-Null
               Write-Host "Editor rect $($rect.Left),$($rect.Top)-$($rect.Right),$($rect.Bottom)"
               [Win32.Cursor]::ClickAt($rect.Left + 588, $rect.Top + 64)
-              [Win32.Cursor]::ClickAt($rect.Left + 300, $rect.Top + 300)
+              Start-Sleep -Seconds 1
+              [Win32.Cursor]::ClickAt($rect.Left + 520, $rect.Top + 460)
+              Start-Sleep -Seconds 1
               [System.Windows.Forms.SendKeys]::SendWait('Halo inline')
               Start-Sleep -Seconds 1
             }
