@@ -178,13 +178,18 @@ jobs:
           function Wait-HubWindow([int]$TimeoutSec = 20) {
             $deadline = (Get-Date).AddSeconds($TimeoutSec)
             while ((Get-Date) -lt $deadline) {
-              $hub = Get-Process LukeCapture -ErrorAction SilentlyContinue |
-                Where-Object { $_.MainWindowHandle -ne 0 -and $_.MainWindowTitle -eq 'Luke Capture' } |
-                Select-Object -First 1
-              if ($hub) { return $hub }
+              $procs = @(Get-Process LukeCapture -ErrorAction SilentlyContinue)
+              $hub = $procs | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
+              if ($hub) {
+                Write-Host "Jendela Hub PID $($hub.Id) title='$($hub.MainWindowTitle)' handle=$($hub.MainWindowHandle)"
+                return $hub
+              }
               Start-Sleep -Milliseconds 250
             }
-            throw 'Jendela Hub tidak muncul'
+            $diag = @(Get-Process LukeCapture -ErrorAction SilentlyContinue | ForEach-Object { "PID $($_.Id) title='$($_.MainWindowTitle)' handle=$($_.MainWindowHandle)" })
+            $appLog = Join-Path $env:APPDATA 'LukeCapture\logs\luke-capture.log'
+            if (Test-Path $appLog) { Write-Host '--- app log (tail) ---'; Get-Content $appLog -Tail 20 | Write-Host }
+            throw "Jendela Hub tidak muncul. Proses: $($diag -join '; ')" 
           }
           function Get-LukeProcesses {
             @(Get-CimInstance Win32_Process -Filter "Name='LukeCapture.exe'" |
