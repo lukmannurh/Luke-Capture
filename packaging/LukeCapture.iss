@@ -134,14 +134,13 @@ var
     uninstall-nya sendiri; memeriksa registry di ssPostInstall
     akan selalu terlihat seperti upgrade. }
   WasUpgradeInstall: Boolean;
+  PreviousInstallLocation: String;
 
 function IsUpgradeInstall: Boolean;
-var
-  InstallLocation: String;
 begin
   Result := RegQueryStringValue(HKCU,
     'Software\Microsoft\Windows\CurrentVersion\Uninstall\{7F3D2E4A-9B61-4C2D-8E5A-1A2B3C4D5E6F}_is1',
-    'InstallLocation', InstallLocation);
+    'InstallLocation', PreviousInstallLocation);
 end;
 
 function InitializeSetup: Boolean;
@@ -198,8 +197,14 @@ begin
   if CurStep <> ssPostInstall then
     Exit;
   ConfigPath := ExpandConstant('{app}\config.toml');
-  { Upgrade / config yang sudah ada: jangan pernah ditimpa. }
-  if FileExists(ConfigPath) or WasUpgradeInstall then
+  { Upgrade folder yang sama / config yang sudah ada: jangan
+    pernah ditimpa. Entri uninstall lama di folder LAIN (mis.
+    sisa uninstall CI) bukan upgrade folder ini. }
+  if FileExists(ConfigPath) then
+    Exit;
+  if WasUpgradeInstall and
+     (CompareText(RemoveBackslashUnlessRoot(PreviousInstallLocation),
+        RemoveBackslashUnlessRoot(ExpandConstant('{app}'))) = 0) then
     Exit;
   if (not WizardSilent) and (MediaPage <> nil) and (MediaPage.SelectedValueIndex = 1) then
     MediaDir := ExpandConstant('{app}\Captures')
