@@ -937,7 +937,10 @@ fn record_validation_failure_dialog(partial: &Path, error: &Mp4ValidationError) 
 /// memilih Simpan/Simpan Sebagai/Buang di layar Review.
 pub fn run_review_file(path: PathBuf) -> Result<(), String> {
     if !path.is_file() {
-        return Err(format!("Berkas rekaman tidak ditemukan: {}", path.display()));
+        return Err(format!(
+            "Berkas rekaman tidak ditemukan: {}",
+            path.display()
+        ));
     }
     let validation = validate_mp4(&path).map_err(|error| error.to_string())?;
     let report = Mp4FinalizeReport {
