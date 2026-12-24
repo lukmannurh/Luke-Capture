@@ -158,7 +158,37 @@ jobs:
           $ErrorActionPreference = 'Stop'
           Add-Type -Namespace Win32 -Name Native -MemberDefinition @'
           [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+          [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+          [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr hWnd, System.Text.StringBuilder lpString, int nMaxCount);
+          [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+          [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
+          public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+          public static System.Collections.Generic.List<string> WindowsOf(int pid) {
+            var found = new System.Collections.Generic.List<string>();
+            EnumWindows((hWnd, lParam) => {
+              uint owner; GetWindowThreadProcessId(hWnd, out owner);
+              if (owner == (uint)pid) {
+                var sb = new System.Text.StringBuilder(256);
+                GetWindowText(hWnd, sb, 256);
+                found.Add(hWnd.ToInt64() + "|" + IsWindowVisible(hWnd) + "|" + sb.ToString());
+              }
+              return true;
+            }, IntPtr.Zero);
+            return found;
+          }
           '@
+          function Find-HubHwnd {
+            foreach ($proc in @(Get-Process LukeCapture -ErrorAction SilentlyContinue)) {
+              foreach ($entry in [Win32.Native]::WindowsOf($proc.Id)) {
+                $parts = $entry -split '\|', 3
+                Write-Host "  window PID $($proc.Id) hwnd=$($parts[0]) visible=$($parts[1]) title='$($parts[2])'"
+                if ($parts[2] -eq 'Luke Capture' -and $parts[1] -eq 'True') {
+                  return [IntPtr][int64]$parts[0]
+                }
+              }
+            }
+            return [IntPtr]::Zero
+          }
           New-Item -ItemType Directory -Force ci-app | Out-Null
           Copy-Item dist/LukeCapture.exe ci-app/LukeCapture.exe -Force
           function Write-CiConfig([bool]$CloseToTray) {
@@ -178,18 +208,13 @@ jobs:
           function Wait-HubWindow([int]$TimeoutSec = 20) {
             $deadline = (Get-Date).AddSeconds($TimeoutSec)
             while ((Get-Date) -lt $deadline) {
-              $procs = @(Get-Process LukeCapture -ErrorAction SilentlyContinue)
-              $hub = $procs | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
-              if ($hub) {
-                Write-Host "Jendela Hub PID $($hub.Id) title='$($hub.MainWindowTitle)' handle=$($hub.MainWindowHandle)"
-                return $hub
-              }
-              Start-Sleep -Milliseconds 250
+              $hwnd = Find-HubHwnd
+              if ($hwnd -ne [IntPtr]::Zero) { return $hwnd }
+              Start-Sleep -Milliseconds 500
             }
-            $diag = @(Get-Process LukeCapture -ErrorAction SilentlyContinue | ForEach-Object { "PID $($_.Id) title='$($_.MainWindowTitle)' handle=$($_.MainWindowHandle)" })
             $appLog = Join-Path $env:APPDATA 'LukeCapture\logs\luke-capture.log'
             if (Test-Path $appLog) { Write-Host '--- app log (tail) ---'; Get-Content $appLog -Tail 20 | Write-Host }
-            throw "Jendela Hub tidak muncul. Proses: $($diag -join '; ')" 
+            throw 'Jendela Hub (judul Luke Capture) tidak muncul'
           }
           function Get-LukeProcesses {
             @(Get-CimInstance Win32_Process -Filter "Name='LukeCapture.exe'" |
@@ -200,11 +225,11 @@ jobs:
           # Skenario A: close_to_tray=false (default) -> WM_CLOSE = 0 proses <= 3 dtk.
           Write-CiConfig $false
           $hubProc = Start-Process -FilePath ci-app/LukeCapture.exe -ArgumentList '--hub' -PassThru
-          $hub = Wait-HubWindow
+          $hubHwnd = Wait-HubWindow
           Start-Sleep -Seconds 1
           Write-Host "Proses sebelum WM_CLOSE (close_to_tray=false): $(Get-LukeProcesses)"
           $sw = [System.Diagnostics.Stopwatch]::StartNew()
-          [Win32.Native]::PostMessage($hub.MainWindowHandle, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
+          [Win32.Native]::PostMessage($hubHwnd, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
           while ($sw.Elapsed.TotalSeconds -lt 3) {
             if (-not (Get-Process LukeCapture -ErrorAction SilentlyContinue)) { break }
             Start-Sleep -Milliseconds 100
@@ -217,10 +242,10 @@ jobs:
           # Skenario B: close_to_tray=true -> Hub keluar, hanya --tray tersisa.
           Write-CiConfig $true
           $hubProc = Start-Process -FilePath ci-app/LukeCapture.exe -ArgumentList '--hub' -PassThru
-          $hub = Wait-HubWindow
+          $hubHwnd = Wait-HubWindow
           Start-Sleep -Seconds 2
           Write-Host "Proses sebelum WM_CLOSE (close_to_tray=true): $(Get-LukeProcesses)"
-          [Win32.Native]::PostMessage($hub.MainWindowHandle, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
+          [Win32.Native]::PostMessage($hubHwnd, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
           $deadline = (Get-Date).AddSeconds(10)
           do {
             Start-Sleep -Milliseconds 250
