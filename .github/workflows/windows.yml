@@ -431,6 +431,8 @@ jobs:
           # mengaktifkan autostart sendiri) WAJIB hilang saat uninstall
           # Inno lewat [Registry] uninsdeletevalue.
           $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+          # Runner segar bisa belum punya kunci Run sama sekali.
+          if (-not (Test-Path $runKey)) { New-Item -Path $runKey -Force | Out-Null }
           New-ItemProperty -Path $runKey -Name 'LukeCapture' -Value '"C:\dummy\LukeCapture.exe" --tray' -Force | Out-Null
           $run = Get-ItemProperty $runKey
           if ($run.PSObject.Properties.Name -notcontains 'LukeCapture') { throw 'Dummy Run LukeCapture gagal ditulis sebelum uji uninstall Inno' }
@@ -486,6 +488,8 @@ jobs:
           # RC7 Tahap 1 (1.1): dummy Run\LukeCapture WAJIB hilang saat
           # uninstall MSI lewat RemoveRegistryValue removeOnUninstall.
           $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+          # Runner segar bisa belum punya kunci Run sama sekali.
+          if (-not (Test-Path $runKey)) { New-Item -Path $runKey -Force | Out-Null }
           New-ItemProperty -Path $runKey -Name 'LukeCapture' -Value '"C:\dummy\LukeCapture.exe" --tray' -Force | Out-Null
           $run = Get-ItemProperty $runKey
           if ($run.PSObject.Properties.Name -notcontains 'LukeCapture') { throw 'Dummy Run LukeCapture gagal ditulis sebelum uji uninstall MSI' }

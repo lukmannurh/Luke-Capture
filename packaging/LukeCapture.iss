@@ -98,13 +98,15 @@ Filename: "{app}\{#AppExeName}"; Description: "Launch Luke Capture"; Flags: nowa
 
 ; RC7 Tahap 1 (audit RC6 1.1): cabut nilai Run\LukeCapture saat
 ; uninstall, termasuk bila pengguna pernah mengaktifkan "Jalankan
-; saat Windows menyala" sendiri di Pengaturan. ValueType: none +
-; dontcreatekey = installer TIDAK membuat kunci/nilai apa pun saat
-; install (anti-background: tidak ada entri Startup default);
-; uninsdeletevalue hanya dicatat ke uninstall log untuk dihapus
-; saat uninstall. Dibuktikan langkah CI "dummy Run -> uninstall".
+; saat Windows menyala" sendiri di Pengaturan. ValueType: none =
+; installer TIDAK membuat NILAI Run\LukeCapture saat install
+; (anti-background: tidak ada entri Startup default); kunci Run
+; standar Windows boleh dibuat kosong bila belum ada, agar entri
+; uninsdeletevalue pasti tercatat di uninstall log (dontcreatekey
+; akan melewatkan entri ini di mesin tanpa kunci Run, terbukti di
+; CI runner). Dibuktikan langkah CI "dummy Run -> uninstall".
 [Registry]
-Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "LukeCapture"; Flags: uninsdeletevalue dontcreatekey noerror
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "LukeCapture"; Flags: uninsdeletevalue noerror
 
 [Messages]
 FinishedLabel=Luke Capture terpasang. Buka dari Start Menu atau ikon Luke Capture di system tray (^). Klik kiri ikon tray membuka Control Hub.
