@@ -280,6 +280,12 @@ impl Mp4Writer {
         } else {
             EncoderMode::Software
         };
+        crate::logging::log(&format!(
+            "mp4-writer mode={} hardware=[{}] path={}",
+            mode.name(),
+            probe.encoders.join(", "),
+            path.display()
+        ));
         let inner = match create_inner(path, config, mode) {
             Ok(inner) => inner,
             Err(error) if mode == EncoderMode::HardwarePreferred => {
@@ -725,10 +731,11 @@ fn create_inner(
         attributes
             .SetUINT32(&MF_SINK_WRITER_DISABLE_THROTTLING, 0)
             .map_err(|error| mf_error("Atribut throttling gagal", error))?;
-        // moov sebelum mdat bila sink mendukung (Windows 8+, file lokal
-        // seekable). Atribut yang tidak dikenal diabaikan sink; kegagalan
-        // SetUINT32 di sini tidak boleh menggagalkan rekaman.
-        let _ = attributes.SetUINT32(&MF_MPEG4SINK_MOOV_BEFORE_MDAT, 1);
+        // MF_MPEG4SINK_MOOV_BEFORE_MDAT sengaja TIDAK dipakai: sink harus
+        // menyalin/remux seluruh file saat Finalize (IO ganda di laptop
+        // lama) dan jalur itu gagal E_ACCESSDENIED di runner Windows
+        // Server CI. moov di akhir file tetap diputar normal oleh
+        // pemutar lokal; faststart hanya penting untuk streaming web.
         let wide: Vec<u16> = path.to_string_lossy().encode_utf16().chain([0]).collect();
         let writer =
             MFCreateSinkWriterFromURL(PCWSTR(wide.as_ptr()), None::<&IMFByteStream>, &attributes)
