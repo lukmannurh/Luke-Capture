@@ -45,7 +45,9 @@ SolidCompression=yes
 WizardStyle=modern
 ; Per-user tanpa UAC: instalasi hanya untuk pengguna saat ini.
 PrivilegesRequired=lowest
-PrivilegesRequiredOverridesAllowed=none
+; PrivilegesRequiredOverridesAllowed sengaja kosong (default): tidak ada
+; override commandline/dialog, selalu per-user. Nilai "none" tidak sah
+; di Inno Setup 6 (hanya commandline/dialog) dan menggagalkan ISCC.
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 CloseApplications=yes
