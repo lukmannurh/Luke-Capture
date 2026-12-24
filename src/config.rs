@@ -917,8 +917,9 @@ pub fn translate(language: Language, key: TextKey) -> &'static str {
         (En, Fullscreen) => "Fullscreen",
         (Id, RecordScreen) => "Rekam Layar",
         (En, RecordScreen) => "Record Screen",
-        (Id, OpenEditor) => "Buka Editor",
-        (En, OpenEditor) => "Open Editor",
+        // RC7 Tahap 3 (master 3.9): langsung dialog pilih gambar.
+        (Id, OpenEditor) => "Edit Gambar (File)",
+        (En, OpenEditor) => "Edit Image (File)",
         (Id, Pin) => "Sematkan",
         (En, Pin) => "Pin",
         (Id, OutputFolder) => "Folder Hasil",

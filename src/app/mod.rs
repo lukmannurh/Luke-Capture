@@ -499,6 +499,74 @@ pub fn review_save_decision(ask_save_location: bool) -> ReviewSaveDecision {
     }
 }
 
+/// Durasi umpan balik "✓ Tersalin!" (RC7 Tahap 3, master 3.3):
+/// 1,8 detik, di tengah rentang 1,5-2 detik yang diminta.
+pub const COPIED_FEEDBACK_MS: u64 = 1_800;
+
+/// Label tombol saat umpan balik salin aktif.
+pub const COPIED_LABEL: &str = "✓ Tersalin!";
+
+/// Mesin state umpan balik tombol Salin, murni dan dapat diuji:
+/// diam -> aktif (salin berhasil) -> diam lagi setelah
+/// [`COPIED_FEEDBACK_MS`]. Salin ulang saat aktif memperpanjang
+/// tenggat dari klik terakhir; kegagalan salin membersihkan state
+/// agar label hijau tidak pernah tampil untuk salinan yang gagal.
+/// Waktu memakai milidetik monoton dari pemanggil (egui `input.time`
+/// atau `unix_ms_now`), bukan jam dinding di dalam state ini.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CopiedFeedback {
+    active_until_ms: Option<u64>,
+}
+
+impl CopiedFeedback {
+    pub const fn new() -> Self {
+        Self {
+            active_until_ms: None,
+        }
+    }
+
+    /// Salin berhasil pada `now_ms`: label hijau tampil sampai
+    /// `now_ms + COPIED_FEEDBACK_MS` (eksklusif).
+    pub fn trigger(&mut self, now_ms: u64) {
+        self.active_until_ms = Some(now_ms.saturating_add(COPIED_FEEDBACK_MS));
+    }
+
+    /// Salin gagal: tidak ada umpan balik hijau.
+    pub fn clear(&mut self) {
+        self.active_until_ms = None;
+    }
+
+    pub fn is_active(&self, now_ms: u64) -> bool {
+        self.active_until_ms.is_some_and(|until| now_ms < until)
+    }
+
+    /// Sisa tampil dalam milidetik (0 bila tidak aktif); pemanggil
+    /// memakainya untuk menjadwalkan repaint tepat saat label
+    /// kembali normal.
+    pub fn remaining_ms(&self, now_ms: u64) -> u64 {
+        self.active_until_ms
+            .map(|until| until.saturating_sub(now_ms))
+            .unwrap_or(0)
+    }
+
+    /// Label yang harus digambar tombol pada `now_ms`.
+    pub fn label<'a>(&self, now_ms: u64, normal: &'a str) -> &'a str {
+        if self.is_active(now_ms) {
+            COPIED_LABEL
+        } else {
+            normal
+        }
+    }
+}
+
+/// Lebar konten terpusat untuk jendela yang di-maximize/fullscreen
+/// (RC7 Tahap 3, master 3.1): konten tidak pernah lebih lebar dari
+/// `max_width` sehingga tombol tidak melar memenuhi layar 1366/1920,
+/// dan tidak pernah negatif/melebihi ruang yang tersedia.
+pub fn centered_content_width(available: f32, max_width: f32) -> f32 {
+    available.max(0.0).min(max_width.max(0.0))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -762,5 +830,55 @@ mod tests {
         );
         // Default preferensi memang ON.
         assert!(UiPrefs::default().ask_save_location);
+    }
+
+    #[test]
+    fn copied_feedback_transitions_idle_active_idle() {
+        let mut feedback = CopiedFeedback::new();
+        // Diam: label normal, tidak aktif di waktu berapa pun.
+        assert!(!feedback.is_active(0));
+        assert!(!feedback.is_active(10_000));
+        assert_eq!(feedback.label(10_000, "Salin"), "Salin");
+        assert_eq!(feedback.remaining_ms(10_000), 0);
+
+        // Salin berhasil pada t=1000: hijau 1,8 detik.
+        feedback.trigger(1_000);
+        assert!(feedback.is_active(1_000));
+        assert!(feedback.is_active(1_000 + COPIED_FEEDBACK_MS - 1));
+        assert_eq!(feedback.label(1_500, "Salin"), "✓ Tersalin!");
+        assert_eq!(feedback.remaining_ms(1_500), COPIED_FEEDBACK_MS - 500);
+
+        // Tepat di tenggat: kembali normal (eksklusif).
+        assert!(!feedback.is_active(1_000 + COPIED_FEEDBACK_MS));
+        assert_eq!(feedback.label(1_000 + COPIED_FEEDBACK_MS, "Salin"), "Salin");
+        assert_eq!(feedback.remaining_ms(1_000 + COPIED_FEEDBACK_MS), 0);
+    }
+
+    #[test]
+    fn copied_feedback_retrigger_extends_and_failure_clears() {
+        let mut feedback = CopiedFeedback::new();
+        feedback.trigger(0);
+        // Klik ulang saat masih hijau: tenggat dari klik terakhir.
+        feedback.trigger(1_500);
+        assert!(feedback.is_active(1_500 + COPIED_FEEDBACK_MS - 1));
+        assert!(!feedback.is_active(1_500 + COPIED_FEEDBACK_MS));
+
+        // Kegagalan salin tidak boleh menyisakan label hijau.
+        feedback.trigger(5_000);
+        feedback.clear();
+        assert!(!feedback.is_active(5_100));
+        assert_eq!(feedback.label(5_100, "Salin Path"), "Salin Path");
+    }
+
+    #[test]
+    fn centered_content_width_caps_at_max_and_available() {
+        // Layar maximize 1366/1920: konten berhenti di max-width.
+        assert_eq!(centered_content_width(1366.0, 860.0), 860.0);
+        assert_eq!(centered_content_width(1920.0, 640.0), 640.0);
+        // Jendela kecil: pakai semua ruang yang ada.
+        assert_eq!(centered_content_width(488.0, 640.0), 488.0);
+        // Input degenerate tidak menghasilkan lebar negatif.
+        assert_eq!(centered_content_width(-10.0, 640.0), 0.0);
+        assert_eq!(centered_content_width(800.0, 0.0), 0.0);
     }
 }

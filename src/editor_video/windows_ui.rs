@@ -37,6 +37,7 @@ pub struct VideoEditorApp {
     child: Option<Child>,
     progress_rx: Option<mpsc::Receiver<String>>,
     ffmpeg: Option<PathBuf>,
+    style_applied: bool,
 }
 
 impl VideoEditorApp {
@@ -84,6 +85,7 @@ impl VideoEditorApp {
             child: None,
             progress_rx: None,
             ffmpeg,
+            style_applied: false,
         })
     }
 
@@ -270,6 +272,22 @@ impl VideoEditorApp {
 
 impl eframe::App for VideoEditorApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        // Design + efek 4-state yang sama dengan Hub/Editor
+        // (master 3.4); F11 fullscreen (master 3.1).
+        if !self.style_applied {
+            self.style_applied = true;
+            let ctx = ui.ctx().clone();
+            let theme = crate::config::Config::load(&crate::config::default_config_path())
+                .map(|config| config.theme)
+                .unwrap_or_default();
+            let dark = theme.resolves_dark(ui.visuals().dark_mode);
+            crate::app::windows::apply_design(&ctx, dark);
+        }
+        if ui.input(|input| input.key_pressed(egui::Key::F11)) {
+            let fullscreen = ui.input(|input| input.viewport().fullscreen.unwrap_or(false));
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fullscreen));
+        }
         if let Some(receiver) = &self.progress_rx {
             while let Ok(line) = receiver.try_recv() {
                 if let Some(progress) =
@@ -306,15 +324,24 @@ impl eframe::App for VideoEditorApp {
             ui.horizontal_wrapped(|ui| {
                 if ui
                     .button(if self.playing { "Pause" } else { "Play" })
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .clicked()
                 {
                     self.playing = !self.playing;
                 }
-                if ui.button("Frame -").clicked() {
+                if ui
+                    .button("Frame -")
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
                     self.timeline.step_frames(-1);
                     self.texture = None;
                 }
-                if ui.button("Frame +").clicked() {
+                if ui
+                    .button("Frame +")
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
                     self.timeline.step_frames(1);
                     self.texture = None;
                 }
@@ -327,10 +354,18 @@ impl eframe::App for VideoEditorApp {
                     self.timeline.scrub_to(Duration::from_secs_f64(playhead));
                     self.texture = None;
                 }
-                if ui.button("Zoom +").clicked() {
+                if ui
+                    .button("Zoom +")
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
                     self.timeline.zoom_by(1.25);
                 }
-                if ui.button("Zoom -").clicked() {
+                if ui
+                    .button("Zoom -")
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
                     self.timeline.zoom_by(0.8);
                 }
             });
@@ -359,11 +394,13 @@ impl eframe::App for VideoEditorApp {
                 );
             });
             ui.horizontal_wrapped(|ui| {
-                ui.checkbox(&mut self.crop_enabled, "Crop");
+                ui.checkbox(&mut self.crop_enabled, "Crop")
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
                 for (index, label) in ["x", "y", "w", "h"].into_iter().enumerate() {
                     ui.add(egui::DragValue::new(&mut self.crop[index]).prefix(format!("{label} ")));
                 }
-                ui.checkbox(&mut self.muted, "Mute");
+                ui.checkbox(&mut self.muted, "Mute")
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
                 ui.add(egui::Slider::new(&mut self.volume, 0.0..=2.0).text("Volume"));
                 egui::ComboBox::from_label("Kecepatan")
                     .selected_text(self.speed.label())
@@ -381,24 +418,49 @@ impl eframe::App for VideoEditorApp {
         });
         egui::Panel::bottom("video-export").show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                if ui.button("Export MP4").clicked() {
+                if ui
+                    .button("Export MP4")
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
                     self.export("mp4");
                 }
-                if ui.button("Lossless trim").clicked() {
+                if ui
+                    .button("Lossless trim")
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
                     self.export("lossless");
                 }
                 ui.add(egui::Slider::new(&mut self.gif_fps, 5..=30).text("GIF FPS"));
                 ui.add(egui::Slider::new(&mut self.gif_width, 240..=1280).text("GIF lebar"));
-                if ui.button("Export GIF").clicked() {
+                if ui
+                    .button("Export GIF")
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
                     self.export("gif");
                 }
-                if ui.button("Export WebM").clicked() {
+                if ui
+                    .button("Export WebM")
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
                     self.export("webm");
                 }
-                if ui.button("Remux fragmented MP4").clicked() {
+                if ui
+                    .button("Remux fragmented MP4")
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
                     self.export("remux");
                 }
-                if self.child.is_some() && ui.button("Batalkan export").clicked() {
+                if self.child.is_some()
+                    && ui
+                        .button("Batalkan export")
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                {
                     if let Some(child) = &mut self.child {
                         let _ = child.kill();
                         let _ = child.wait();

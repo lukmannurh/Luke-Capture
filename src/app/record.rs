@@ -1,6 +1,7 @@
 use super::windows::{
-    action_dialog, append_zoom_marker, capture_gdi_cursor, clear_zoom_markers,
-    copy_text_to_clipboard, dpi_scale, last_save_dir_or, list_monitors, load_ui_prefs,
+    ActionCopy, HubIcon, action_dialog, action_dialog_with_copy, append_zoom_marker, apply_design,
+    capture_gdi_cursor, centered_column, clear_zoom_markers, copy_text_to_clipboard, dpi_scale,
+    hub_button, hub_button_state, last_save_dir_or, list_monitors, load_ui_prefs,
     move_file_with_fallback, read_zoom_markers, run_countdown, save_as_dialog, scaled, segoe_font,
     spawn_mode, spawn_mode_args_list, toast, unix_ms_now, virtual_screen_rect,
 };
@@ -977,13 +978,17 @@ fn review_recording(
         status: String::new(),
         play_error: None,
         finished: false,
+        copied: super::CopiedFeedback::new(),
+        applied_dark: None,
     };
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Glow,
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("Luke Capture - Review Rekaman")
             .with_inner_size([640.0, 640.0])
-            .with_min_inner_size([520.0, 480.0]),
+            .with_min_inner_size([520.0, 480.0])
+            .with_maximize_button(true)
+            .with_resizable(true),
         ..Default::default()
     };
     let result = eframe::run_native(
@@ -1014,6 +1019,9 @@ struct ReviewApp {
     status: String,
     play_error: Option<String>,
     finished: bool,
+    /// Umpan balik hijau "✓ Tersalin!" tombol Salin Path.
+    copied: super::CopiedFeedback,
+    applied_dark: Option<bool>,
 }
 
 impl ReviewApp {
@@ -1158,85 +1166,164 @@ impl ReviewApp {
 impl eframe::App for ReviewApp {
     fn ui(&mut self, root_ui: &mut eframe::egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = root_ui.ctx().clone();
+        if self.applied_dark.is_none() {
+            let dark = crate::config::ThemeMode::parse(&load_ui_prefs().theme)
+                .unwrap_or_default()
+                .resolves_dark(root_ui.visuals().dark_mode);
+            self.applied_dark = Some(dark);
+            apply_design(&ctx, dark);
+        }
+        let dark = self.applied_dark.unwrap_or(false);
+        if ctx.input(|input| input.key_pressed(eframe::egui::Key::F11)) {
+            let fullscreen = ctx.input(|input| input.viewport().fullscreen.unwrap_or(false));
+            ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Fullscreen(!fullscreen));
+        }
         if ctx.input(|input| input.viewport().close_requested()) && !self.finished {
             // X = Kembali ke Hub: temp dipertahankan, bukan dibuang.
             self.back_to_hub();
         }
+        // Repaint tepat saat label hijau Salin Path berakhir.
+        let now_ms = (ctx.input(|input| input.time) * 1000.0) as u64;
+        if self.copied.is_active(now_ms) {
+            ctx.request_repaint_after(std::time::Duration::from_millis(
+                self.copied.remaining_ms(now_ms).max(1),
+            ));
+        }
         eframe::egui::CentralPanel::default().show(root_ui, |ui| {
-            ui.heading("Review Rekaman");
-            ui.label(&self.summary);
-            ui.add_space(6.0);
-            if self.texture.is_none()
-                && let Some(thumb) = &self.thumbnail
-            {
-                let image = eframe::egui::ColorImage::from_rgba_unmultiplied(
-                    [thumb.width as usize, thumb.height as usize],
-                    &thumb.rgba,
-                );
-                self.texture = Some(ctx.load_texture(
-                    "luke-capture-review-thumbnail",
-                    image,
-                    eframe::egui::TextureOptions::LINEAR,
-                ));
-            }
-            if let (Some(texture), Some(thumb)) = (&self.texture, &self.thumbnail) {
-                ui.image((
-                    texture.id(),
-                    eframe::egui::vec2(thumb.width as f32, thumb.height as f32),
-                ));
-            } else {
-                ui.label("Thumbnail frame pertama tidak tersedia; validasi Source Reader di atas tetap berlaku.");
-            }
-            ui.add_space(6.0);
-            if let Some(saved) = &self.saved_path {
-                ui.label(format!("Tersimpan: {}", saved.display()));
-            } else {
-                ui.label(format!(
-                    "Belum disimpan permanen (temp Review): {}",
-                    self.temp_path.display()
-                ));
-            }
-            if !self.status.is_empty() {
-                ui.label(&self.status);
-            }
-            if let Some(error) = &self.play_error {
-                ui.colored_label(eframe::egui::Color32::RED, error);
-            }
-            ui.add_space(8.0);
-            let saved = self.saved_path.is_some();
-            ui.horizontal_wrapped(|ui| {
-                let button = |ui: &mut eframe::egui::Ui, label: &str, enabled: bool| {
-                    ui.add_enabled(
-                        enabled,
-                        eframe::egui::Button::new(label)
-                            .min_size(eframe::egui::vec2(148.0, 40.0)),
+            // Maximize/fullscreen: konten terpusat max-width,
+            // tombol tidak melar (master 3.1).
+            centered_column(ui, 760.0, |ui| {
+                ui.heading("Review Rekaman");
+                ui.label(&self.summary);
+                ui.add_space(6.0);
+                if self.texture.is_none()
+                    && let Some(thumb) = &self.thumbnail
+                {
+                    let image = eframe::egui::ColorImage::from_rgba_unmultiplied(
+                        [thumb.width as usize, thumb.height as usize],
+                        &thumb.rgba,
+                    );
+                    self.texture = Some(ctx.load_texture(
+                        "luke-capture-review-thumbnail",
+                        image,
+                        eframe::egui::TextureOptions::LINEAR,
+                    ));
+                }
+                if let (Some(texture), Some(thumb)) = (&self.texture, &self.thumbnail) {
+                    // Thumbnail tidak melebihi lebar konten terpusat.
+                    let max_w = ui.available_width();
+                    let scale = (max_w / thumb.width.max(1) as f32).min(1.0);
+                    ui.image((
+                        texture.id(),
+                        eframe::egui::vec2(
+                            thumb.width as f32 * scale,
+                            thumb.height as f32 * scale,
+                        ),
+                    ));
+                } else {
+                    ui.label("Thumbnail frame pertama tidak tersedia; validasi Source Reader di atas tetap berlaku.");
+                }
+                ui.add_space(6.0);
+                if let Some(saved) = &self.saved_path {
+                    ui.label(format!("Tersimpan: {}", saved.display()));
+                } else {
+                    ui.label(format!(
+                        "Belum disimpan permanen (temp Review): {}",
+                        self.temp_path.display()
+                    ));
+                }
+                if !self.status.is_empty() {
+                    ui.label(&self.status);
+                }
+                if let Some(error) = &self.play_error {
+                    ui.colored_label(eframe::egui::Color32::RED, error);
+                }
+                ui.add_space(8.0);
+                let saved = self.saved_path.is_some();
+                // Tombol 4-state yang sama dengan Hub (master 3.4);
+                // disabled redup tegas, Salin Path hijau saat
+                // tersalin (master 3.3).
+                ui.horizontal_wrapped(|ui| {
+                    let size = eframe::egui::vec2(168.0, 42.0);
+                    if hub_button(ui, dark, "Putar", "Putar rekaman", size, 0).clicked() {
+                        self.play();
+                    }
+                    if hub_button(ui, dark, "Edit / Trim Video", "Buka editor video", size, 0)
+                        .clicked()
+                    {
+                        self.edit_trim();
+                    }
+                    if hub_button_state(
+                        ui,
+                        dark,
+                        None,
+                        "Simpan",
+                        "Simpan rekaman permanen",
+                        size,
+                        1,
+                        !saved,
                     )
-                    .on_hover_cursor(eframe::egui::CursorIcon::PointingHand)
                     .clicked()
-                };
-                if button(ui, "Putar", true) {
-                    self.play();
-                }
-                if button(ui, "Edit / Trim Video", true) {
-                    self.edit_trim();
-                }
-                if button(ui, "Simpan", !saved) {
-                    self.save_primary();
-                }
-                if button(ui, "Simpan Sebagai...", true) {
-                    self.save_as();
-                }
-                if button(ui, "Salin Path", true) {
-                    let path = self.current_path().display().to_string();
-                    ctx.copy_text(path);
-                    self.status = "Path tersalin ke clipboard.".to_string();
-                }
-                if button(ui, "Buang", !saved) {
-                    self.discard();
-                }
-                if button(ui, "Kembali ke Hub", true) {
-                    self.back_to_hub();
-                }
+                    {
+                        self.save_primary();
+                    }
+                    if hub_button(
+                        ui,
+                        dark,
+                        "Simpan Sebagai...",
+                        "Pilih lokasi simpan",
+                        size,
+                        0,
+                    )
+                    .clicked()
+                    {
+                        self.save_as();
+                    }
+                    let copied_active = self.copied.is_active(now_ms);
+                    if hub_button_state(
+                        ui,
+                        dark,
+                        Some(HubIcon::Copy),
+                        self.copied.label(now_ms, "Salin Path"),
+                        "Salin path file ke clipboard",
+                        size,
+                        if copied_active { 3 } else { 0 },
+                        true,
+                    )
+                    .clicked()
+                    {
+                        let path = self.current_path().display().to_string();
+                        match copy_text_to_clipboard(&path) {
+                            Ok(()) => {
+                                self.copied.trigger(now_ms);
+                                self.status = "✓ Path tersalin ke clipboard.".to_string();
+                            }
+                            Err(error) => {
+                                self.copied.clear();
+                                self.status = format!("Gagal menyalin path: {error}");
+                            }
+                        }
+                    }
+                    if hub_button_state(
+                        ui,
+                        dark,
+                        None,
+                        "Buang",
+                        "Buang rekaman temp",
+                        size,
+                        2,
+                        !saved,
+                    )
+                    .clicked()
+                    {
+                        self.discard();
+                    }
+                    if hub_button(ui, dark, "Kembali ke Hub", "Kembali ke Menu Utama", size, 0)
+                        .clicked()
+                    {
+                        self.back_to_hub();
+                    }
+                });
             });
         });
         if self.finished {
@@ -1279,7 +1366,9 @@ fn review_fallback_dialog(
             },
             report.encoder_mode.name(),
         );
-        match action_dialog(
+        // Salin Path (indeks 4) di dalam dialog: hijau
+        // "✓ Tersalin!" + toast, dialog tetap terbuka (master 3.3).
+        match action_dialog_with_copy(
             "Review Rekaman",
             &body,
             &[
@@ -1291,6 +1380,8 @@ fn review_fallback_dialog(
                 "Buang",
                 "Kembali ke Hub",
             ],
+            4,
+            ActionCopy::Text(current.display().to_string()),
         ) {
             Some(0) => play_video_or_help(&current),
             Some(1) => {

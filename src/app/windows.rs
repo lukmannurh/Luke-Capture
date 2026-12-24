@@ -1,7 +1,8 @@
 use super::{
-    CaptureFinish, CloseAction, HOTKEY_FULLSCREEN, HOTKEY_PRINT_SCREEN, HOTKEY_RECORD,
-    HOTKEY_REGION, HOTKEY_ZOOM, IMAGE_SAVE_FILTERS, UiPrefs, ZoomMarker, capture_finish,
-    close_action, hotkey_problems, image_filter_index, parse_hotkey, text as ui_text,
+    CaptureFinish, CloseAction, CopiedFeedback, HOTKEY_FULLSCREEN, HOTKEY_PRINT_SCREEN,
+    HOTKEY_RECORD, HOTKEY_REGION, HOTKEY_ZOOM, IMAGE_SAVE_FILTERS, UiPrefs, ZoomMarker,
+    capture_finish, centered_content_width, close_action, hotkey_problems, image_filter_index,
+    parse_hotkey, text as ui_text,
 };
 use crate::capture::windows::capture_with_fallback;
 use crate::config::{Config, ThemeMode, UpdateChannel, app_data_directory, default_config_path};
@@ -540,11 +541,50 @@ fn palette(dark: bool) -> Palette {
     }
 }
 
+/// Campur dua warna (`amount` 0 = `a`, 1 = `b`) untuk tint
+/// hover/pressed/focus tanpa menambah dependensi.
+fn mix_color(
+    a: eframe::egui::Color32,
+    b: eframe::egui::Color32,
+    amount: f32,
+) -> eframe::egui::Color32 {
+    let amount = amount.clamp(0.0, 1.0);
+    let channel = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * amount).round() as u8;
+    eframe::egui::Color32::from_rgb(
+        channel(a.r(), b.r()),
+        channel(a.g(), b.g()),
+        channel(a.b(), b.b()),
+    )
+}
+
+/// Kolom konten terpusat berbatas max-width (RC7 Tahap 3, master
+/// 3.1): saat Hub/Pengaturan/Pre-Record di-maximize atau fullscreen
+/// di layar 1366/1920, konten berhenti di `max_width` dan tetap di
+/// tengah; tombol tidak melar memenuhi layar.
+pub(crate) fn centered_column(
+    ui: &mut eframe::egui::Ui,
+    max_width: f32,
+    add_contents: impl FnOnce(&mut eframe::egui::Ui),
+) {
+    let rect = ui.available_rect_before_wrap();
+    let width = centered_content_width(rect.width(), max_width);
+    let child = eframe::egui::Rect::from_min_size(
+        eframe::egui::pos2(rect.center().x - width / 2.0, rect.top()),
+        eframe::egui::vec2(width, rect.height()),
+    );
+    ui.scope_builder(
+        eframe::egui::UiBuilder::new()
+            .max_rect(child)
+            .layout(eframe::egui::Layout::top_down(eframe::egui::Align::Min)),
+        add_contents,
+    );
+}
+
 /// Applies the RC5 type scale (title 19, body/button 14, primary 15
 /// semibold, caption 12 minimum — nothing below 12) and palette.
 /// Segoe UI is the Windows system sans egui picks up via `system_fonts`.
-fn apply_design(ctx: &eframe::egui::Context, dark: bool) {
-    use eframe::egui::{Color32, CornerRadius, FontFamily, FontId, Stroke, TextStyle, Visuals};
+pub(crate) fn apply_design(ctx: &eframe::egui::Context, dark: bool) {
+    use eframe::egui::{CornerRadius, FontFamily, FontId, Stroke, TextStyle, Visuals};
     let colors = palette(dark);
     let mut visuals = if dark {
         Visuals::dark()
@@ -566,14 +606,26 @@ fn apply_design(ctx: &eframe::egui::Context, dark: bool) {
     visuals.widgets.inactive.weak_bg_fill = colors.card;
     visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, colors.border);
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, colors.text);
+    // RC7 Tahap 3 (master 3.4) efek 4-state kontrol bawaan egui
+    // (checkbox/radio/slider/combo/tab): hover = tint + border teal,
+    // pressed/focus keyboard = tint teal lebih kuat + border 2 px,
+    // disabled = alpha tegas 0,38. Tombol manual hub_button
+    // menggambar state yang sama persis (Button::fill bawaan egui
+    // menimpa hover, jadi tidak dipakai untuk tombol utama).
+    visuals.disabled_alpha = 0.38;
     visuals.widgets.hovered.bg_fill = colors.bg;
     visuals.widgets.hovered.weak_bg_fill = colors.bg;
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, colors.teal);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.5, colors.teal);
     visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, colors.text);
-    visuals.widgets.active.bg_fill = colors.teal;
-    visuals.widgets.active.weak_bg_fill = colors.teal;
-    visuals.widgets.active.bg_stroke = Stroke::new(1.0, colors.teal);
-    visuals.widgets.active.fg_stroke = Stroke::new(1.0, Color32::WHITE);
+    let active_tint = mix_color(colors.card, colors.teal, if dark { 0.35 } else { 0.18 });
+    visuals.widgets.active.bg_fill = active_tint;
+    visuals.widgets.active.weak_bg_fill = active_tint;
+    visuals.widgets.active.bg_stroke = Stroke::new(2.0, colors.teal);
+    visuals.widgets.active.fg_stroke = Stroke::new(1.0, colors.text);
+    visuals.widgets.open.bg_fill = active_tint;
+    visuals.widgets.open.weak_bg_fill = active_tint;
+    visuals.widgets.open.bg_stroke = Stroke::new(2.0, colors.teal);
+    visuals.widgets.open.fg_stroke = Stroke::new(1.0, colors.text);
     for widget in [
         &mut visuals.widgets.noninteractive,
         &mut visuals.widgets.inactive,
@@ -862,10 +914,372 @@ fn badge(ui: &mut eframe::egui::Ui, dark: bool, active: bool) {
         });
 }
 
-/// One Hub button with the full interaction set: hover tint (visuals),
-/// pointing-hand cursor, keyboard focus ring, pressed state (visuals
-/// active), tooltip. `kind`: 0 secondary, 1 primary teal, 2 danger.
-fn hub_button(
+/// Ikon vektor tombol Hub (RC7 Tahap 3, master 1.5): digambar
+/// dengan garis/lingkaran egui, tajam di DPI berapa pun, tanpa
+/// berkas gambar/font ikon tambahan.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HubIcon {
+    Area,
+    Fullscreen,
+    Record,
+    Edit,
+    Pin,
+    Folder,
+    Settings,
+    Back,
+    Quit,
+    Refresh,
+    Play,
+    Check,
+    Copy,
+}
+
+fn draw_hub_icon(
+    painter: &eframe::egui::Painter,
+    icon: HubIcon,
+    center: eframe::egui::Pos2,
+    size: f32,
+    color: eframe::egui::Color32,
+    accent: eframe::egui::Color32,
+) {
+    use eframe::egui::{CornerRadius, Rect, Shape, Stroke, pos2, vec2};
+    let h = size / 2.0;
+    let stroke = Stroke::new(2.0, color);
+    let line = |a: eframe::egui::Pos2, b: eframe::egui::Pos2| {
+        painter.line_segment([a, b], stroke);
+    };
+    match icon {
+        HubIcon::Area => {
+            // Empat siku crop.
+            let arm = size * 0.34;
+            for (sx, sy) in [(-1.0f32, -1.0f32), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+                let corner = center + vec2(sx * h, sy * h);
+                line(corner, corner - vec2(sx * arm, 0.0));
+                line(corner, corner - vec2(0.0, sy * arm));
+            }
+        }
+        HubIcon::Fullscreen => {
+            // Monitor + kaki.
+            let rect =
+                Rect::from_center_size(center - vec2(0.0, size * 0.08), vec2(size, size * 0.72));
+            painter.rect_stroke(
+                rect,
+                CornerRadius::same(2),
+                stroke,
+                eframe::egui::StrokeKind::Inside,
+            );
+            line(pos2(center.x, rect.bottom()), pos2(center.x, center.y + h));
+            line(
+                pos2(center.x - h * 0.55, center.y + h),
+                pos2(center.x + h * 0.55, center.y + h),
+            );
+        }
+        HubIcon::Record => {
+            painter.circle_stroke(center, h, stroke);
+            painter.circle_filled(center, size * 0.24, accent);
+        }
+        HubIcon::Edit => {
+            // Pensil diagonal + garis bawah.
+            let tip = center + vec2(-h * 0.85, h * 0.55);
+            let top = center + vec2(h * 0.55, -h * 0.85);
+            line(tip, top);
+            line(top, top + vec2(h * 0.42, h * 0.42));
+            line(
+                top + vec2(h * 0.42, h * 0.42),
+                tip + vec2(h * 0.42, h * 0.42),
+            );
+            line(tip + vec2(h * 0.42, h * 0.42), tip);
+            line(
+                pos2(center.x - h, center.y + h),
+                pos2(center.x + h, center.y + h),
+            );
+        }
+        HubIcon::Pin => {
+            // Kepala pin + jarum.
+            let head = center - vec2(0.0, size * 0.16);
+            painter.circle_stroke(head, size * 0.3, stroke);
+            painter.circle_filled(head, size * 0.1, color);
+            line(
+                pos2(center.x - h * 0.7, center.y + size * 0.18),
+                pos2(center.x + h * 0.7, center.y + size * 0.18),
+            );
+            line(
+                pos2(center.x, center.y + size * 0.18),
+                pos2(center.x, center.y + h),
+            );
+        }
+        HubIcon::Folder => {
+            let points = vec![
+                pos2(center.x - h, center.y + h * 0.75),
+                pos2(center.x - h, center.y - h * 0.7),
+                pos2(center.x - h * 0.25, center.y - h * 0.7),
+                pos2(center.x + h * 0.15, center.y - h * 0.25),
+                pos2(center.x + h, center.y - h * 0.25),
+                pos2(center.x + h, center.y + h * 0.75),
+                pos2(center.x - h, center.y + h * 0.75),
+            ];
+            painter.add(Shape::line(points, stroke));
+        }
+        HubIcon::Settings => {
+            // Roda gigi: lingkaran + 8 jari-jari pendek.
+            painter.circle_stroke(center, size * 0.3, stroke);
+            for step in 0..8 {
+                let angle = step as f32 * std::f32::consts::FRAC_PI_4;
+                let dir = vec2(angle.cos(), angle.sin());
+                line(center + dir * size * 0.36, center + dir * h);
+            }
+        }
+        HubIcon::Back => {
+            line(
+                pos2(center.x + h * 0.8, center.y),
+                pos2(center.x - h * 0.8, center.y),
+            );
+            line(
+                pos2(center.x - h * 0.8, center.y),
+                pos2(center.x - h * 0.1, center.y - h * 0.7),
+            );
+            line(
+                pos2(center.x - h * 0.8, center.y),
+                pos2(center.x - h * 0.1, center.y + h * 0.7),
+            );
+        }
+        HubIcon::Quit => {
+            line(
+                center - vec2(h * 0.7, h * 0.7),
+                center + vec2(h * 0.7, h * 0.7),
+            );
+            line(
+                center + vec2(h * 0.7, -h * 0.7),
+                center + vec2(-h * 0.7, h * 0.7),
+            );
+        }
+        HubIcon::Refresh => {
+            // Busur 300 derajat + kepala panah.
+            let points: Vec<_> = (0..=20)
+                .map(|step| {
+                    let angle = -0.6 + step as f32 / 20.0 * 5.2;
+                    center + vec2(angle.cos(), angle.sin()) * h * 0.85
+                })
+                .collect();
+            let tip = points[20];
+            painter.add(Shape::line(points, stroke));
+            line(tip, tip + vec2(-size * 0.3, -size * 0.05));
+            line(tip, tip + vec2(-size * 0.05, size * 0.3));
+        }
+        HubIcon::Play => {
+            painter.add(Shape::convex_polygon(
+                vec![
+                    pos2(center.x - h * 0.55, center.y - h * 0.8),
+                    pos2(center.x - h * 0.55, center.y + h * 0.8),
+                    pos2(center.x + h * 0.85, center.y),
+                ],
+                color,
+                Stroke::NONE,
+            ));
+        }
+        HubIcon::Check => {
+            painter.add(Shape::line(
+                vec![
+                    pos2(center.x - h * 0.85, center.y + h * 0.05),
+                    pos2(center.x - h * 0.25, center.y + h * 0.7),
+                    pos2(center.x + h * 0.9, center.y - h * 0.75),
+                ],
+                Stroke::new(2.5, color),
+            ));
+        }
+        HubIcon::Copy => {
+            let back = Rect::from_min_size(
+                pos2(center.x - h * 0.35, center.y - h),
+                vec2(size * 0.72, size * 0.85),
+            );
+            let front = Rect::from_min_size(
+                pos2(center.x - h, center.y - h * 0.45),
+                vec2(size * 0.72, size * 0.85),
+            );
+            painter.rect_stroke(
+                back,
+                CornerRadius::same(2),
+                stroke,
+                eframe::egui::StrokeKind::Inside,
+            );
+            painter.rect_filled(front, CornerRadius::same(2), accent);
+            painter.rect_stroke(
+                front,
+                CornerRadius::same(2),
+                stroke,
+                eframe::egui::StrokeKind::Inside,
+            );
+        }
+    }
+}
+
+/// Satu tombol Hub/Review dengan efek visual 4-state penuh
+/// (RC7 Tahap 3, master 3.4), digambar manual karena
+/// `egui::Button::fill` menimpa efek hover bawaan:
+/// - normal: fill dasar + border 1 px,
+/// - hover: tint + border aksen 1,5 px + kursor pointing hand,
+/// - pressed/active: fill lebih gelap/kuat, label turun 1 px,
+/// - focus keyboard: ring aksen 2 px di luar tombol,
+/// - disabled: redup tegas (alpha teks/ikon 0,45, fill latar,
+///   kursor not-allowed, tidak bisa diklik/focus).
+///
+/// `kind`: 0 sekunder, 1 primer teal, 2 bahaya, 3 hijau
+/// "✓ Tersalin!". Ikon vektor opsional di kiri label (atau di
+/// atas label untuk tombol besar >= 60 px).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn hub_button_state(
+    ui: &mut eframe::egui::Ui,
+    dark: bool,
+    icon: Option<HubIcon>,
+    label: &str,
+    tooltip: &str,
+    size: eframe::egui::Vec2,
+    kind: u8,
+    enabled: bool,
+) -> eframe::egui::Response {
+    use eframe::egui::{Color32, CornerRadius, FontFamily, FontId, Sense, Stroke, StrokeKind};
+    let colors = palette(dark);
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(size, sense);
+    let hovered = enabled && response.hovered();
+    let pressed = enabled && response.is_pointer_button_down_on();
+    let green = Color32::from_rgb(0x15, 0x80, 0x3D);
+    let (base_fill, base_text, accent) = match kind {
+        1 => (colors.teal, Color32::WHITE, colors.teal),
+        2 => (colors.card, colors.red, colors.red),
+        3 => (green, Color32::WHITE, green),
+        _ => (colors.card, colors.text, colors.teal),
+    };
+    let (fill, text_color, border, border_width) = if !enabled {
+        (
+            colors.bg,
+            colors.secondary.gamma_multiply(0.45),
+            colors.border.gamma_multiply(0.6),
+            1.0,
+        )
+    } else if pressed {
+        let fill = match kind {
+            1 | 3 => mix_color(base_fill, Color32::BLACK, 0.25),
+            2 => mix_color(colors.card, colors.red, 0.18),
+            _ => colors.border,
+        };
+        (fill, base_text, accent, 1.5)
+    } else if hovered {
+        let fill = match kind {
+            1 | 3 => mix_color(base_fill, Color32::WHITE, 0.14),
+            2 => mix_color(colors.card, colors.red, 0.08),
+            _ => colors.bg,
+        };
+        (fill, base_text, accent, 1.5)
+    } else {
+        (
+            base_fill,
+            base_text,
+            if kind == 0 || kind == 2 {
+                colors.border
+            } else {
+                base_fill
+            },
+            1.0,
+        )
+    };
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(8), fill);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(8),
+        Stroke::new(border_width, border),
+        StrokeKind::Inside,
+    );
+    if enabled && response.has_focus() {
+        painter.rect_stroke(
+            rect.expand(2.0),
+            CornerRadius::same(9),
+            Stroke::new(2.0, accent),
+            StrokeKind::Outside,
+        );
+    }
+    let font_size = if kind == 1 || kind == 3 { 15.0 } else { 14.0 };
+    let galley = painter.layout_no_wrap(
+        label.to_string(),
+        FontId::new(font_size, FontFamily::Proportional),
+        text_color,
+    );
+    let press_offset = if pressed { 1.0 } else { 0.0 };
+    let icon_accent = if !enabled {
+        text_color
+    } else if kind == 1 || kind == 3 {
+        Color32::WHITE
+    } else if icon == Some(HubIcon::Record) {
+        colors.red
+    } else {
+        fill
+    };
+    match icon {
+        Some(icon) if size.y >= 60.0 => {
+            // Tombol besar: ikon di atas, label di bawah.
+            draw_hub_icon(
+                painter,
+                icon,
+                eframe::egui::pos2(rect.center().x, rect.top() + 24.0 + press_offset),
+                26.0,
+                text_color,
+                icon_accent,
+            );
+            painter.galley(
+                eframe::egui::pos2(
+                    rect.center().x - galley.size().x / 2.0,
+                    rect.bottom() - 14.0 - galley.size().y / 2.0 + press_offset,
+                ),
+                galley,
+                text_color,
+            );
+        }
+        Some(icon) => {
+            let group_width = 20.0 + 8.0 + galley.size().x;
+            let start_x = rect.center().x - group_width / 2.0;
+            draw_hub_icon(
+                painter,
+                icon,
+                eframe::egui::pos2(start_x + 10.0, rect.center().y + press_offset),
+                20.0,
+                text_color,
+                icon_accent,
+            );
+            painter.galley(
+                eframe::egui::pos2(
+                    start_x + 28.0,
+                    rect.center().y - galley.size().y / 2.0 + press_offset,
+                ),
+                galley,
+                text_color,
+            );
+        }
+        None => {
+            painter.galley(
+                eframe::egui::pos2(
+                    rect.center().x - galley.size().x / 2.0,
+                    rect.center().y - galley.size().y / 2.0 + press_offset,
+                ),
+                galley,
+                text_color,
+            );
+        }
+    }
+    response
+        .on_hover_cursor(if enabled {
+            eframe::egui::CursorIcon::PointingHand
+        } else {
+            eframe::egui::CursorIcon::NotAllowed
+        })
+        .on_hover_text(tooltip)
+}
+
+pub(crate) fn hub_button(
     ui: &mut eframe::egui::Ui,
     dark: bool,
     label: &str,
@@ -873,57 +1287,19 @@ fn hub_button(
     size: eframe::egui::Vec2,
     kind: u8,
 ) -> eframe::egui::Response {
-    let colors = palette(dark);
-    let (fill, text_color) = match kind {
-        1 => (colors.teal, eframe::egui::Color32::WHITE),
-        2 => (colors.card, colors.red),
-        _ => (colors.card, colors.text),
-    };
-    let button = eframe::egui::Button::new(
-        eframe::egui::RichText::new(label)
-            .size(if kind == 1 { 15.0 } else { 14.0 })
-            .strong()
-            .color(text_color),
-    )
-    .fill(fill)
-    .stroke(eframe::egui::Stroke::new(
-        1.0,
-        if kind == 1 {
-            colors.teal
-        } else {
-            colors.border
-        },
-    ))
-    .corner_radius(8);
-    let response = ui
-        .add_sized(size, button)
-        .on_hover_cursor(eframe::egui::CursorIcon::PointingHand)
-        .on_hover_text(tooltip);
-    if response.has_focus() {
-        ui.painter().rect_stroke(
-            response.rect.expand(2.0),
-            eframe::egui::CornerRadius::same(9),
-            eframe::egui::Stroke::new(2.0, colors.teal),
-            eframe::egui::StrokeKind::Outside,
-        );
-    }
-    response
+    hub_button_state(ui, dark, None, label, tooltip, size, kind, true)
 }
 
-fn primary_button(
+fn hub_icon_button(
     ui: &mut eframe::egui::Ui,
     dark: bool,
+    icon: HubIcon,
     label: &str,
     tooltip: &str,
+    size: eframe::egui::Vec2,
+    kind: u8,
 ) -> eframe::egui::Response {
-    hub_button(
-        ui,
-        dark,
-        label,
-        tooltip,
-        eframe::egui::vec2(ui.available_width(), 44.0),
-        1,
-    )
+    hub_button_state(ui, dark, Some(icon), label, tooltip, size, kind, true)
 }
 
 fn secondary_button(
@@ -956,13 +1332,15 @@ fn volume_slider_row(
     let colors = palette(dark);
     *percent = crate::audio::clamp_volume_percent(*percent);
     ui.horizontal(|ui| {
-        if hub_button(
+        if hub_button_state(
             ui,
             dark,
+            None,
             "-",
             &format!("Kurangi volume {label} 5%"),
             eframe::egui::vec2(36.0, 32.0),
             0,
+            *percent > 0,
         )
         .clicked()
         {
@@ -977,13 +1355,15 @@ fn volume_slider_row(
         )
         .on_hover_cursor(eframe::egui::CursorIcon::PointingHand)
         .on_hover_text(format!("Volume {label}: seret 0-100%, boost sampai 150%"));
-        if hub_button(
+        if hub_button_state(
             ui,
             dark,
+            None,
             "+",
             &format!("Tambah volume {label} 5%"),
             eframe::egui::vec2(36.0, 32.0),
             0,
+            *percent < crate::audio::MAX_VOLUME_PERCENT,
         )
         .clicked()
         {
@@ -1051,18 +1431,23 @@ impl HubApp {
         self.view = HubView::Main;
     }
 
-    fn back_header(&mut self, ui: &mut eframe::egui::Ui, dark: bool, title: &str) {
+    /// Header halaman dalam. `show_back=false` untuk Pre-Record:
+    /// satu-satunya tombol Kembali ada di footer sticky (RC7
+    /// Tahap 3, master 1.5 — tidak lagi ganda header+footer).
+    fn back_header(&mut self, ui: &mut eframe::egui::Ui, dark: bool, title: &str, show_back: bool) {
         let colors = palette(dark);
         ui.horizontal(|ui| {
-            if hub_button(
-                ui,
-                dark,
-                ui_text(&self.prefs.language, "back"),
-                "Kembali ke Menu Utama (Alt+Left)",
-                eframe::egui::vec2(104.0, 36.0),
-                0,
-            )
-            .clicked()
+            if show_back
+                && hub_icon_button(
+                    ui,
+                    dark,
+                    HubIcon::Back,
+                    ui_text(&self.prefs.language, "back"),
+                    "Kembali ke Menu Utama (Alt+Left)",
+                    eframe::egui::vec2(124.0, 36.0),
+                    0,
+                )
+                .clicked()
             {
                 self.go_back();
             }
@@ -1123,6 +1508,10 @@ impl HubApp {
     fn main_view(&mut self, ui: &mut eframe::egui::Ui, ctx: &eframe::egui::Context, dark: bool) {
         let colors = palette(dark);
         let lang = self.prefs.language.clone();
+        // Maximize/fullscreen: konten terpusat vertikal secukupnya,
+        // tidak menempel di atas dengan ruang kosong raksasa di bawah.
+        let top_space = ((ui.available_height() - 440.0) / 2.0).clamp(0.0, 140.0);
+        ui.add_space(top_space);
         ui.horizontal(|ui| {
             ui.label(
                 eframe::egui::RichText::new("Luke Capture")
@@ -1137,13 +1526,15 @@ impl HubApp {
             );
         });
         ui.add_space(4.0);
-        // Primary row: three big actions.
+        // Primary row: three big actions, ikon vektor + label
+        // (RC7 Tahap 3, master 1.5).
         ui.horizontal(|ui| {
             let width = (ui.available_width() - 16.0) / 3.0;
-            let size = eframe::egui::vec2(width, 72.0);
-            if hub_button(
+            let size = eframe::egui::vec2(width, 76.0);
+            if hub_icon_button(
                 ui,
                 dark,
+                HubIcon::Area,
                 ui_text(&lang, "capture_area"),
                 &format!(
                     "Pilih area layar ({})",
@@ -1156,9 +1547,10 @@ impl HubApp {
             {
                 self.launch(ctx, "--overlay", &[]);
             }
-            if hub_button(
+            if hub_icon_button(
                 ui,
                 dark,
+                HubIcon::Fullscreen,
                 ui_text(&lang, "fullscreen"),
                 &format!(
                     "Ambil seluruh layar ({})",
@@ -1171,9 +1563,10 @@ impl HubApp {
             {
                 self.launch(ctx, "--fullscreen", &[]);
             }
-            if hub_button(
+            if hub_icon_button(
                 ui,
                 dark,
+                HubIcon::Record,
                 ui_text(&lang, "record_screen"),
                 &format!(
                     "Atur dan mulai rekaman ({})",
@@ -1189,15 +1582,21 @@ impl HubApp {
                 self.start_level_meter();
             }
         });
-        // Secondary row.
+        // Secondary actions 2x2: label panjang seperti
+        // "Edit Gambar (File)" + ikon tidak lagi sempit.
+        // Edit Gambar (File) langsung membuka dialog pilih gambar
+        // (master 3.9); Sematkan tetap di Hub karena jendela pin
+        // Win32 always-on-top-nya sudah stabil (drag, scroll zoom,
+        // klik kanan Salin/Tutup).
         ui.horizontal(|ui| {
-            let width = (ui.available_width() - 24.0) / 4.0;
-            let size = eframe::egui::vec2(width, 40.0);
-            if hub_button(
+            let width = (ui.available_width() - 8.0) / 2.0;
+            let size = eframe::egui::vec2(width, 44.0);
+            if hub_icon_button(
                 ui,
                 dark,
+                HubIcon::Edit,
                 ui_text(&lang, "open_editor"),
-                "Buka gambar di editor",
+                "Pilih gambar dari disk, lalu edit",
                 size,
                 0,
             )
@@ -1207,11 +1606,12 @@ impl HubApp {
                 let path = path.display().to_string();
                 self.launch(ctx, "--editor", &[&path]);
             }
-            if hub_button(
+            if hub_icon_button(
                 ui,
                 dark,
+                HubIcon::Pin,
                 ui_text(&lang, "pin"),
-                "Sematkan gambar selalu di atas jendela lain",
+                "Sematkan gambar selalu di atas jendela lain (seret, scroll zoom, klik kanan Salin/Tutup)",
                 size,
                 0,
             )
@@ -1221,9 +1621,14 @@ impl HubApp {
                 let path = path.display().to_string();
                 self.launch(ctx, "--pin", &[&path]);
             }
-            if hub_button(
+        });
+        ui.horizontal(|ui| {
+            let width = (ui.available_width() - 8.0) / 2.0;
+            let size = eframe::egui::vec2(width, 44.0);
+            if hub_icon_button(
                 ui,
                 dark,
+                HubIcon::Folder,
                 ui_text(&lang, "output_folder"),
                 "Buka folder hasil capture",
                 size,
@@ -1233,9 +1638,10 @@ impl HubApp {
             {
                 open_captures_folder();
             }
-            if hub_button(
+            if hub_icon_button(
                 ui,
                 dark,
+                HubIcon::Settings,
                 ui_text(&lang, "settings"),
                 "Folder, tema, hotkey, dan perilaku simpan",
                 size,
@@ -1286,33 +1692,37 @@ impl HubApp {
             if self.update_busy.load(Ordering::Relaxed) {
                 ui.spinner();
             }
+            // Sibuk memeriksa: tombol disabled redup tegas, bukan
+            // tampak aktif tetapi diam saat diklik (master 3.4).
             let busy = self.update_busy.load(Ordering::Relaxed);
-            if hub_button(
+            if hub_button_state(
                 ui,
                 dark,
+                Some(HubIcon::Refresh),
                 if busy {
                     ui_text(&lang, "checking_update")
                 } else {
                     ui_text(&lang, "check_update")
                 },
                 "Periksa versi baru; bila ada, unduh, verifikasi, dan pasang",
-                eframe::egui::vec2(124.0, 36.0),
+                eframe::egui::vec2(168.0, 36.0),
                 0,
+                !busy,
             )
             .clicked()
-                && !busy
             {
                 self.check_updates_now();
             }
             ui.with_layout(
                 eframe::egui::Layout::right_to_left(eframe::egui::Align::Center),
                 |ui| {
-                    if hub_button(
+                    if hub_icon_button(
                         ui,
                         dark,
+                        HubIcon::Quit,
                         ui_text(&lang, "quit"),
                         "Tutup Luke Capture sepenuhnya, termasuk system tray",
-                        eframe::egui::vec2(104.0, 36.0),
+                        eframe::egui::vec2(112.0, 36.0),
                         2,
                     )
                     .clicked()
@@ -1370,9 +1780,12 @@ impl HubApp {
                         .width(ui.available_width() - 8.0)
                         .show_ui(ui, |ui| {
                             for (index, title) in titles.iter().enumerate() {
-                                ui.selectable_value(&mut self.record_window_index, index, title);
+                                ui.selectable_value(&mut self.record_window_index, index, title)
+                                    .on_hover_cursor(eframe::egui::CursorIcon::PointingHand);
                             }
-                        });
+                        })
+                        .response
+                        .on_hover_cursor(eframe::egui::CursorIcon::PointingHand);
                 }
             }
             ui.add_space(4.0);
@@ -1715,8 +2128,16 @@ impl HubApp {
                     .size(12.0)
                     .color(colors.secondary),
                 );
-                if primary_button(ui, dark, ui_text(&lang, "save_settings"), "Simpan semua pengaturan")
-                    .clicked()
+                if hub_icon_button(
+                    ui,
+                    dark,
+                    HubIcon::Check,
+                    ui_text(&lang, "save_settings"),
+                    "Simpan semua pengaturan",
+                    eframe::egui::vec2(ui.available_width(), 44.0),
+                    1,
+                )
+                .clicked()
                 {
                     if problems.is_empty() {
                         self.ask_save_record = self.prefs.ask_save_location;
@@ -1763,17 +2184,31 @@ impl eframe::App for HubApp {
             apply_design(ctx, dark);
             self.applied_dark = Some(dark);
         }
-        // Compact Hub 520x360, Pre-Record 760x480, Settings 640x600.
-        if self.applied_view != Some(self.view) {
+        // Ukuran awal per halaman; maximize/fullscreen/resize bebas
+        // (RC7 Tahap 3, master 3.1). Saat maximize/fullscreen,
+        // perintah InnerSize TIDAK dikirim (akan membatalkan
+        // maximize); ukuran halaman diterapkan setelah pengguna
+        // mengembalikan jendela ke ukuran normal.
+        let (maximized, fullscreen) = ctx.input(|input| {
+            (
+                input.viewport().maximized.unwrap_or(false),
+                input.viewport().fullscreen.unwrap_or(false),
+            )
+        });
+        if self.applied_view != Some(self.view) && !maximized && !fullscreen {
             self.applied_view = Some(self.view);
             let size = match self.view {
-                HubView::Main => [520.0, 360.0],
+                HubView::Main => [560.0, 440.0],
                 HubView::Record => [760.0, 580.0],
                 HubView::Settings => [640.0, 600.0],
             };
             ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(
                 eframe::egui::vec2(size[0], size[1]),
             ));
+        }
+        // F11: fullscreen bolak-balik di Hub/Pengaturan/Pre-Record.
+        if ctx.input(|input| input.key_pressed(eframe::egui::Key::F11)) {
+            ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Fullscreen(!fullscreen));
         }
         if HUB_QUIT_REQUESTED.load(Ordering::Relaxed) {
             self.intentional_close = true;
@@ -1819,59 +2254,80 @@ impl eframe::App for HubApp {
                 }
             }
         }
-        // Sticky Pre-Record footer: always visible, Mulai Rekam never cut.
+        // Sticky Pre-Record footer: always visible, Mulai Rekam never
+        // cut. Ini satu-satunya tombol Kembali di Pre-Record
+        // (master 1.5); header hanya judul.
         if self.view == HubView::Record {
             let lang = self.prefs.language.clone();
             eframe::egui::Panel::bottom("record-sticky-footer")
                 .exact_size(64.0)
                 .show(root_ui, |ui| {
-                    ui.horizontal_centered(|ui| {
-                        if hub_button(
-                            ui,
-                            dark,
-                            ui_text(&lang, "back"),
-                            "Kembali ke Menu Utama (Alt+Left)",
-                            eframe::egui::vec2(120.0, 44.0),
-                            0,
-                        )
-                        .clicked()
-                        {
-                            self.go_back();
-                        }
-                        ui.with_layout(
-                            eframe::egui::Layout::right_to_left(eframe::egui::Align::Center),
-                            |ui| {
-                                if hub_button(
-                                    ui,
-                                    dark,
-                                    ui_text(&lang, "start_record"),
-                                    "Mulai setelah hitung mundur",
-                                    eframe::egui::vec2(200.0, 48.0),
-                                    1,
-                                )
-                                .clicked()
-                                {
-                                    self.start_recording(ctx);
-                                }
-                            },
-                        );
+                    centered_column(ui, 880.0, |ui| {
+                        ui.horizontal_centered(|ui| {
+                            if hub_icon_button(
+                                ui,
+                                dark,
+                                HubIcon::Back,
+                                ui_text(&lang, "back"),
+                                "Kembali ke Menu Utama (Alt+Left)",
+                                eframe::egui::vec2(140.0, 44.0),
+                                0,
+                            )
+                            .clicked()
+                            {
+                                self.go_back();
+                            }
+                            ui.with_layout(
+                                eframe::egui::Layout::right_to_left(eframe::egui::Align::Center),
+                                |ui| {
+                                    if hub_icon_button(
+                                        ui,
+                                        dark,
+                                        HubIcon::Play,
+                                        ui_text(&lang, "start_record"),
+                                        "Mulai setelah hitung mundur",
+                                        eframe::egui::vec2(210.0, 48.0),
+                                        1,
+                                    )
+                                    .clicked()
+                                    {
+                                        self.start_recording(ctx);
+                                    }
+                                },
+                            );
+                        });
                     });
                 });
         }
-        eframe::egui::CentralPanel::default().show(root_ui, |ui| match self.view {
-            HubView::Main => self.main_view(ui, ctx, dark),
-            HubView::Record => {
-                self.back_header(
-                    ui,
-                    dark,
-                    ui_text(&self.prefs.language.clone(), "record_screen"),
-                );
-                self.record_view(ui, dark);
-            }
-            HubView::Settings => {
-                self.back_header(ui, dark, ui_text(&self.prefs.language.clone(), "settings"));
-                self.settings_view(ui, dark);
-            }
+        // Layout terpusat max-width per halaman (master 3.1):
+        // maximize di 1366/1920 tidak membuat tombol melar.
+        let max_width = match self.view {
+            HubView::Main => 640.0,
+            HubView::Record => 880.0,
+            HubView::Settings => 780.0,
+        };
+        eframe::egui::CentralPanel::default().show(root_ui, |ui| {
+            centered_column(ui, max_width, |ui| match self.view {
+                HubView::Main => self.main_view(ui, ctx, dark),
+                HubView::Record => {
+                    self.back_header(
+                        ui,
+                        dark,
+                        ui_text(&self.prefs.language.clone(), "record_screen"),
+                        false,
+                    );
+                    self.record_view(ui, dark);
+                }
+                HubView::Settings => {
+                    self.back_header(
+                        ui,
+                        dark,
+                        ui_text(&self.prefs.language.clone(), "settings"),
+                        true,
+                    );
+                    self.settings_view(ui, dark);
+                }
+            });
         });
     }
 }
@@ -2024,18 +2480,20 @@ fn run_hub(initial_view: HubView) -> Result<(), String> {
         );
     }
     let initial_size = match initial_view {
-        HubView::Main => [520.0, 360.0],
+        HubView::Main => [560.0, 440.0],
         HubView::Record => [760.0, 580.0],
         HubView::Settings => [640.0, 600.0],
     };
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Glow,
+        // RC7 Tahap 3 (master 3.1): Maximize aktif lagi, resize dan
+        // fullscreen (F11) bebas; layout terpusat max-width menjaga
+        // tombol tidak melar di layar besar.
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("Luke Capture")
             .with_inner_size(initial_size)
-            .with_min_inner_size([480.0, 340.0])
-            .with_max_inner_size([820.0, 680.0])
-            .with_maximize_button(false)
+            .with_min_inner_size([480.0, 380.0])
+            .with_maximize_button(true)
             .with_resizable(true),
         ..Default::default()
     };
@@ -2796,18 +3254,17 @@ fn quick_action_bar(path: &Path, image: &ImageBuffer, temporary: bool) {
             None => "Screenshot belum disimpan ke disk.\nSudah disalin ke clipboard (bila aktif)."
                 .to_string(),
         };
-        match action_dialog(
+        // Salin (indeks 0) ditangani di dalam dialog: hijau
+        // "✓ Tersalin!" 1,8 detik + toast, dialog tetap terbuka
+        // (master 3.3). Cabang Some(0) tidak pernah tercapai.
+        match action_dialog_with_copy(
             "Screenshot Selesai",
             &body,
             &["Salin", "Simpan", "Edit", "Sematkan", "Menu Utama"],
+            0,
+            ActionCopy::Image(image.clone()),
         ) {
-            Some(0) => match copy_image_to_clipboard(image) {
-                Ok(()) => toast("Luke Capture", "Screenshot disalin ke clipboard."),
-                Err(error) => {
-                    crate::logging::log(&format!("Clipboard gagal: {error}"));
-                    toast("Luke Capture", "Gagal menyalin ke clipboard.");
-                }
-            },
+            Some(0) => {}
             Some(1) => {
                 let config = Config::load(&default_config_path()).unwrap_or_default();
                 let unix = std::time::SystemTime::now()
@@ -3823,7 +4280,9 @@ fn run_video_editor(argument: Option<PathBuf>) -> Result<(), String> {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_inner_size(editor_inner_size())
             .with_position(editor_position())
-            .with_min_inner_size([820.0, 560.0]),
+            .with_min_inner_size([820.0, 560.0])
+            .with_maximize_button(true)
+            .with_resizable(true),
         ..Default::default()
     };
     eframe::run_native(
@@ -3865,7 +4324,9 @@ fn run_editor(argument: Option<PathBuf>) -> Result<(), String> {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_inner_size(editor_inner_size())
             .with_position(editor_position())
-            .with_min_inner_size([760.0, 520.0]),
+            .with_min_inner_size([760.0, 520.0])
+            .with_maximize_button(true)
+            .with_resizable(true),
         ..Default::default()
     };
     let result = eframe::run_native(
@@ -4521,9 +4982,40 @@ pub fn move_file_with_fallback(from: &Path, to: &Path) -> Result<(), String> {
 
 // --- Action dialog (Quick Action Bar + record result) ----------------------
 
+/// Payload tombol Salin di action dialog (Quick Action Bar /
+/// Review fallback). Klik Salin TIDAK menutup dialog: tombol
+/// berubah hijau "✓ Tersalin!" 1,8 detik (master 3.3), lalu
+/// kembali normal; pengguna lanjut Simpan/Edit/Menu Utama.
+pub enum ActionCopy {
+    Image(ImageBuffer),
+    Text(String),
+}
+
 thread_local! {
     static ACTION_RESULT: RefCell<Option<usize>> = const { RefCell::new(None) };
     static ACTION_DARK: RefCell<bool> = const { RefCell::new(false) };
+    /// (indeks tombol, payload, label normal) selama dialog terbuka.
+    static ACTION_COPY: RefCell<Option<(usize, ActionCopy, String)>> =
+        const { RefCell::new(None) };
+    static ACTION_COPIED: RefCell<CopiedFeedback> =
+        const { RefCell::new(CopiedFeedback::new()) };
+    static ACTION_HOVER: RefCell<Option<usize>> = const { RefCell::new(None) };
+}
+
+/// DRAWITEMSTRUCT (Win32_UI_Controls tidak diaktifkan di
+/// Cargo.toml; layout ABI terdokumentasi, sama seperti comdlg32
+/// di editor). Hanya field yang dibaca yang diberi nama jelas.
+#[repr(C)]
+struct DrawItemStruct {
+    ctl_type: u32,
+    ctl_id: u32,
+    _item_id: u32,
+    _item_action: u32,
+    item_state: u32,
+    _hwnd_item: HWND,
+    hdc: HDC,
+    rc_item: RECT,
+    _item_data: usize,
 }
 
 fn dialog_is_dark() -> bool {
@@ -4539,8 +5031,38 @@ fn dialog_is_dark() -> bool {
 /// for Esc/X. Used for the screenshot Quick Action Bar and the record
 /// result dialog so both share one lifecycle surface.
 pub fn action_dialog(title: &str, body: &str, buttons: &[&str]) -> Option<usize> {
+    action_dialog_inner(title, body, buttons, None)
+}
+
+/// Seperti [`action_dialog`], tetapi tombol `copy_index` menyalin
+/// payload ke clipboard tanpa menutup dialog dan menampilkan
+/// umpan balik hijau "✓ Tersalin!" 1,8 detik + toast (master 3.3).
+pub fn action_dialog_with_copy(
+    title: &str,
+    body: &str,
+    buttons: &[&str],
+    copy_index: usize,
+    copy: ActionCopy,
+) -> Option<usize> {
+    let normal_label = buttons
+        .get(copy_index)
+        .copied()
+        .unwrap_or("Salin")
+        .to_string();
+    action_dialog_inner(title, body, buttons, Some((copy_index, copy, normal_label)))
+}
+
+fn action_dialog_inner(
+    title: &str,
+    body: &str,
+    buttons: &[&str],
+    copy: Option<(usize, ActionCopy, String)>,
+) -> Option<usize> {
     ACTION_RESULT.with(|result| *result.borrow_mut() = None);
     ACTION_DARK.with(|dark| *dark.borrow_mut() = dialog_is_dark());
+    ACTION_COPY.with(|slot| *slot.borrow_mut() = copy);
+    ACTION_COPIED.with(|feedback| feedback.borrow_mut().clear());
+    ACTION_HOVER.with(|hover| *hover.borrow_mut() = None);
     let scale = dpi_scale();
     let width = scaled(480, scale);
     let padding = scaled(24, scale);
@@ -4648,13 +5170,24 @@ pub fn action_dialog(title: &str, body: &str, buttons: &[&str]) -> Option<usize>
             );
         }
         cursor_y += body_height + gap * 2;
+        let copy_index =
+            ACTION_COPY.with(|slot| slot.borrow().as_ref().map(|(index, _, _)| *index));
         for (index, label) in buttons.iter().enumerate() {
             let label_wide = wide_null(label);
+            // Tombol Salin owner-draw agar bisa hijau "✓ Tersalin!"
+            // (BS_PUSHBUTTON bertema tidak bisa diwarnai); tombol
+            // lain tetap pushbutton bertema Common Controls v6
+            // (hover/pressed/focus bawaan Windows).
+            let style = if copy_index == Some(index) {
+                BS_OWNERDRAW as u32
+            } else {
+                BS_PUSHBUTTON as u32
+            };
             if let Ok(button) = CreateWindowExW(
                 WINDOW_EX_STYLE::default(),
                 w!("BUTTON"),
                 PCWSTR(label_wide.as_ptr()),
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(style),
                 padding,
                 cursor_y,
                 width - padding * 2,
@@ -4692,6 +5225,9 @@ pub fn action_dialog(title: &str, body: &str, buttons: &[&str]) -> Option<usize>
         let _ = DeleteObject(font.into());
         let _ = DeleteObject(heading_font.into());
     }
+    ACTION_COPY.with(|slot| *slot.borrow_mut() = None);
+    ACTION_COPIED.with(|feedback| feedback.borrow_mut().clear());
+    ACTION_HOVER.with(|hover| *hover.borrow_mut() = None);
     ACTION_RESULT.with(|result| *result.borrow())
 }
 
@@ -4701,18 +5237,146 @@ unsafe extern "system" fn action_dialog_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    // Timer pemulihan label tombol Salin setelah "✓ Tersalin!".
+    const COPIED_TIMER: usize = 77;
     unsafe {
         match message {
             WM_COMMAND => {
                 let command = wparam.0 & 0xffff;
                 if (100..200).contains(&command) {
-                    ACTION_RESULT.with(|result| *result.borrow_mut() = Some(command - 100));
-                    let _ = DestroyWindow(hwnd);
+                    let index = command - 100;
+                    let is_copy = ACTION_COPY
+                        .with(|slot| slot.borrow().as_ref().map(|(i, _, _)| *i))
+                        == Some(index);
+                    if is_copy {
+                        // Salin tanpa menutup dialog (master 3.3):
+                        // hijau "✓ Tersalin!" 1,8 detik + toast.
+                        let result = ACTION_COPY.with(|slot| {
+                            slot.borrow().as_ref().map(|(_, copy, _)| match copy {
+                                ActionCopy::Image(image) => copy_image_to_clipboard(image),
+                                ActionCopy::Text(text) => copy_text_to_clipboard(text),
+                            })
+                        });
+                        match result {
+                            Some(Ok(())) => {
+                                ACTION_COPIED
+                                    .with(|feedback| feedback.borrow_mut().trigger(unix_ms_now()));
+                                let _ = SetTimer(
+                                    Some(hwnd),
+                                    COPIED_TIMER,
+                                    super::COPIED_FEEDBACK_MS as u32,
+                                    None,
+                                );
+                                toast("Luke Capture", "✓ Tersalin ke clipboard.");
+                            }
+                            Some(Err(error)) => {
+                                ACTION_COPIED.with(|feedback| feedback.borrow_mut().clear());
+                                crate::logging::log(&format!("Salin gagal: {error}"));
+                                toast("Luke Capture", "Gagal menyalin ke clipboard.");
+                            }
+                            None => {}
+                        }
+                        if let Ok(button) = GetDlgItem(Some(hwnd), command as i32) {
+                            let _ = InvalidateRect(Some(button), None, true);
+                        }
+                    } else {
+                        ACTION_RESULT.with(|result| *result.borrow_mut() = Some(index));
+                        let _ = DestroyWindow(hwnd);
+                    }
                 } else if command == 2 {
                     // IDCANCEL from Esc via IsDialogMessage.
                     let _ = DestroyWindow(hwnd);
                 }
                 LRESULT(0)
+            }
+            WM_TIMER if wparam.0 == COPIED_TIMER => {
+                let _ = KillTimer(Some(hwnd), COPIED_TIMER);
+                ACTION_COPIED.with(|feedback| feedback.borrow_mut().clear());
+                if let Some(index) =
+                    ACTION_COPY.with(|slot| slot.borrow().as_ref().map(|(i, _, _)| *i))
+                    && let Ok(button) = GetDlgItem(Some(hwnd), (100 + index) as i32)
+                {
+                    let _ = InvalidateRect(Some(button), None, true);
+                }
+                LRESULT(0)
+            }
+            WM_DRAWITEM => {
+                // Owner-draw hanya tombol Salin: 4-state penuh
+                // (normal/hover/pressed/focus) + hijau tersalin.
+                let item = &*(lparam.0 as *const DrawItemStruct);
+                let index = item.ctl_id.saturating_sub(100) as usize;
+                let dark = ACTION_DARK.with(|dark| *dark.borrow());
+                let copied =
+                    ACTION_COPIED.with(|feedback| feedback.borrow().is_active(unix_ms_now()));
+                let hovered = ACTION_HOVER.with(|hover| *hover.borrow()) == Some(index);
+                const ODS_SELECTED: u32 = 0x0001;
+                const ODS_FOCUS: u32 = 0x0010;
+                let pressed = item.item_state & ODS_SELECTED != 0;
+                let focused = item.item_state & ODS_FOCUS != 0;
+                // COLORREF format BGR.
+                let (fill, text_color, border) = if copied {
+                    (0x003D_8015, 0x00FF_FFFF, 0x003D_8015)
+                } else if pressed {
+                    if dark {
+                        (0x003D_3630, 0x00F6_F4F3, 0x00A6_B814)
+                    } else {
+                        (0x00DE_D7D0, 0x0027_1811, 0x006E_760F)
+                    }
+                } else if hovered {
+                    if dark {
+                        (0x0017_1311, 0x00F6_F4F3, 0x00A6_B814)
+                    } else {
+                        (0x00F8_F6F5, 0x0027_1811, 0x006E_760F)
+                    }
+                } else if dark {
+                    (0x0026_1F1B, 0x00F6_F4F3, 0x003D_3630)
+                } else {
+                    (0x00FF_FFFF, 0x0027_1811, 0x00DE_D7D0)
+                };
+                let brush = CreateSolidBrush(COLORREF(fill));
+                let _ = FillRect(item.hdc, &item.rc_item, brush);
+                let _ = DeleteObject(brush.into());
+                let border_brush = CreateSolidBrush(COLORREF(border));
+                let _ = FrameRect(item.hdc, &item.rc_item, border_brush);
+                if focused {
+                    // Ring focus keyboard 2 px di dalam tepi.
+                    let inner = RECT {
+                        left: item.rc_item.left + 2,
+                        top: item.rc_item.top + 2,
+                        right: item.rc_item.right - 2,
+                        bottom: item.rc_item.bottom - 2,
+                    };
+                    let _ = FrameRect(item.hdc, &inner, border_brush);
+                }
+                let _ = DeleteObject(border_brush.into());
+                let label = ACTION_COPIED.with(|feedback| {
+                    let normal = ACTION_COPY.with(|slot| {
+                        slot.borrow()
+                            .as_ref()
+                            .map(|(_, _, label)| label.clone())
+                            .unwrap_or_else(|| "Salin".to_string())
+                    });
+                    feedback.borrow().label(unix_ms_now(), &normal).to_string()
+                });
+                let font = segoe_font(14, 600, dpi_scale(), false);
+                let old_font = SelectObject(item.hdc, font.into());
+                let _ = SetBkMode(item.hdc, TRANSPARENT);
+                let _ = SetTextColor(item.hdc, COLORREF(text_color));
+                let mut wide: Vec<u16> = label.encode_utf16().collect();
+                let mut rect = item.rc_item;
+                if pressed {
+                    rect.top += 1;
+                    rect.bottom += 1;
+                }
+                let _ = DrawTextW(
+                    item.hdc,
+                    &mut wide,
+                    &mut rect,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                );
+                SelectObject(item.hdc, old_font);
+                let _ = DeleteObject(font.into());
+                LRESULT(1)
             }
             WM_CTLCOLORSTATIC => {
                 let dark = ACTION_DARK.with(|dark| *dark.borrow());
@@ -4728,12 +5392,39 @@ unsafe extern "system" fn action_dialog_proc(
                 }
             }
             WM_SETCURSOR => {
-                // Pointing hand over the action buttons only.
+                // Pointing hand over the action buttons only; catat
+                // hover untuk owner-draw tombol Salin.
                 let control = HWND(wparam.0 as *mut c_void);
                 let id = GetDlgCtrlID(control);
                 if (100..200).contains(&id) {
+                    let index = (id - 100) as usize;
+                    let changed = ACTION_HOVER.with(|hover| {
+                        let mut hover = hover.borrow_mut();
+                        let changed = *hover != Some(index);
+                        *hover = Some(index);
+                        changed
+                    });
+                    if changed
+                        && let Some(copy_index) =
+                            ACTION_COPY.with(|slot| slot.borrow().as_ref().map(|(i, _, _)| *i))
+                        && let Ok(button) = GetDlgItem(Some(hwnd), (100 + copy_index) as i32)
+                    {
+                        let _ = InvalidateRect(Some(button), None, true);
+                    }
                     let _ = SetCursor(Some(LoadCursorW(None, IDC_HAND).unwrap_or_default()));
                     return LRESULT(1);
+                }
+                DefWindowProcW(hwnd, message, wparam, lparam)
+            }
+            WM_MOUSEMOVE => {
+                // Kursor di area dialog (bukan tombol): hover bersih.
+                let had_hover = ACTION_HOVER.with(|hover| hover.borrow_mut().take().is_some());
+                if had_hover
+                    && let Some(copy_index) =
+                        ACTION_COPY.with(|slot| slot.borrow().as_ref().map(|(i, _, _)| *i))
+                    && let Ok(button) = GetDlgItem(Some(hwnd), (100 + copy_index) as i32)
+                {
+                    let _ = InvalidateRect(Some(button), None, true);
                 }
                 DefWindowProcW(hwnd, message, wparam, lparam)
             }
@@ -4941,11 +5632,19 @@ struct PinState {
     bgra: Vec<u8>,
     scale: f32,
     dragging: Option<(i32, i32)>,
+    /// Umpan balik hijau "✓ Tersalin!" di atas gambar (master 3.3).
+    copied: CopiedFeedback,
 }
 
 thread_local! {
     static PIN_STATE: RefCell<PinState> = const {
-        RefCell::new(PinState { image: None, bgra: Vec::new(), scale: 1.0, dragging: None })
+        RefCell::new(PinState {
+            image: None,
+            bgra: Vec::new(),
+            scale: 1.0,
+            dragging: None,
+            copied: CopiedFeedback::new(),
+        })
     };
 }
 
@@ -4983,6 +5682,7 @@ fn run_pin(argument: Option<PathBuf>) -> Result<(), String> {
             bgra,
             scale: fit,
             dragging: None,
+            copied: CopiedFeedback::new(),
         }
     });
     unsafe {
@@ -5075,6 +5775,36 @@ unsafe extern "system" fn pin_proc(
                             SRCCOPY,
                         );
                     }
+                    // Banner hijau "✓ Tersalin!" 1,8 detik di atas
+                    // gambar sematkan (master 3.3), selain toast.
+                    if state.copied.is_active(unix_ms_now()) {
+                        let scale = dpi_scale();
+                        let banner_w = scaled(168, scale).min(rect.right.max(1));
+                        let banner_h = scaled(40, scale);
+                        let banner = RECT {
+                            left: (rect.right - banner_w) / 2,
+                            top: scaled(12, scale),
+                            right: (rect.right + banner_w) / 2,
+                            bottom: scaled(12, scale) + banner_h,
+                        };
+                        let brush = CreateSolidBrush(COLORREF(0x003D_8015));
+                        let _ = FillRect(hdc, &banner, brush);
+                        let _ = DeleteObject(brush.into());
+                        let font = segoe_font(15, 600, scale, false);
+                        let old_font = SelectObject(hdc, font.into());
+                        let _ = SetBkMode(hdc, TRANSPARENT);
+                        let _ = SetTextColor(hdc, COLORREF(0x00FF_FFFF));
+                        let mut wide: Vec<u16> = super::COPIED_LABEL.encode_utf16().collect();
+                        let mut text_rect = banner;
+                        let _ = DrawTextW(
+                            hdc,
+                            &mut wide,
+                            &mut text_rect,
+                            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                        );
+                        SelectObject(hdc, old_font);
+                        let _ = DeleteObject(font.into());
+                    }
                 });
                 let _ = EndPaint(hwnd, &paint);
                 LRESULT(0)
@@ -5144,7 +5874,7 @@ unsafe extern "system" fn pin_proc(
             }
             WM_RBUTTONUP => {
                 if let Ok(menu) = CreatePopupMenu() {
-                    let _ = AppendMenuW(menu, MF_STRING, 1, w!("Salin"));
+                    let _ = AppendMenuW(menu, MF_STRING, 1, w!("Salin (Ctrl+C)"));
                     let _ = AppendMenuW(menu, MF_STRING, 2, w!("Tutup"));
                     let mut cursor = POINT::default();
                     let _ = GetCursorPos(&mut cursor);
@@ -5157,19 +5887,7 @@ unsafe extern "system" fn pin_proc(
             }
             WM_COMMAND => {
                 match wparam.0 & 0xffff {
-                    1 => {
-                        let copied = PIN_STATE.with(|state| {
-                            state.borrow().image.as_ref().map(copy_image_to_clipboard)
-                        });
-                        match copied {
-                            Some(Ok(())) => toast("Luke Capture", "Gambar sematkan disalin."),
-                            Some(Err(error)) => {
-                                crate::logging::log(&format!("Salin sematkan gagal: {error}"));
-                                toast("Luke Capture", "Gagal menyalin gambar.");
-                            }
-                            None => {}
-                        }
-                    }
+                    1 => pin_copy(hwnd),
                     2 => {
                         let _ = DestroyWindow(hwnd);
                     }
@@ -5177,8 +5895,19 @@ unsafe extern "system" fn pin_proc(
                 }
                 LRESULT(0)
             }
+            WM_TIMER if wparam.0 == 78 => {
+                let _ = KillTimer(Some(hwnd), 78);
+                PIN_STATE.with(|state| state.borrow_mut().copied.clear());
+                let _ = InvalidateRect(Some(hwnd), None, false);
+                LRESULT(0)
+            }
             WM_KEYDOWN if wparam.0 == VK_ESCAPE.0 as usize => {
                 let _ = DestroyWindow(hwnd);
+                LRESULT(0)
+            }
+            // Ctrl+C menyalin gambar sematkan (selain klik kanan).
+            WM_KEYDOWN if wparam.0 == 0x43 && GetKeyState(VK_CONTROL.0 as i32) < 0 => {
+                pin_copy(hwnd);
                 LRESULT(0)
             }
             WM_DESTROY => {
@@ -5187,6 +5916,28 @@ unsafe extern "system" fn pin_proc(
             }
             _ => DefWindowProcW(hwnd, message, wparam, lparam),
         }
+    }
+}
+
+/// Salin gambar sematkan + banner hijau "✓ Tersalin!" 1,8 detik
+/// di jendela pin dan toast (master 3.3).
+fn pin_copy(hwnd: HWND) {
+    let copied = PIN_STATE.with(|state| state.borrow().image.as_ref().map(copy_image_to_clipboard));
+    match copied {
+        Some(Ok(())) => {
+            PIN_STATE.with(|state| state.borrow_mut().copied.trigger(unix_ms_now()));
+            unsafe {
+                let _ = SetTimer(Some(hwnd), 78, super::COPIED_FEEDBACK_MS as u32, None);
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            toast("Luke Capture", "✓ Tersalin ke clipboard.");
+        }
+        Some(Err(error)) => {
+            PIN_STATE.with(|state| state.borrow_mut().copied.clear());
+            crate::logging::log(&format!("Salin sematkan gagal: {error}"));
+            toast("Luke Capture", "Gagal menyalin gambar.");
+        }
+        None => {}
     }
 }
 
