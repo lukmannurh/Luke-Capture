@@ -211,7 +211,12 @@ begin
   if (not WizardSilent) and (MediaPage <> nil) and (MediaPage.SelectedValueIndex = 1) then
     MediaDir := ExpandConstant('{app}\Captures')
   else
-    MediaDir := ExpandConstant('{userpictures}\Luke Capture');
+    { {userpictures} tidak ter-expand di runner CI (exception
+      senyap sebelum config ditulis, terbukti log Tahap 4);
+      USERPROFILE\Pictures adalah lokasi FOLDERID_Pictures
+      default, dan aplikasi sendiri tetap me-resolve Known
+      Folder untuk folder hasil defaultnya. }
+    MediaDir := GetEnv('USERPROFILE') + '\Pictures\Luke Capture';
   Log('LukeCapture media config: menulis ' + ConfigPath + ' -> ' + MediaDir);
   ForceDirectories(MediaDir);
   EscapedDir := MediaDir;
