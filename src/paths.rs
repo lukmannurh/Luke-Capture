@@ -33,8 +33,12 @@ pub fn sanitize_file_stem(input: &str) -> String {
 }
 
 pub fn unique_output_path(directory: &Path, stem: &str, extension: &str) -> PathBuf {
-    let safe_stem = sanitize_file_stem(stem);
     let safe_ext = extension.trim_start_matches('.').to_ascii_lowercase();
+    // R3: stem (mis. dari judul jendela panjang) dipotong agar path
+    // penuh tetap di bawah batas aman MAX_PATH, termasuk sufiks "-2".
+    let fixed = directory.to_string_lossy().chars().count() + 1 + 1 + safe_ext.chars().count() + 4;
+    let budget = MAX_SAFE_PATH_CHARS.saturating_sub(fixed).max(8);
+    let safe_stem = truncate_title_for_filename(stem, budget);
     let first = directory.join(format!("{safe_stem}.{safe_ext}"));
     if !first.exists() {
         return first;
@@ -69,6 +73,107 @@ fn normalize_components(path: &Path) -> PathBuf {
     out
 }
 
+/// Satu pilihan filter dialog Save As. RC6: PNG/JPEG/WebP terpisah
+/// (bukan satu filter "Gambar" yang membingungkan).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SaveAsFilter {
+    pub label: &'static str,
+    pub pattern: &'static str,
+    pub extension: &'static str,
+}
+
+pub const SAVE_AS_FILTERS: [SaveAsFilter; 3] = [
+    SaveAsFilter {
+        label: "Gambar PNG (*.png)",
+        pattern: "*.png",
+        extension: "png",
+    },
+    SaveAsFilter {
+        label: "Gambar JPEG (*.jpg;*.jpeg)",
+        pattern: "*.jpg;*.jpeg",
+        extension: "jpg",
+    },
+    SaveAsFilter {
+        label: "Gambar WebP (*.webp)",
+        pattern: "*.webp",
+        extension: "webp",
+    },
+];
+
+pub fn save_as_filters() -> &'static [SaveAsFilter] {
+    &SAVE_AS_FILTERS
+}
+
+/// Pasangan (label, pola) siap pakai dialog native.
+pub fn save_as_filter_pairs() -> Vec<(&'static str, &'static str)> {
+    SAVE_AS_FILTERS
+        .iter()
+        .map(|filter| (filter.label, filter.pattern))
+        .collect()
+}
+
+/// Filter format OPENFILENAMEW: pasangan label/pola UTF-16, masing-masing
+/// null-terminated, diakhiri null ganda.
+pub fn save_as_filter_wide() -> Vec<u16> {
+    let mut wide = Vec::new();
+    for filter in &SAVE_AS_FILTERS {
+        wide.extend(filter.label.encode_utf16());
+        wide.push(0);
+        wide.extend(filter.pattern.encode_utf16());
+        wide.push(0);
+    }
+    wide.push(0);
+    wide
+}
+
+/// Batas aman panjang path penuh: di bawah MAX_PATH (260) dengan margin
+/// untuk sufiks unik "-2" dan perbedaan penghitungan Windows.
+pub const MAX_SAFE_PATH_CHARS: usize = 240;
+
+/// Potong judul jendela agar aman dipakai di nama file (R3): sanitasi
+/// karakter ilegal lalu potong pada batas karakter (bukan byte).
+pub fn truncate_title_for_filename(title: &str, max_chars: usize) -> String {
+    let sanitized = sanitize_file_stem(title);
+    if sanitized.chars().count() <= max_chars {
+        return sanitized;
+    }
+    let truncated: String = sanitized.chars().take(max_chars).collect();
+    let truncated = truncated.trim_end_matches(['.', ' ', '-']).to_string();
+    if truncated.is_empty() {
+        "capture".to_string()
+    } else {
+        truncated
+    }
+}
+
+/// Nama file default seragam RC6: `LukeCapture_YYYY-MM-DD_HH-mm-ss.ext`.
+/// `timestamp` adalah stem waktu lokal dari pemanggil.
+pub fn capture_filename(timestamp_stem: &str, extension: &str) -> String {
+    let ext = extension.trim_start_matches('.').to_ascii_lowercase();
+    format!("LukeCapture_{timestamp_stem}.{ext}")
+}
+
+/// Nama file dari judul jendela + timestamp, dipotong agar path penuh di
+/// `directory` tidak melewati batas aman MAX_PATH (R3).
+pub fn filename_with_title(
+    directory: &Path,
+    title: &str,
+    timestamp_stem: &str,
+    extension: &str,
+) -> String {
+    let ext = extension.trim_start_matches('.').to_ascii_lowercase();
+    // Anggaran judul = batas - folder - pemisah - "_" - timestamp - "." - ext.
+    let fixed = directory.to_string_lossy().chars().count()
+        + 1
+        + 1
+        + timestamp_stem.chars().count()
+        + 1
+        + ext.chars().count();
+    let budget = MAX_SAFE_PATH_CHARS.saturating_sub(fixed).max(8);
+    let title = truncate_title_for_filename(title, budget);
+    format!("{title}_{timestamp_stem}.{ext}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -91,5 +196,43 @@ mod tests {
             Path::new("/tmp/out"),
             Path::new("/tmp/out/../secret.png")
         ));
+    }
+
+    #[test]
+    fn save_as_filters_are_separate_png_jpeg_webp() {
+        let filters = save_as_filters();
+        assert_eq!(filters.len(), 3);
+        assert_eq!(filters[0].label, "Gambar PNG (*.png)");
+        assert_eq!(filters[0].pattern, "*.png");
+        assert_eq!(filters[1].label, "Gambar JPEG (*.jpg;*.jpeg)");
+        assert_eq!(filters[1].pattern, "*.jpg;*.jpeg");
+        assert_eq!(filters[2].label, "Gambar WebP (*.webp)");
+        assert_eq!(filters[2].pattern, "*.webp");
+        let wide = save_as_filter_wide();
+        assert_eq!(&wide[wide.len() - 2..], &[0, 0], "null ganda di akhir");
+        assert_eq!(wide.iter().filter(|&&unit| unit == 0).count(), 7);
+    }
+
+    #[test]
+    fn long_window_title_is_truncated_below_max_path() {
+        let directory = Path::new("C:/Users/Lukman/Pictures/Luke Capture");
+        let title = "Judul Jendela Sangat Panjang ".repeat(30);
+        let name = filename_with_title(directory, &title, "2026-12-24_12-00-00", "png");
+        let full = directory.join(&name);
+        assert!(
+            full.to_string_lossy().chars().count() <= MAX_SAFE_PATH_CHARS,
+            "{}",
+            full.display()
+        );
+        assert!(name.ends_with("_2026-12-24_12-00-00.png"));
+        // Potong pada batas karakter Unicode, bukan byte.
+        let unicode = truncate_title_for_filename(&"é".repeat(100), 10);
+        assert_eq!(unicode.chars().count(), 10);
+        assert_eq!(
+            capture_filename("2026-12-24_12-00-00", ".PNG"),
+            "LukeCapture_2026-12-24_12-00-00.png"
+        );
+        let unique = unique_output_path(directory, &title, "png");
+        assert!(unique.to_string_lossy().chars().count() <= MAX_SAFE_PATH_CHARS);
     }
 }

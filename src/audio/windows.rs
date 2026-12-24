@@ -242,7 +242,13 @@ impl WasapiCapture {
                     read.silent_packets += 1;
                     Some(vec![0.0; frames as usize * self.format.channels as usize])
                 } else {
-                    let byte_len = frames as usize * self.block_align as usize;
+                    let Some(byte_len) = (frames as usize).checked_mul(self.block_align as usize)
+                    else {
+                        let _ = self.capture.ReleaseBuffer(frames);
+                        return Err(
+                            "Paket audio terlalu besar; device dianggap tidak tersedia".to_string()
+                        );
+                    };
                     let bytes = std::slice::from_raw_parts(data, byte_len);
                     decode_pcm_bytes_to_f32(
                         bytes,
@@ -268,7 +274,12 @@ impl WasapiCapture {
 impl Drop for WasapiCapture {
     fn drop(&mut self) {
         unsafe {
-            let _ = self.client.Stop();
+            if let Err(error) = self.client.Stop() {
+                crate::logging::log(&format!(
+                    "WASAPI gagal berhenti: {}",
+                    wasapi_error("Stop", error)
+                ));
+            }
         }
     }
 }

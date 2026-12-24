@@ -32,6 +32,7 @@ pub struct VideoEditorApp {
     gif_fps: u32,
     gif_width: u32,
     status: String,
+    frame_error: Option<String>,
     progress: f32,
     child: Option<Child>,
     progress_rx: Option<mpsc::Receiver<String>>,
@@ -40,11 +41,14 @@ pub struct VideoEditorApp {
 
 impl VideoEditorApp {
     pub fn new(source: PathBuf) -> Result<Self, String> {
+        // T8: error buka sudah memuat path lengkap + HRESULT dari reader;
+        // error tahap berikutnya diberi konteks path yang sama.
         let reader = SourceReader::open(&source)?;
         let duration = reader.info.duration;
         let edit = VideoEdit::new(duration, reader.info.width, reader.info.height)
-            .map_err(|error| error.to_string())?;
-        let timeline = TimelineState::new(duration, 30.0).map_err(|error| error.to_string())?;
+            .map_err(|error| format!("Video tidak dapat dibuka: {}\n{error}", source.display()))?;
+        let timeline = TimelineState::new(duration, 30.0)
+            .map_err(|error| format!("Video tidak dapat dibuka: {}\n{error}", source.display()))?;
         let exe_dir = std::env::current_exe()
             .ok()
             .and_then(|path| path.parent().map(|dir| dir.to_path_buf()))
@@ -75,6 +79,7 @@ impl VideoEditorApp {
             } else {
                 "FFmpeg tidak ada: export MP4 re-encode Media Foundation/FFmpeg tidak tersedia; tambahkan ffmpeg.exe manual untuk fitur lanjut".to_string()
             },
+            frame_error: None,
             progress: 0.0,
             child: None,
             progress_rx: None,
@@ -361,22 +366,36 @@ impl eframe::App for VideoEditorApp {
                 }
             });
             ui.add(egui::ProgressBar::new(self.progress).show_percentage());
+            ui.label(format!("Sumber: {}", self.source.display()));
             ui.label(&self.status);
+            if let Some(error) = &self.frame_error {
+                ui.label(error);
+            }
             ui.label("File sumber tidak ditimpa. Tanpa FFmpeg tidak ada klaim lossless trim.");
         });
         egui::CentralPanel::default().show(ui, |ui| {
-            if self.texture.is_none()
-                && let Ok(frame) = self.reader.frame_at(self.timeline.playhead)
-            {
-                let image = egui::ColorImage::from_rgba_unmultiplied(
-                    [frame.width as usize, frame.height as usize],
-                    &frame.rgba,
-                );
-                self.texture = Some(ui.ctx().load_texture(
-                    "luke-capture-video-preview",
-                    image,
-                    egui::TextureOptions::LINEAR,
-                ));
+            if self.texture.is_none() {
+                match self.reader.frame_at(self.timeline.playhead) {
+                    Ok(frame) => {
+                        self.frame_error = None;
+                        let image = egui::ColorImage::from_rgba_unmultiplied(
+                            [frame.width as usize, frame.height as usize],
+                            &frame.rgba,
+                        );
+                        self.texture = Some(ui.ctx().load_texture(
+                            "luke-capture-video-preview",
+                            image,
+                            egui::TextureOptions::LINEAR,
+                        ));
+                    }
+                    Err(error) => {
+                        // Path lengkap + HRESULT, bukan diam-diam kosong.
+                        if self.frame_error.as_deref() != Some(error.as_str()) {
+                            crate::logging::log(&format!("Video editor preview gagal: {error}"));
+                        }
+                        self.frame_error = Some(error);
+                    }
+                }
             }
             if let Some(texture) = &self.texture {
                 let available = ui.available_size();
@@ -391,7 +410,10 @@ impl eframe::App for VideoEditorApp {
                     ),
                 ));
             } else {
-                ui.label("Preview frame tidak tersedia dari Media Foundation.");
+                ui.label(format!(
+                    "Preview frame tidak tersedia dari Media Foundation: {}",
+                    self.source.display()
+                ));
             }
         });
     }

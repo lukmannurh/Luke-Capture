@@ -1,8 +1,8 @@
 # Luke Capture
 
-## [⬇ Download Luke Capture untuk Windows 10/11 (Installer — Direkomendasikan)](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc5/LukeCapture-v2.0.0-rc5-windows-x64-setup.exe)
+## [⬇ Download Luke Capture untuk Windows 10/11 (Installer — Direkomendasikan)](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc6/LukeCapture-v2.0.0-rc6-windows-x64-setup.exe)
 
-[Versi Portable langsung jalan tanpa install (.exe)](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc5/LukeCapture-v2.0.0-rc5-windows-x64.exe) · [Semua Format Download](https://github.com/lukmannurh/Luke-Capture/releases/tag/v2.0.0-rc5)
+[Versi Portable langsung jalan tanpa install (.exe)](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc6/LukeCapture-v2.0.0-rc6-windows-x64.exe) · [Semua Format Download](https://github.com/lukmannurh/Luke-Capture/releases/tag/v2.0.0-rc6)
 
 ### Cara Install & Pakai (Untuk Pemula)
 1. Klik tombol Download di atas, lalu buka file setup.
@@ -20,8 +20,9 @@ Lokal/offline. Tanpa telemetri. Tanpa Electron/Tauri/WebView2. Tanpa auto-downlo
 
 ## Fitur
 
-- System tray ringan, single-instance, ikon aplikasi/tray resmi.
-- Hotkey: `Ctrl+Shift+S` area, `Ctrl+Shift+F` layar penuh, `Ctrl+Shift+R` mulai/stop rekam. PrintScreen opsional dari konfigurasi.
+- Tidak berjalan diam-diam di latar belakang: tombol X menutup Luke Capture sepenuhnya secara default (`close_to_tray = false`). System tray + hotkey global hanya aktif bila toggle "Tetap aktif di system tray" di Pengaturan dinyalakan; "Jalankan saat Windows menyala" juga default mati.
+- Hotkey global dari konfigurasi (default `Ctrl+Shift+S` area, `Ctrl+Shift+F` layar penuh, `Ctrl+Shift+R` mulai/stop rekam, PrintScreen opsional), dengan deteksi konflik di Pengaturan.
+- Bahasa antarmuka Indonesia / English (`language = "id"` / `"en"`).
 - Screenshot area dengan loupe, dimensi real-time, snap tepi jendela, Esc batal; layar penuh; monitor tertentu; jendela tertentu.
 - Backend capture WGC -> DXGI Desktop Duplication -> GDI BitBlt. Windows 10 LTSC 2019/build lama otomatis turun ke DXGI/GDI.
 - PNG/JPEG/WebP, clipboard, toast, Recent Captures, timer tunda, toggle kursor.
@@ -43,7 +44,9 @@ Mode CLI: `--tray`, `--overlay`, `--fullscreen`, `--monitor N`, `--window N`, `-
 
 - Aplikasi dapat memeriksa pembaruan dari GitHub Releases (kanal `stable`/`pre-release`, dapat dimatikan lewat `check_updates_auto = false`). Unduhan hanya dipasang bila SHA-256-nya cocok dengan `SHA256SUMS` rilis; hash tidak cocok berarti berkas dihapus dan tidak dijalankan.
 - Upgrade installer menimpa versi lama di folder yang sama (satu entri di Apps & features, tanpa UAC). `config.toml` dan hasil capture/rekaman tidak ditimpa.
-- Secara default setiap simpan menampilkan dialog Save As (`always_ask_save_location = true`) yang dibuka di folder terakhir (`last_save_folder`); matikan toggle itu untuk simpan langsung. Folder default adalah `%USERPROFILE%\Pictures\Luke Capture`.
+- Screenshot TIDAK auto-simpan secara default (`auto_save_screenshots = false`): hasil disalin ke clipboard dan/atau dibuka di editor; file hanya ditulis saat Anda klik Simpan / Simpan Sebagai. Dialog Save As punya filter terpisah Gambar PNG / JPEG / WebP dan nama default `LukeCapture_YYYY-MM-DD_HH-mm-ss`.
+- Secara default setiap simpan menampilkan dialog Save As (`always_ask_save_location = true`) yang dibuka di folder terakhir (`last_save_folder`); matikan toggle itu untuk simpan langsung. Folder default adalah folder Pictures Windows (Known Folder, mengikuti pengalihan OneDrive) + `Luke Capture`.
+- Bila `config.toml` rusak, aplikasi membuat cadangan `config.toml.bak`, menampilkan error-nya, dan tidak menimpa pengaturan Anda sebelum Anda memilih Reset ke Default secara eksplisit.
 - Tema manual di Settings/config: `theme = "system" | "light" | "dark"`.
 
 ## FFmpeg opsional
@@ -69,17 +72,19 @@ Tanpa FFmpeg, aplikasi tidak mengklaim lossless trim.
 
 MIT. Lihat `LICENSE`.
 
-## Unduh v2.0.0-rc5
+## Unduh v2.0.0-rc6
 
-- [Standalone portable langsung jalan (.exe)](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc5/LukeCapture-v2.0.0-rc5-windows-x64.exe)
-- [Installer Windows per-user tanpa UAC (setup.exe)](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc5/LukeCapture-v2.0.0-rc5-windows-x64-setup.exe)
-- [Portable lengkap (.zip)](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc5/LukeCapture-v2.0.0-rc5-windows-x64.zip)
-- [Portable hemat (.7z)](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc5/LukeCapture-v2.0.0-rc5-windows-x64.7z)
-- [Portable CLI (.tar.gz)](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc5/LukeCapture-v2.0.0-rc5-windows-x64.tar.gz)
-- [Checksum SHA256SUMS](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc5/SHA256SUMS-v2.0.0-rc5.txt)
+- [Standalone portable langsung jalan (.exe)](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc6/LukeCapture-v2.0.0-rc6-windows-x64.exe)
+- [Installer Windows per-user tanpa UAC (setup.exe)](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc6/LukeCapture-v2.0.0-rc6-windows-x64-setup.exe)
+- [Portable lengkap (.zip)](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc6/LukeCapture-v2.0.0-rc6-windows-x64.zip)
+- [Portable hemat (.7z)](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc6/LukeCapture-v2.0.0-rc6-windows-x64.7z)
+- [Portable CLI (.tar.gz)](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc6/LukeCapture-v2.0.0-rc6-windows-x64.tar.gz)
+- [Checksum SHA256SUMS](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc6/SHA256SUMS-v2.0.0-rc6.txt)
 
-Binary belum di-code-sign. Jika SmartScreen menampilkan "Windows protected your PC", klik **More info -> Run anyway**.
+### Code-signing (jujur)
 
-Menjalankan LukeCapture.exe tanpa argumen membuka Control Hub. Mode `--tray` untuk start senyap di system tray.
+Binary Luke Capture **belum di-code-sign** (belum ada sertifikat Authenticode), jadi Windows SmartScreen dapat menampilkan "Windows protected your PC". Itu peringatan reputasi untuk binary baru/tanpa tanda tangan, bukan bukti file berbahaya. Bila Anda mengunduh dari halaman rilis resmi di atas dan SHA-256 file cocok dengan `SHA256SUMS` rilis yang sama, klik **More info -> Run anyway** untuk melanjutkan. Jangan jalankan file dari sumber lain. Penandatanganan Authenticode direkomendasikan dan direncanakan untuk rilis stabil `v2.0.0`.
+
+Menjalankan LukeCapture.exe tanpa argumen membuka Control Hub dan menutupnya dengan X menghentikan aplikasi sepenuhnya (default). Mode `--tray` hanya untuk yang mengaktifkan tray/hotkey global. Flag CLI tidak dikenal keluar dengan pesan error di stderr dan kode exit non-zero, tanpa dialog GUI.
 
 </details>

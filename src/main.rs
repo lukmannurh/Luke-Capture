@@ -14,7 +14,67 @@ fn main() -> ExitCode {
     }
 }
 
+/// Mode CLI yang dikenal. S1: flag asing / argumen rusak ditolak di
+/// sini dengan pesan ke stderr + exit non-zero, TIDAK membuka dialog
+/// GUI yang menggantung saat dipakai dari skrip/CI.
+const KNOWN_MODES: &[&str] = &[
+    "--hub",
+    "--tray",
+    "--toast",
+    "--overlay",
+    "--fullscreen",
+    "--monitor",
+    "--window",
+    "--editor",
+    "--pin",
+    "--record",
+    "--record-area",
+    "--video-editor",
+    "--list-monitors",
+    "--list-windows",
+    "--version",
+    "--self-check",
+    "--check-update",
+    "--update-helper",
+    "--portable-swap",
+    "--encode-test",
+    "--encode-test-video-only",
+    "--encode-test-video-audio",
+];
+
+pub fn validate_cli(args: &[String]) -> Result<(), String> {
+    let Some(mode) = args.first().map(String::as_str) else {
+        return Ok(());
+    };
+    if !KNOWN_MODES.contains(&mode) {
+        return Err(format!(
+            "mode tidak dikenal: {mode}. Jalankan tanpa argumen untuk Control Hub, atau pakai --version / --self-check / --list-monitors / --list-windows."
+        ));
+    }
+    // --monitor/--window membutuhkan indeks numerik >= 0 yang valid;
+    // tanpa itu jangan tebak indeks 0 dan jangan buka dialog GUI.
+    if matches!(mode, "--monitor" | "--window") {
+        match args.get(1) {
+            None => return Err(format!("{mode} membutuhkan nomor indeks, mis. {mode} 0")),
+            Some(value) if value.parse::<usize>().is_err() => {
+                return Err(format!(
+                    "indeks {mode} tidak valid: {value} (harus angka >= 0)"
+                ));
+            }
+            _ => {}
+        }
+    }
+    if mode == "--hub"
+        && let Some(extra) = args.get(1)
+        && !matches!(extra.as_str(), "--settings" | "--record")
+    {
+        return Err(format!("argumen --hub tidak dikenal: {extra}"));
+    }
+    Ok(())
+}
+
 fn run(args: &[String]) -> Result<(), String> {
+    validate_cli(args)?;
     // Mode updater ditangani di sini (lintas platform) sebelum delegasi
     // ke app Windows, agar helper tidak membuka tray/hub.
     match args.first().map(String::as_str) {
@@ -43,13 +103,37 @@ fn run(args: &[String]) -> Result<(), String> {
         }
         _ => {}
     }
+    // Mode headless murni: stdout/stderr + exit code, tanpa dialog GUI.
+    match args.first().map(String::as_str) {
+        Some("--version") => {
+            println!("Luke Capture {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        Some("--self-check") => {
+            for line in luke_capture::self_check::run()? {
+                println!("{line}");
+            }
+            return Ok(());
+        }
+        _ => {}
+    }
     #[cfg(windows)]
     {
         luke_capture::app::windows::run(args)
     }
     #[cfg(not(windows))]
     {
-        let _ = args;
+        // S2: bedakan "0 jendela" (hasil enumerasi sah di Windows) dari
+        // error enumerasi; di platform ini enumerasi memang gagal.
+        if matches!(
+            args.first().map(String::as_str),
+            Some("--list-windows" | "--list-monitors")
+        ) {
+            return Err(
+                "enumerasi jendela/monitor gagal: hanya tersedia pada build Windows (ini bukan hasil 0 jendela)."
+                    .to_string(),
+            );
+        }
         Err("Luke Capture adalah aplikasi Windows. Di Linux hanya library dan unit test yang dijalankan.".to_string())
     }
 }
@@ -62,10 +146,15 @@ fn check_update(channel_arg: Option<&str>) -> Result<(), String> {
         Some(value) => luke_capture::config::UpdateChannel::parse(value)
             .ok_or_else(|| format!("kanal tidak dikenal: {value} (stable|pre-release)"))?,
         None => {
-            let config =
-                luke_capture::config::Config::load(&luke_capture::config::default_config_path())
-                    .unwrap_or_default();
-            config.update_channel
+            // K1: config rusak tidak ditimpa dan tidak diam-diam dianggap
+            // default; .bak dibuat, peringatan ke stderr, kanal default
+            // hanya dipakai di memori untuk cek ini.
+            let path = luke_capture::config::default_config_path();
+            let load = luke_capture::config::Config::load_or_report(&path);
+            if let Some(message) = load.dialog_message() {
+                eprintln!("Luke Capture: {message}");
+            }
+            load.config_or_default_in_memory().update_channel
         }
     };
     let current = luke_capture::updater::Version::current();
@@ -93,5 +182,34 @@ fn check_update(channel_arg: Option<&str>) -> Result<(), String> {
             Ok(())
         }
         Err(error) => Err(error.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| value.to_string()).collect()
+    }
+
+    #[test]
+    fn cli_unknown_flag_is_rejected_without_gui() {
+        assert!(validate_cli(&args(&["--bogus-flag"])).is_err());
+        assert!(validate_cli(&args(&["--window"])).is_err());
+        assert!(validate_cli(&args(&["--window", "abc"])).is_err());
+        assert!(validate_cli(&args(&["--window", "-1"])).is_err());
+        assert!(validate_cli(&args(&["--monitor", "1.5"])).is_err());
+        assert!(validate_cli(&args(&["--hub", "--bogus"])).is_err());
+    }
+
+    #[test]
+    fn cli_known_modes_pass_validation() {
+        assert!(validate_cli(&args(&[])).is_ok());
+        assert!(validate_cli(&args(&["--version"])).is_ok());
+        assert!(validate_cli(&args(&["--list-windows"])).is_ok());
+        assert!(validate_cli(&args(&["--window", "0"])).is_ok());
+        assert!(validate_cli(&args(&["--hub", "--settings"])).is_ok());
+        assert!(validate_cli(&args(&["--check-update", "stable"])).is_ok());
     }
 }

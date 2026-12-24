@@ -9,20 +9,24 @@ use crate::audio::{SourceSettings, f32_slice_to_i16, mix_system_and_microphone};
 use crate::capture::windows::{VideoCaptureSession, windows_build_number};
 use crate::capture::{FramePacer, RecordingPreset, supports_exclude_from_capture};
 use crate::config::{Config, default_config_path};
-use crate::encode::windows::Mp4Writer;
+use crate::encode::windows::{Mp4Writer, validate_mp4};
 use crate::encode::{
-    Mp4FinalizeReport, Mp4ValidationError, Nv12FrameCache, scale_bgra_nearest_into,
+    DropCounterGate, Mp4FinalizeReport, Mp4ValidationError, Nv12FrameCache, PartialFileAction,
+    classify_partial_file, drop_badge_visible, format_record_timer, scale_bgra_nearest_into,
 };
 use crate::geometry::Rect;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::*;
-use windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    ReleaseCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+};
+use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
 
@@ -34,7 +38,12 @@ struct RecordState {
     system_audio: AtomicBool,
     microphone: AtomicBool,
     frames: AtomicU64,
-    dropped: AtomicU64,
+    /// Counter drop bergate: baru menghitung setelah encoder siap dan
+    /// frame pertama tertulis (akar "drop 231" rc6 T6).
+    dropped: Mutex<DropCounterGate>,
+    encoder_ready: AtomicBool,
+    encoder_failed: AtomicBool,
+    first_frame_written: AtomicBool,
     /// Set when the countdown ends and recording actually starts; capture,
     /// audio, and the toolbar timer all share this instant as t=0.
     gate_open: Mutex<Option<Instant>>,
@@ -60,6 +69,24 @@ impl RecordState {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    fn note_drops(&self, count: u64) {
+        if let Ok(mut gate) = self.dropped.lock() {
+            gate.note_drops(count);
+        }
+    }
+
+    fn dropped_count(&self) -> u64 {
+        self.dropped.lock().map(|gate| gate.dropped()).unwrap_or(0)
+    }
+
+    /// Encoder + frame pertama siap: reset counter drop pasca-init.
+    fn arm_drop_counter(&self) {
+        if let Ok(mut gate) = self.dropped.lock() {
+            gate.arm_after_first_frame();
+        }
+        crate::logging::log("record: encoder dan frame pertama siap, counter drop di-reset ke 0");
     }
 
     fn active_elapsed(&self, paused_total: Duration) -> Duration {
@@ -168,28 +195,69 @@ fn run_record_inner(args: &[String]) -> Result<(), String> {
     // at the gate, so initialisation overlaps the countdown overlay.
     let (sender, receiver) = mpsc::sync_channel::<Packet>(4);
     let encoder_partial = partial.clone();
+    let encoder_state = state.clone();
     let encoder = std::thread::spawn(move || -> Result<Mp4FinalizeReport, EncodeFailure> {
-        let writer = Mp4Writer::new(
+        let writer = match Mp4Writer::new(
             &encoder_partial,
             resolved.width,
             resolved.height,
             resolved.fps,
             resolved.video_bitrate_bps,
             Some(resolved.audio_bitrate_bps),
-        )
-        .map_err(EncodeFailure::Message)?;
+        ) {
+            Ok(writer) => writer,
+            Err(error) => {
+                encoder_state.encoder_failed.store(true, Ordering::Relaxed);
+                if let Ok(mut slot) = encoder_state.init_error.lock()
+                    && slot.is_none()
+                {
+                    *slot = Some(format!("Encoder MP4 gagal diinisialisasi: {error}"));
+                }
+                return Err(EncodeFailure::Message(error));
+            }
+        };
+        // Gate rekam baru dibuka setelah writer benar-benar siap, agar
+        // init MF/probe hardware di i3 lama tidak terhitung drop.
+        encoder_state.encoder_ready.store(true, Ordering::Relaxed);
+        let mut write_error: Option<String> = None;
         while let Ok(packet) = receiver.recv() {
-            match packet {
+            let is_video = matches!(packet, Packet::Video { .. });
+            let result = match packet {
                 Packet::Video {
                     nv12,
                     timestamp_hns,
-                } => writer
-                    .write_video_nv12_arc(nv12, timestamp_hns)
-                    .map_err(EncodeFailure::Message)?,
-                Packet::Audio { pcm, timestamp_hns } => writer
-                    .write_audio_pcm16(&pcm, timestamp_hns)
-                    .map_err(EncodeFailure::Message)?,
+                } => writer.write_video_nv12_arc(nv12, timestamp_hns),
+                Packet::Audio { pcm, timestamp_hns } => {
+                    writer.write_audio_pcm16(&pcm, timestamp_hns)
+                }
+            };
+            match result {
+                Ok(()) => {
+                    if is_video
+                        && writer.first_video_written()
+                        && !encoder_state
+                            .first_frame_written
+                            .swap(true, Ordering::Relaxed)
+                    {
+                        // Tepat setelah encoder + frame pertama siap:
+                        // artefak init tidak lagi mencemari counter.
+                        encoder_state.arm_drop_counter();
+                    }
+                }
+                Err(error) => {
+                    write_error = Some(error);
+                    break;
+                }
             }
+        }
+        if let Some(error) = write_error {
+            // T1: drop eksplisit memicu finalize best-effort Mp4Writer;
+            // file parsial dipertahankan, tidak dihapus diam-diam.
+            drop(writer);
+            return Err(EncodeFailure::Message(format!(
+                "{error}\nFile parsial dipertahankan dan dicoba difinalisasi: {}",
+                encoder_partial.display()
+            )));
         }
         // Finalize always reopens and validates the MP4; the report (or
         // the staged validation error) drives the result dialog.
@@ -212,9 +280,6 @@ fn run_record_inner(args: &[String]) -> Result<(), String> {
                     return Err(error);
                 }
             };
-        if !capture_state.wait_for_gate() {
-            return Ok(());
-        }
         // RC5 pipeline: exact slot pacing (FramePacer), BGRA straight
         // from capture into a reused buffer, one NV12 conversion per
         // new frame (Nv12FrameCache), idle slots resend the cached Arc.
@@ -222,6 +287,38 @@ fn run_record_inner(args: &[String]) -> Result<(), String> {
         let mut cache = Nv12FrameCache::new();
         let mut bgra: Vec<u8> = Vec::new();
         let mut scaled_bgra: Vec<u8> = Vec::new();
+        // Pemanasan frame pertama SEBELUM gate dibuka (selama countdown):
+        // sesi WGC/DXGI/GDI dan cache NV12 sudah siap saat t=0, sehingga
+        // stall frame pertama tidak berubah menjadi ratusan skipped slot
+        // ("drop 231" rc6). Frame pemanasan tidak dikirim; slot idle
+        // pertama memakai ulang cache ini.
+        match session.next_frame_bgra_into(&mut bgra) {
+            Ok(Some(info)) => {
+                let _ = convert_capture_frame(
+                    &mut cache,
+                    &bgra,
+                    &mut scaled_bgra,
+                    info.width,
+                    info.height,
+                    info.stride,
+                    resolved.width,
+                    resolved.height,
+                );
+            }
+            Ok(None) => {}
+            Err(error) => {
+                crate::logging::log(&format!(
+                    "Pemanasan frame capture gagal (dilanjutkan): {error}"
+                ));
+            }
+        }
+        if !capture_state.wait_for_gate() {
+            return Ok(());
+        }
+        // Pacing dengan waitable timer presisi, bukan busy-spin/sleep
+        // polling kasar. Bila timer gagal dibuat, fallback sleep singkat.
+        let pace_timer = unsafe { CreateWaitableTimerW(None, false, None).ok() };
+        let mut drop_armed_seen = false;
         let mut paused_total = Duration::ZERO;
         let mut pause_started: Option<Instant> = None;
         let mut capture_error_logged = false;
@@ -230,7 +327,7 @@ fn run_record_inner(args: &[String]) -> Result<(), String> {
                 if pause_started.is_none() {
                     pause_started = Some(Instant::now());
                 }
-                std::thread::sleep(Duration::from_millis(50));
+                pace_wait(pace_timer, Duration::from_millis(50));
                 continue;
             }
             if let Some(paused_at) = pause_started.take() {
@@ -238,42 +335,41 @@ fn run_record_inner(args: &[String]) -> Result<(), String> {
                 // No catch-up burst after pause: next slot starts now.
                 pacer.reset();
             }
+            if !drop_armed_seen && capture_state.first_frame_written.load(Ordering::Relaxed) {
+                // Frame pertama sudah diterima encoder dan counter drop
+                // baru di-reset: reset pacer sekali agar stall inisialisasi
+                // sebelum titik ini tidak terhitung ulang sebagai skipped
+                // slot pada poll berikutnya.
+                drop_armed_seen = true;
+                pacer.reset();
+            }
             let active = capture_state.active_elapsed(paused_total);
-            let Some(decision) = pacer.poll(active.as_nanos() as i64 / 100) else {
-                std::thread::sleep(Duration::from_millis(5));
+            let active_hns = active.as_nanos() as i64 / 100;
+            let Some(decision) = pacer.poll(active_hns) else {
+                // Tidur tepat sampai slot berikutnya jatuh tempo.
+                let next_slot_hns =
+                    pacer.timestamp_for_slot(pacer.slot_at(active_hns).saturating_add(1));
+                let wait_hns =
+                    (next_slot_hns - active_hns).clamp(10_000, pacer.slot_duration_hns());
+                pace_wait(pace_timer, Duration::from_nanos((wait_hns * 100) as u64));
                 continue;
             };
             if decision.skipped_slots > 0 {
-                capture_state
-                    .dropped
-                    .fetch_add(decision.skipped_slots, Ordering::Relaxed);
+                capture_state.note_drops(decision.skipped_slots);
             }
             let frame: Option<Arc<[u8]>> = match session.next_frame_bgra_into(&mut bgra) {
                 Ok(Some(info)) => {
                     capture_error_logged = false;
-                    if info.width == resolved.width && info.height == resolved.height {
-                        cache.convert_bgra(&bgra, info.stride, info.width, info.height)
-                    } else if scale_bgra_nearest_into(
+                    convert_capture_frame(
+                        &mut cache,
                         &bgra,
-                        info.stride,
+                        &mut scaled_bgra,
                         info.width,
                         info.height,
+                        info.stride,
                         resolved.width,
                         resolved.height,
-                        &mut scaled_bgra,
-                    ) {
-                        // Capture size != encoder size (preset scaling):
-                        // nearest-scale BGRA once into the reused buffer,
-                        // then the same single NV12 conversion.
-                        cache.convert_bgra(
-                            &scaled_bgra,
-                            resolved.width as usize * 4,
-                            resolved.width,
-                            resolved.height,
-                        )
-                    } else {
-                        None
-                    }
+                    )
                 }
                 // Desktop idle: resend the last converted NV12 frame.
                 // Before the first frame there is nothing to send; the
@@ -288,7 +384,7 @@ fn run_record_inner(args: &[String]) -> Result<(), String> {
                         ));
                         capture_error_logged = true;
                     }
-                    capture_state.dropped.fetch_add(1, Ordering::Relaxed);
+                    capture_state.note_drops(1);
                     cache.reuse_idle()
                 }
             };
@@ -297,7 +393,7 @@ fn run_record_inner(args: &[String]) -> Result<(), String> {
                     // No frame yet: do not burn slot 0, so the first
                     // real frame starts the video timeline at zero.
                     pacer.reset();
-                    std::thread::sleep(Duration::from_millis(5));
+                    pace_wait(pace_timer, Duration::from_millis(5));
                 }
                 continue;
             };
@@ -310,16 +406,22 @@ fn run_record_inner(args: &[String]) -> Result<(), String> {
                     capture_state.frames.fetch_add(1, Ordering::Relaxed);
                 }
                 Err(mpsc::TrySendError::Full(_)) => {
-                    capture_state.dropped.fetch_add(1, Ordering::Relaxed);
+                    capture_state.note_drops(1);
                 }
                 Err(mpsc::TrySendError::Disconnected(_)) => break,
             }
         }
+        if let Some(timer) = pace_timer {
+            unsafe {
+                let _ = CloseHandle(timer);
+            }
+        }
         crate::logging::log(&format!(
-            "record capture done conversions={} idle_reuses={} skipped_slots={}",
+            "record capture done conversions={} idle_reuses={} skipped_slots={} dropped_counted={}",
             cache.conversions(),
             cache.reuses(),
-            pacer.skipped_total()
+            pacer.skipped_total(),
+            capture_state.dropped_count()
         ));
         Ok(())
     });
@@ -450,6 +552,45 @@ fn run_record_inner(args: &[String]) -> Result<(), String> {
         return Err(format!("Capture gagal diinisialisasi: {error}"));
     }
 
+    // Gate hanya dibuka setelah encoder siap (maks 15 detik): init
+    // MF/probe hardware selama countdown tidak boleh menjadi drop dan
+    // timer toolbar mulai dari rekaman yang benar-benar berjalan.
+    // Timeout tidak membatalkan rekaman; gate counter drop tetap
+    // melindungi badge sampai frame pertama tertulis.
+    {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !state.encoder_ready.load(Ordering::Relaxed)
+            && !state.encoder_failed.load(Ordering::Relaxed)
+            && !state.stop.load(Ordering::Relaxed)
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if !state.encoder_ready.load(Ordering::Relaxed) {
+            crate::logging::log(
+                "record: encoder belum siap saat gate dibuka (timeout/gagal), counter drop tetap bergate",
+            );
+        }
+        if state.encoder_failed.load(Ordering::Relaxed) {
+            state.stop.store(true, Ordering::Relaxed);
+            drop(sender);
+            let _ = capture.join();
+            let _ = audio.join();
+            let _ = encoder.join();
+            spawn_mode("--hub");
+            let message = state
+                .init_error
+                .lock()
+                .ok()
+                .and_then(|slot| slot.clone())
+                .unwrap_or_else(|| "Encoder MP4 gagal diinisialisasi".to_string());
+            return Err(format!(
+                "{message}\nFile parsial dipertahankan: {}",
+                partial.display()
+            ));
+        }
+    }
+
     let toolbar_state = state.clone();
     let toolbar = std::thread::spawn(move || run_toolbar(toolbar_state));
     // Open the gate: recording starts now for every thread at once.
@@ -577,6 +718,62 @@ fn run_record_inner(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// Konversi satu frame BGRA capture ke NV12 cache, dengan scaling
+/// nearest sekali bila ukuran capture != ukuran encoder (preset).
+#[allow(clippy::too_many_arguments)]
+fn convert_capture_frame(
+    cache: &mut Nv12FrameCache,
+    bgra: &[u8],
+    scaled_bgra: &mut Vec<u8>,
+    width: u32,
+    height: u32,
+    stride: usize,
+    target_width: u32,
+    target_height: u32,
+) -> Option<Arc<[u8]>> {
+    if width == target_width && height == target_height {
+        cache.convert_bgra(bgra, stride, width, height)
+    } else if scale_bgra_nearest_into(
+        bgra,
+        stride,
+        width,
+        height,
+        target_width,
+        target_height,
+        scaled_bgra,
+    ) {
+        cache.convert_bgra(
+            scaled_bgra,
+            target_width as usize * 4,
+            target_width,
+            target_height,
+        )
+    } else {
+        None
+    }
+}
+
+/// Tunggu pacing presisi memakai waitable timer Windows (due time
+/// relatif negatif dalam 100 ns); fallback `sleep` bila timer tidak ada
+/// atau gagal disetel. Tidak pernah busy-spin.
+fn pace_wait(timer: Option<HANDLE>, wait: Duration) {
+    if wait.is_zero() {
+        return;
+    }
+    if let Some(timer) = timer {
+        let due_hns = -((wait.as_nanos() / 100).max(1) as i64);
+        let set = unsafe { SetWaitableTimer(timer, &due_hns, 0, None, None, false) };
+        if set.is_ok() {
+            let timeout_ms = (wait.as_millis() as u32).saturating_add(100);
+            unsafe {
+                let _ = WaitForSingleObject(timer, timeout_ms);
+            }
+            return;
+        }
+    }
+    std::thread::sleep(wait);
+}
+
 fn peak_of(samples: &[f32]) -> f32 {
     samples
         .iter()
@@ -610,9 +807,15 @@ fn record_validation_failure_dialog(partial: &Path, error: &Mp4ValidationError) 
         match action_dialog(
             "Rekaman Gagal Divalidasi",
             &body,
-            &["Buka Log", "Buka Folder", "Kembali ke Hub"],
+            &[
+                "Cek Validitas MP4",
+                "Buka Log",
+                "Buka Folder",
+                "Kembali ke Hub",
+            ],
         ) {
-            Some(0) => {
+            Some(0) => check_mp4_validity_dialog(partial),
+            Some(1) => {
                 let log_path = crate::logging::log_path();
                 if let Err(error) = std::process::Command::new("explorer.exe")
                     .arg(&log_path)
@@ -622,7 +825,7 @@ fn record_validation_failure_dialog(partial: &Path, error: &Mp4ValidationError) 
                     toast("Luke Capture", "Gagal membuka log.");
                 }
             }
-            Some(1) => {
+            Some(2) => {
                 let select = format!("/select,{}", partial.display());
                 if let Err(error) = std::process::Command::new("explorer.exe")
                     .arg(select)
@@ -674,22 +877,16 @@ fn record_result_dialog(
             &body,
             &[
                 "Putar Video",
+                "Cek Validitas MP4",
                 "Simpan Sebagai...",
                 "Edit Video",
                 "Buka Folder",
                 "Kembali ke Hub",
             ],
         ) {
-            Some(0) => {
-                if let Err(error) = std::process::Command::new("explorer.exe")
-                    .arg(&*current_path)
-                    .spawn()
-                {
-                    crate::logging::log(&format!("Video gagal diputar: {error}"));
-                    toast("Luke Capture", "Gagal memutar video.");
-                }
-            }
-            Some(1) => {
+            Some(0) => play_video_or_help(current_path),
+            Some(1) => check_mp4_validity_dialog(current_path),
+            Some(2) => {
                 let default_name = current_path
                     .file_name()
                     .unwrap_or_default()
@@ -729,11 +926,11 @@ fn record_result_dialog(
                 }
                 // Cancel: keep current path, dialog shows again.
             }
-            Some(2) => {
+            Some(3) => {
                 spawn_mode_args_list("--video-editor", &[&current_path.display().to_string()]);
                 return;
             }
-            Some(3) => {
+            Some(4) => {
                 let select = format!("/select,{}", current_path.display());
                 if let Err(error) = std::process::Command::new("explorer.exe")
                     .arg(select)
@@ -742,11 +939,107 @@ fn record_result_dialog(
                     crate::logging::log(&format!("Folder gagal dibuka: {error}"));
                 }
             }
-            Some(4) => {
+            Some(5) => {
                 spawn_mode("--hub");
                 return;
             }
             _ => return,
+        }
+    }
+}
+
+/// Memutar video lewat pemutar default Windows (`ShellExecuteW`).
+/// `explorer.exe <file>` selalu spawn sukses walau asosiasi pemutar
+/// gagal ("Server execution failed" di Windows 10 LTSC debloat),
+/// sehingga kegagalan tidak pernah terlihat; ShellExecute mengembalikan
+/// kode <= 32 pada kegagalan dan dapat ditangani.
+fn play_video(path: &Path) -> Result<(), String> {
+    let wide: Vec<u16> = path.to_string_lossy().encode_utf16().chain([0]).collect();
+    let result = unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            PCWSTR(wide.as_ptr()),
+            None,
+            None,
+            SW_SHOWNORMAL,
+        )
+    };
+    let code = result.0 as isize;
+    if code > 32 {
+        Ok(())
+    } else {
+        Err(format!(
+            "ShellExecute gagal membuka pemutar default (kode {code})"
+        ))
+    }
+}
+
+/// Putar video; bila pemutar default gagal (termasuk "Server execution
+/// failed"), tampilkan dialog bantuan dengan aksi Cek Validitas MP4
+/// (Source Reader probe) dan Buka Folder, bukan toast generik.
+fn play_video_or_help(path: &Path) {
+    let Err(error) = play_video(path) else {
+        return;
+    };
+    crate::logging::log(&format!("Video gagal diputar {}: {error}", path.display()));
+    let body = format!(
+        "Pemutar default Windows gagal membuka file. Ini dapat terjadi pada pemutar Windows 10 LTSC yang di-debloat (\"Server execution failed\") dan tidak selalu berarti file rusak.\n\nCoba seret file ke browser Brave / VLC, atau klik Cek Validitas MP4 untuk memeriksa file langsung.\n\nFile:\n{}\n\n{error}",
+        path.display()
+    );
+    loop {
+        match action_dialog(
+            "Pemutar Default Gagal",
+            &body,
+            &["Cek Validitas MP4", "Buka Folder", "Tutup"],
+        ) {
+            Some(0) => check_mp4_validity_dialog(path),
+            Some(1) => {
+                let select = format!("/select,{}", path.display());
+                if let Err(error) = std::process::Command::new("explorer.exe")
+                    .arg(select)
+                    .spawn()
+                {
+                    crate::logging::log(&format!("Folder gagal dibuka: {error}"));
+                }
+            }
+            _ => return,
+        }
+    }
+}
+
+/// Aksi Cek Validitas MP4: probe Source Reader yang sama dengan
+/// validasi pasca-Stop (durasi, stream H.264, decode frame pertama).
+/// Hasil dan kegagalan sama-sama menyertakan path lengkap; kegagalan
+/// menyertakan tahap + HRESULT.
+fn check_mp4_validity_dialog(path: &Path) {
+    match validate_mp4(path) {
+        Ok(validation) => {
+            let body = format!(
+                "File MP4 valid dan frame pertama berhasil di-decode.\n\n{}\n\nDurasi {:.1} detik, {}x{}, {:.1} MB, audio {}.",
+                path.display(),
+                validation.duration_seconds(),
+                validation.video_width,
+                validation.video_height,
+                validation.file_bytes as f64 / 1_000_000.0,
+                if validation.has_audio {
+                    "ada"
+                } else {
+                    "tidak ada"
+                }
+            );
+            let _ = action_dialog("Cek Validitas MP4", &body, &["Tutup"]);
+        }
+        Err(error) => {
+            crate::logging::log(&format!(
+                "Cek validitas MP4 gagal {}: {error}",
+                path.display()
+            ));
+            let body = format!(
+                "File MP4 tidak lolos pemeriksaan Source Reader.\n\n{}\n\n{error}",
+                path.display()
+            );
+            let _ = action_dialog("Cek Validitas MP4", &body, &["Tutup"]);
         }
     }
 }
@@ -756,33 +1049,108 @@ fn recover_partial_files(config: &Config) {
     let Ok(entries) = std::fs::read_dir(&directory) else {
         return;
     };
+    let mut prompt: Vec<(PathBuf, u64)> = Vec::new();
     for entry in entries.filter_map(Result::ok) {
         let path = entry.path();
-        if path
+        if !path
             .file_name()
             .is_some_and(|name| name.to_string_lossy().ends_with(".partial.mp4"))
         {
-            unsafe {
-                let message = format!(
-                    "Ditemukan rekaman parsial:\n{}\n\nMP4 parsial Media Foundation tidak selalu dapat dibuka semua player tanpa FFmpeg.\n\nPilih Yes untuk mengganti nama menjadi .recovered.mp4, No untuk membiarkannya.",
+            continue;
+        }
+        let bytes = entry.metadata().map(|meta| meta.len()).unwrap_or(0);
+        match classify_partial_file(bytes) {
+            // T7: parsial 0 byte tidak berisi apa pun dan tidak boleh
+            // memblokir start rekaman; bersihkan otomatis + catat log.
+            PartialFileAction::RemoveEmpty => match std::fs::remove_file(&path) {
+                Ok(()) => crate::logging::log(&format!(
+                    "File parsial 0 byte dibersihkan otomatis: {}",
                     path.display()
-                );
-                let wide: Vec<u16> = message.encode_utf16().chain([0]).collect();
-                let choice = MessageBoxW(
-                    None,
-                    PCWSTR(wide.as_ptr()),
-                    w!("Luke Capture - Pemulihan Rekaman"),
-                    MB_YESNO | MB_ICONWARNING,
-                );
-                if choice == IDYES {
-                    let recovered = path.with_extension("recovered.mp4");
-                    if let Err(error) = std::fs::rename(&path, &recovered) {
-                        crate::logging::log(&format!("Rekaman parsial gagal dipulihkan: {error}"));
-                    }
+                )),
+                Err(error) => crate::logging::log(&format!(
+                    "File parsial 0 byte gagal dibersihkan {}: {error}",
+                    path.display()
+                )),
+            },
+            PartialFileAction::PromptRecovery => prompt.push((path, bytes)),
+        }
+    }
+    if prompt.is_empty() {
+        return;
+    }
+    prompt.sort();
+    let listing = prompt
+        .iter()
+        .map(|(path, bytes)| {
+            format!(
+                "{}\n  ({:.1} MB)",
+                path.display(),
+                *bytes as f64 / 1_000_000.0
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let body = format!(
+        "Ditemukan {} rekaman parsial dari sesi sebelumnya:\n\n{listing}\n\nMP4 parsial Media Foundation tidak selalu dapat dibuka semua player tanpa FFmpeg. Hapus semua, lanjut rekam dan abaikan sementara, atau pulihkan menjadi .recovered.mp4.",
+        prompt.len()
+    );
+    match action_dialog(
+        "Pemulihan Rekaman Parsial",
+        &body,
+        &[
+            "Hapus Semua Parsial",
+            "Lanjut Rekam",
+            "Pulihkan Jadi .recovered.mp4",
+        ],
+    ) {
+        Some(0) => {
+            for (path, _) in &prompt {
+                match std::fs::remove_file(path) {
+                    Ok(()) => crate::logging::log(&format!(
+                        "File parsial dihapus atas pilihan pengguna: {}",
+                        path.display()
+                    )),
+                    Err(error) => crate::logging::log(&format!(
+                        "File parsial gagal dihapus {}: {error}",
+                        path.display()
+                    )),
+                }
+            }
+            toast("Luke Capture", "Semua file parsial dihapus.");
+        }
+        Some(2) => {
+            for (path, _) in &prompt {
+                let recovered = recovered_partial_path(path);
+                match std::fs::rename(path, &recovered) {
+                    Ok(()) => crate::logging::log(&format!(
+                        "File parsial dipulihkan: {} -> {}",
+                        path.display(),
+                        recovered.display()
+                    )),
+                    Err(error) => crate::logging::log(&format!(
+                        "Rekaman parsial gagal dipulihkan {}: {error}",
+                        path.display()
+                    )),
                 }
             }
         }
+        // Lanjut Rekam / dialog ditutup: parsial dibiarkan apa adanya,
+        // rekaman baru tidak diblokir.
+        _ => crate::logging::log(&format!(
+            "{} file parsial dibiarkan, lanjut rekam",
+            prompt.len()
+        )),
     }
+}
+
+/// `recording-X.partial.mp4` -> `recording-X.recovered.mp4`.
+fn recovered_partial_path(path: &Path) -> PathBuf {
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let stem = name.strip_suffix(".partial.mp4").unwrap_or(&name);
+    path.with_file_name(format!("{stem}.recovered.mp4"))
 }
 
 // --- Recording toolbar (pill) -----------------------------------------------
@@ -792,8 +1160,14 @@ fn recover_partial_files(config: &Config) {
 // text never collides at 100-150%.
 
 static TOOLBAR_STATE: std::sync::OnceLock<Arc<RecordState>> = std::sync::OnceLock::new();
+/// Indeks tombol di bawah kursor / sedang ditekan (-1 = tidak ada),
+/// untuk hover/pressed feedback toolbar (rc6 T6).
+static TOOLBAR_HOVER: AtomicI32 = AtomicI32::new(-1);
+static TOOLBAR_PRESSED: AtomicI32 = AtomicI32::new(-1);
+/// Sampel laju drop untuk badge: (waktu sampel, total drop, terlihat).
+static DROP_BADGE: Mutex<Option<(Instant, u64, bool)>> = Mutex::new(None);
 
-const TOOLBAR_WIDTH: i32 = 856;
+const TOOLBAR_WIDTH: i32 = 880;
 const TOOLBAR_HEIGHT: i32 = 56;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -806,14 +1180,18 @@ enum ToolbarButton {
     Zoom,
 }
 
-/// (button, x, width) in logical pixels.
+/// (button, x, width) in logical pixels. Gap antar tombol 10 px
+/// (>= 8 px rc6 T6) dan area timer berakhir jauh sebelum tombol
+/// pertama, sehingga teks tidak pernah menempel/terpotong:
+/// [drag] | [REC 00:00:01] | [Jeda] | [Berhenti] | [Buang] |
+/// [Mikrofon AKTIF] | [Suara AKTIF] | [Zoom]
 const TOOLBAR_BUTTONS: [(ToolbarButton, i32, i32); 6] = [
-    (ToolbarButton::Pause, 196, 104),
-    (ToolbarButton::Stop, 308, 104),
-    (ToolbarButton::Discard, 420, 80),
-    (ToolbarButton::Microphone, 508, 128),
-    (ToolbarButton::SystemAudio, 644, 112),
-    (ToolbarButton::Zoom, 764, 80),
+    (ToolbarButton::Pause, 212, 100),
+    (ToolbarButton::Stop, 322, 104),
+    (ToolbarButton::Discard, 436, 76),
+    (ToolbarButton::Microphone, 522, 132),
+    (ToolbarButton::SystemAudio, 664, 116),
+    (ToolbarButton::Zoom, 790, 78),
 ];
 
 fn run_toolbar(state: Arc<RecordState>) {
@@ -876,16 +1254,19 @@ fn run_toolbar(state: Arc<RecordState>) {
     }
 }
 
-fn toolbar_button_at(x: i32, y: i32, scale: f32) -> Option<ToolbarButton> {
+fn toolbar_button_index_at(x: i32, y: i32, scale: f32) -> Option<usize> {
     if y < scaled(8, scale) || y > scaled(TOOLBAR_HEIGHT - 8, scale) {
         return None;
     }
     TOOLBAR_BUTTONS
         .iter()
-        .find(|(_, button_x, button_width)| {
+        .position(|(_, button_x, button_width)| {
             x >= scaled(*button_x, scale) && x < scaled(button_x + button_width, scale)
         })
-        .map(|(button, _, _)| *button)
+}
+
+fn toolbar_button_at(x: i32, y: i32, scale: f32) -> Option<ToolbarButton> {
+    toolbar_button_index_at(x, y, scale).map(|index| TOOLBAR_BUTTONS[index].0)
 }
 
 unsafe extern "system" fn toolbar_proc(
@@ -896,6 +1277,44 @@ unsafe extern "system" fn toolbar_proc(
 ) -> LRESULT {
     unsafe {
         match message {
+            WM_MOUSEMOVE => {
+                let scale = dpi_scale();
+                let x = (lparam.0 & 0xffff) as i16 as i32;
+                let y = ((lparam.0 >> 16) & 0xffff) as i16 as i32;
+                let index = toolbar_button_index_at(x, y, scale)
+                    .map(|index| index as i32)
+                    .unwrap_or(-1);
+                if TOOLBAR_HOVER.swap(index, Ordering::Relaxed) != index {
+                    let _ = InvalidateRect(Some(hwnd), None, true);
+                }
+                let mut track = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                let _ = TrackMouseEvent(&mut track);
+                LRESULT(0)
+            }
+            // WM_MOUSELEAVE (0x02A3) ada di modul Controls yang tidak aktif.
+            0x02A3 => {
+                TOOLBAR_HOVER.store(-1, Ordering::Relaxed);
+                TOOLBAR_PRESSED.store(-1, Ordering::Relaxed);
+                let _ = InvalidateRect(Some(hwnd), None, true);
+                LRESULT(0)
+            }
+            WM_SETCURSOR => {
+                if TOOLBAR_HOVER.load(Ordering::Relaxed) >= 0 {
+                    let _ = SetCursor(LoadCursorW(None, IDC_HAND).ok());
+                    return LRESULT(1);
+                }
+                DefWindowProcW(hwnd, message, wparam, lparam)
+            }
+            WM_LBUTTONUP => {
+                TOOLBAR_PRESSED.store(-1, Ordering::Relaxed);
+                let _ = InvalidateRect(Some(hwnd), None, true);
+                LRESULT(0)
+            }
             WM_LBUTTONDOWN => {
                 let scale = dpi_scale();
                 let x = (lparam.0 & 0xffff) as i16 as i32;
@@ -911,6 +1330,12 @@ unsafe extern "system" fn toolbar_proc(
                     );
                     return LRESULT(0);
                 }
+                TOOLBAR_PRESSED.store(
+                    toolbar_button_index_at(x, y, scale)
+                        .map(|index| index as i32)
+                        .unwrap_or(-1),
+                    Ordering::Relaxed,
+                );
                 if let (Some(state), Some(button)) =
                     (TOOLBAR_STATE.get(), toolbar_button_at(x, y, scale))
                 {
@@ -1032,18 +1457,16 @@ fn paint_toolbar(hwnd: HWND) {
         SelectObject(hdc, timer_font.into());
         let _ = SetTextColor(hdc, COLORREF(0x00F6_F4F3));
         let elapsed = state.active_elapsed(Duration::ZERO).as_secs();
-        let timer = format!(
-            "{:02}:{:02}:{:02}",
-            elapsed / 3600,
-            elapsed / 60 % 60,
-            elapsed % 60
-        );
+        let timer = format_record_timer(elapsed);
         let timer_wide: Vec<u16> = timer.encode_utf16().collect();
         let _ = TextOutW(hdc, s(104), s(16), &timer_wide);
 
         // Buttons.
         SelectObject(hdc, font.into());
-        for (button, button_x, button_width) in TOOLBAR_BUTTONS {
+        let hover = TOOLBAR_HOVER.load(Ordering::Relaxed);
+        let pressed = TOOLBAR_PRESSED.load(Ordering::Relaxed);
+        for (index, (button, button_x, button_width)) in TOOLBAR_BUTTONS.iter().enumerate() {
+            let (button, button_x, button_width) = (*button, *button_x, *button_width);
             let rect = RECT {
                 left: s(button_x),
                 top: s(8),
@@ -1064,14 +1487,24 @@ fn paint_toolbar(hwnd: HWND) {
                 ),
                 ToolbarButton::Zoom => ("Zoom".to_string(), None),
             };
-            let fill = if button == ToolbarButton::Stop {
-                COLORREF(0x0026_26DC)
-            } else {
-                COLORREF(0x0017_1311)
+            let is_hover = hover == index as i32;
+            let is_pressed = pressed == index as i32;
+            let fill = match (button == ToolbarButton::Stop, is_pressed, is_hover) {
+                (true, true, _) => COLORREF(0x001C_1CB9), // #B91C1C pressed
+                (true, false, true) => COLORREF(0x0044_44EF), // #EF4444 hover
+                (true, false, false) => COLORREF(0x0026_26DC), // #DC2626
+                (false, true, _) => COLORREF(0x0013_0E0B), // #0B0E13 pressed
+                (false, false, true) => COLORREF(0x0035_2A23), // #232A35 hover
+                (false, false, false) => COLORREF(0x0017_1311), // #111317
             };
             let brush = CreateSolidBrush(fill);
             let old_brush = SelectObject(hdc, brush.into());
-            let border = CreatePen(PS_SOLID, 1, COLORREF(0x003D_3630));
+            let border_color = if is_hover || is_pressed {
+                COLORREF(0x00E1_D5CB) // aksen terang saat hover/pressed
+            } else {
+                COLORREF(0x003D_3630)
+            };
+            let border = CreatePen(PS_SOLID, 1, border_color);
             let old_pen = SelectObject(hdc, border.into());
             let _ = RoundRect(
                 hdc,
@@ -1137,11 +1570,34 @@ fn paint_toolbar(hwnd: HWND) {
             }
         }
 
-        // Dropped-frame counter, caption size.
+        // Badge drop hanya bila laju drop nyata > 5 fps (rc6 T6),
+        // dihitung dari delta counter per jendela ~1 detik.
         SelectObject(hdc, small_font.into());
         let _ = SetTextColor(hdc, COLORREF(0x00E1_D5CB));
-        let dropped = state.dropped.load(Ordering::Relaxed);
-        if dropped > 0 {
+        let dropped = state.dropped_count();
+        let badge_visible = {
+            let mut sample = DROP_BADGE
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            match *sample {
+                None => {
+                    *sample = Some((Instant::now(), dropped, false));
+                    false
+                }
+                Some((since, previous, visible)) => {
+                    let window = since.elapsed().as_secs_f64();
+                    if window >= 1.0 {
+                        let now_visible =
+                            drop_badge_visible(dropped.saturating_sub(previous), window);
+                        *sample = Some((Instant::now(), dropped, now_visible));
+                        now_visible
+                    } else {
+                        visible
+                    }
+                }
+            }
+        };
+        if badge_visible {
             let text = format!("drop {dropped}");
             let wide: Vec<u16> = text.encode_utf16().collect();
             let _ = TextOutW(hdc, s(104), s(38), &wide);

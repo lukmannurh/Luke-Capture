@@ -1,6 +1,6 @@
 # Luke Capture — Architecture Decision Record (M0)
 
-Status: M0 audit selesai, menunggu persetujuan toolchain sebelum M1.
+Status: dokumen keputusan awal (M0) + status implementasi; struktur modul di bawah mengikuti pohon kode aktual RC6.
 Tanggal audit: 23 Desember 2026.
 Nama “Luke Capture” masih provisional.
 
@@ -91,7 +91,7 @@ Mitigasi arsitektur:
   - `--overlay`: proses overlay seleksi, hidup hanya selama pemilihan area.
   - `--editor <file>`: proses editor gambar/video, hidup hanya saat editor dibuka.
   - `--record`: proses perekaman dan floating toolbar.
-  - tanpa argumen: masuk mode tray.
+  - tanpa argumen: membuka Control Hub; tombol X menutup total secara default (`close_to_tray = false`, RC6). Mode tray hanya bila pengguna mengaktifkan toggle itu atau menjalankan `--tray`.
 - Proses tray hanya memegang tray icon, hotkey, konfigurasi, dan message loop Win32.
 - Editor dan overlay dibuat sebagai proses anak dari binary yang sama. Ini bukan aplikasi terpisah dari sisi pengguna.
 - Bila OpenGL gagal, overlay dan toolbar memakai jalur Win32/GDI sederhana. Editor menampilkan pesan pemulihan yang jelas dan tetap menyediakan export hasil screenshot tanpa anotasi.
@@ -135,43 +135,45 @@ LukeCapture.exe --tray
   └─ editor video egui + Media Foundation / FFmpeg opsional
 ```
 
-Modul Rust:
+Modul Rust (struktur aktual pohon kode saat ini):
 
 ```text
 src/
-  main.rs
-  app/
-    tray.rs
-    hotkey.rs
-    overlay.rs
-    toolbar.rs
-  capture/
-    mod.rs
-    wgc.rs
-    dxgi.rs
-    gdi.rs
-    monitor.rs
-    window.rs
-  audio/
-    wasapi.rs
-    mixer.rs
-  encode/
-    media_foundation.rs
-    ffmpeg.rs
-    presets.rs
-  editor_image/
-    model.rs
-    tools.rs
-    render.rs
-    export.rs
-  editor_video/
-    preview.rs
-    timeline.rs
-    operations.rs
-  config.rs
-  paths.rs
-  logging.rs
+  main.rs            (validasi CLI, mode headless, delegasi Windows)
+  lib.rs
+  config.rs          (config TOML, K1 .bak, bahasa ID/EN, parser hotkey,
+                      Known Folder Pictures)
+  paths.rs           (sanitasi nama file, filter Save As, batas MAX_PATH)
+  logging.rs         (log lokal berotasi)
+  self_check.rs
+  updater.rs         (GitHub Releases, WinHTTP, SHA-256, fallback proxy)
   utils.rs
+  geometry.rs
+  handoff.rs
+  image_buffer.rs
+  telemetry.rs
+  app/
+    mod.rs           (definisi hotkey/zoom marker bersama)
+    windows.rs       (Hub, tray, overlay, Settings, dialog native)
+    record.rs        (pre-record, toolbar rekam, sesi rekaman)
+  capture/
+    mod.rs           (kebijakan fallback backend)
+    windows.rs       (WGC -> DXGI -> GDI)
+  audio/
+    mod.rs           (PCM/mix/resample)
+    windows.rs       (WASAPI loopback + mikrofon)
+  encode/
+    mod.rs           (argumen FFmpeg, preset, NV12)
+    windows.rs       (Media Foundation IMFSinkWriter/Source Reader)
+  editor_image/
+    mod.rs           (model dokumen + operasi)
+    windows_ui.rs    (UI egui editor gambar)
+  editor_video/
+    mod.rs           (model trim/operasi)
+    windows_reader.rs (preview Media Foundation Source Reader)
+    windows_ui.rs    (UI egui editor video)
+build.rs             (generate .rc VERSIONINFO + manifest dari versi Cargo)
+packaging/           (LukeCapture.iss Inno Setup, LukeCapture.wxs WiX/MSI)
 ```
 
 Kode khusus Windows diisolasi dengan `#[cfg(windows)]`. Logika murni seperti koordinat, undo/redo, sanitasi nama file, preset, dan builder argumen FFmpeg tetap dapat diuji di Linux.
@@ -453,3 +455,27 @@ Kelemahan yang harus diakui:
 - Editor video: Media Foundation Source Reader untuk preview; FFmpeg opsional tanpa bundle/auto-download untuk lossless trim/GIF/WebM/remux.
 - Keamanan: argumen proses eksternal terpisah, sanitasi nama file, log lokal berotasi tanpa konten layar/clipboard, static CRT, manifest Per-Monitor DPI V2, tanpa telemetri.
 - Batas jujur: CI membuktikan compile, unit test, smoke test, dan audit binary. Tray interaktif, hotkey, DPI fisik, OpenGL iGPU lama, mikrofon fisik, multi-monitor, dan performa i3 Gen 2 tetap MENUNGGU UJI FISIK.
+
+## 18. Status implementasi v2.0.0-rc6 (bagian config/updater/CLI/packaging)
+
+- Anti-background: `close_to_tray = false` (default), `run_at_startup = false`
+  (default, tanpa entri Startup/Run/Service/Task dari installer), dan
+  `auto_save_screenshots = false` (default) di `config.rs`.
+- K1: config TOML rusak menghasilkan `config.toml.bak` + dialog error;
+  `Config::save` menolak menimpa file rusak, hanya Reset eksplisit yang
+  boleh menulis ulang (`Config::load_or_report`, `reset_to_default`).
+- T3: seluruh hotkey config di-parse + deteksi konflik di `config.rs`
+  (`Hotkeys::parsed_all`, ID unik per aksi); bahasa ID/EN dengan tabel
+  terjemahan exhaustive (`Language`, `TextKey`, `translate`).
+- Updater: fallback proxy WinHTTP AUTOMATIC -> DEFAULT -> NO_PROXY,
+  header tanpa NUL (akar dugaan 0x80070057), User-Agent eksplisit,
+  redirect manual tervalidasi HTTPS + allowlist host GitHub, nama
+  langkah API yang gagal dicatat ke log.
+- R2/R3: folder Pictures dari Known Folder (`FOLDERID_Pictures`);
+  judul jendela dipotong agar path di bawah batas aman MAX_PATH;
+  filter Save As PNG/JPEG/WebP terpisah (`paths.rs`).
+- T2/S1: rotasi log menghapus `.log.1` sebelum rename; CLI tidak
+  dikenal/rusak keluar lewat stderr + exit non-zero tanpa dialog GUI.
+- T4/T5: MSI `ProductVersion` 2.0.0.6; `build.rs` mengenerate
+  `VS_FIXEDFILEINFO` FileVersion/ProductVersion dan menyamakan
+  `assemblyIdentity` manifest dari versi Cargo (2.0.0-rc.6 -> 2.0.0.6).

@@ -7,9 +7,9 @@ Run: https://github.com/lukmannurh/Luke-Capture/actions/runs/51246316321
 | Metrik | Hasil |
 |---|---:|
 | `LukeCapture.exe` | 4.756.480 byte / 4,536 MiB |
-| SHA-256 exe run tersebut | `a95f686812457203d0cdfac106b1fdd1327342dfc347dea77438d79e6b681324` |
-| ZIP portable run tersebut | 2.411.135 byte |
-| SHA-256 ZIP run tersebut | `3180a583c4387016c67dfd2c50703c99ada44d1855b1729fa0349e0a8c285583` |
+| SHA-256 exe run tersebut | `a7f004eb...` (dikoreksi audit RC5; nilai lama `a95f6868...` SALAH, jangan dipakai) |
+| ZIP portable run tersebut | ukuran lama 2.411.135 byte meleset 13.423 byte menurut audit RC5; angka pasti menunggu verifikasi aset rilis, jangan dipakai untuk checksum |
+| SHA-256 ZIP run tersebut | tidak terverifikasi ulang (nilai lama dicabut) |
 | PE subsystem | Windows GUI |
 | Manifest | Per-Monitor DPI Awareness V2 tertanam |
 | CRT | Statis (`+crt-static`), tanpa VCRUNTIME140.dll |
@@ -42,3 +42,20 @@ Run: https://github.com/lukmannurh/Luke-Capture/actions/runs/51275454243
 - Unit test: 49 lulus
 - Perbaikan RC2: Control Hub, overlay double-buffer, editor/toast pasca-capture, second-instance focus, tray left-click hub, installer per-user tanpa UAC.
 - Uji fisik ulang Windows 10 / i3 Gen 2: MENUNGGU.
+
+## Koreksi audit RC5 (S4)
+
+- SHA-256 exe `v1.0.0-rc1` yang benar berawalan `a7f004eb...`; nilai
+  `a95f6868...` yang pernah tertulis di laporan ini salah dan dicabut.
+- Ukuran ZIP portable `rc1`/`rc2` yang pernah dicatat meleset 13.423
+  byte. Arah dan angka pasti tidak dapat diverifikasi dari pohon kode
+  lokal, jadi laporan ini tidak lagi menyajikan angka itu sebagai
+  fakta; verifikasi selalu terhadap `SHA256SUMS` aset rilis resmi.
+
+## v2.0.0-rc6
+
+Metrik nyata RC6 (ukuran exe, SHA-256, RAM/CPU idle, hasil
+`--check-update` CI, uji shutdown 0 proses tersisa, MSI
+`ProductVersion`, `VS_FIXEDFILEINFO`) diisi dari run CI
+`windows-latest` rilis RC6 — MENUNGGU CI, belum diklaim di sini.
+Target pembanding: RC5 4,74 MiB.

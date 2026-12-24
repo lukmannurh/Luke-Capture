@@ -19,6 +19,22 @@ if ($ExpectedExeSha256 -and $ExeHash -ne $ExpectedExeSha256.ToLowerInvariant()) 
   throw "LukeCapture.exe hash mismatch: $ExeHash"
 }
 Write-Host "Verified LukeCapture.exe SHA-256: $ExeHash"
+$VersionNumericEarly = if ($Version -match '^(\d+\.\d+\.\d+)(?:-rc\.?(\d+))?$') {
+  if ($Matches[2]) { "$($Matches[1]).$($Matches[2])" } else { "$($Matches[1]).0" }
+} else { throw "Versi tidak dikenali: $Version" }
+$fileInfo = (Get-Item (Join-Path $Dist 'LukeCapture.exe')).VersionInfo
+Write-Host "VS_FIXEDFILEINFO FileVersion=$($fileInfo.FileVersion) ProductVersion=$($fileInfo.ProductVersion)"
+if ($fileInfo.FileVersion -ne $VersionNumericEarly) { throw "FileVersion '$($fileInfo.FileVersion)' != '$VersionNumericEarly'" }
+if ($fileInfo.ProductVersion -ne $VersionNumericEarly) { throw "ProductVersion '$($fileInfo.ProductVersion)' != '$VersionNumericEarly'" }
+function Assert-NoBackgroundPersistence([string]$Stage) {
+  $run = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -ErrorAction SilentlyContinue
+  if ($run -and $run.PSObject.Properties.Name -contains 'LukeCapture') { throw "$Stage membuat entri Startup Run" }
+  $tasks = @(Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object { $_.TaskName -match 'Luke' -or $_.TaskPath -match 'Luke' })
+  if ($tasks.Count -gt 0) { throw "$Stage membuat Scheduled Task" }
+  $services = @(Get-Service -ErrorAction SilentlyContinue | Where-Object { $_.Name -match 'Luke' -or $_.DisplayName -match 'Luke Capture' })
+  if ($services.Count -gt 0) { throw "$Stage membuat Windows Service" }
+  Write-Host "$Stage OK: tanpa Startup Run / Scheduled Task / Service"
+}
 
 Copy-Item (Join-Path $Dist 'LukeCapture.exe') (Join-Path $Out "$Base.exe") -Force
 $zip = Join-Path $Out "$Base.zip"
@@ -115,6 +131,7 @@ if ($process.ExitCode -ne 0) { throw "Silent uninstall failed: $($process.ExitCo
 Start-Sleep -Seconds 2
 if (Test-Path (Join-Path $installDir 'LukeCapture.exe')) { throw 'Exe remains after uninstall' }
 if (Test-Path $shortcut) { throw 'Shortcut remains after uninstall' }
+Assert-NoBackgroundPersistence 'Setelah uninstall setup.exe'
 Write-Host 'Inno Setup silent install -> version/self-check -> silent uninstall verified'
 
 $msiStatus = 'skipped'
@@ -132,6 +149,13 @@ try {
   Pop-Location
   if ($wixExit -ne 0) { throw "WiX build failed: $wixExit" }
   $msiDir = Join-Path $env:LOCALAPPDATA 'Programs\LukeCapture-MSI-Test'
+  $msiInstaller = New-Object -ComObject WindowsInstaller.Installer
+  $msiDb = $msiInstaller.OpenDatabase((Resolve-Path $msi).Path, 0)
+  $msiView = $msiDb.OpenView("SELECT Value FROM Property WHERE Property='ProductVersion'")
+  $msiView.Execute()
+  $msiProductVersion = $msiView.Fetch().StringData(1)
+  Write-Host "MSI ProductVersion: $msiProductVersion (diharapkan $VersionNumericEarly)"
+  if ($msiProductVersion -ne $VersionNumericEarly) { throw "MSI ProductVersion '$msiProductVersion' != '$VersionNumericEarly'" }
   $process = Start-Process msiexec.exe -ArgumentList '/i',"`"$msi`"",'/qn','/norestart',"INSTALLFOLDER=`"$msiDir`"" -Wait -PassThru
   if ($process.ExitCode -ne 0) { throw "MSI silent install failed: $($process.ExitCode)" }
   foreach ($mode in @('--version','--self-check')) {
@@ -142,6 +166,7 @@ try {
   if ($process.ExitCode -ne 0) { throw "MSI silent uninstall failed: $($process.ExitCode)" }
   if (Test-Path (Join-Path $msiDir 'LukeCapture.exe')) { throw 'MSI exe remains after uninstall' }
   $msiStatus = 'passed'
+  Assert-NoBackgroundPersistence 'Setelah uninstall MSI'
   Write-Host 'MSI silent install -> version/self-check -> silent uninstall verified'
 } catch {
   Write-Warning "MSI skipped: $($_.Exception.Message)"

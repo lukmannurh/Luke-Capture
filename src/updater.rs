@@ -13,8 +13,7 @@ use std::path::{Path, PathBuf};
 pub const RELEASES_REPO: &str = "lukmannurh/Luke-Capture";
 #[cfg(windows)]
 const MAX_DOWNLOAD_BYTES: u64 = 128 * 1024 * 1024;
-#[cfg(windows)]
-const USER_AGENT: &str = concat!("LukeCapture/", env!("CARGO_PKG_VERSION"));
+pub const USER_AGENT: &str = concat!("LukeCapture/", env!("CARGO_PKG_VERSION"));
 
 #[derive(Debug)]
 pub enum UpdateError {
@@ -541,27 +540,279 @@ pub fn run_portable_swap(staged_new: &Path, app_exe: &Path) -> Result<(), String
 }
 
 // ---------------------------------------------------------------- HTTP
+//
+// RC6 (error 0x80070057 di Windows 10 LTSC asli, lolos di Wine):
+// 1. Header WinHttpSendRequest sebelumnya dikirim sebagai slice UTF-16
+//    TERMASUK null terminator, sehingga dwHeadersLength menghitung
+//    karakter NUL di tengah header. WinHTTP asli menolaknya dengan
+//    ERROR_INVALID_PARAMETER (87 / 0x80070057); Wine menoleransi.
+//    Sekarang header dikirim tanpa NUL, panjang persis.
+// 2. Mode proxy dicoba berurutan AUTOMATIC -> DEFAULT -> NO_PROXY bila
+//    langkah WinHTTP gagal dengan invalid-parameter / WinHttpOpen null
+//    (sebagian build LTSC/konfigurasi proxy menolak AUTOMATIC_PROXY).
+// 3. Setiap kegagalan mencatat NAMA langkah API + kode error ke log dan
+//    pesan error, bukan sekadar "tidak dapat menghubungi GitHub".
+// 4. Redirect ditangani manual (policy NEVER): setiap hop wajib HTTPS
+//    dan host-nya masuk allowlist GitHub, jadi tidak ada downgrade
+//    https->http dan tidak ada redirect ke host asing.
+
+/// Mode proxy WinHTTP beserta nilai `WINHTTP_ACCESS_TYPE_*`-nya.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProxyMode {
+    Automatic,
+    Default,
+    NoProxy,
+}
+
+impl ProxyMode {
+    /// Urutan fallback wajib RC6.
+    pub const FALLBACK_ORDER: [ProxyMode; 3] =
+        [ProxyMode::Automatic, ProxyMode::Default, ProxyMode::NoProxy];
+
+    pub fn access_type(self) -> u32 {
+        match self {
+            // WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY
+            Self::Automatic => 4,
+            // WINHTTP_ACCESS_TYPE_DEFAULT_PROXY
+            Self::Default => 0,
+            // WINHTTP_ACCESS_TYPE_NO_PROXY
+            Self::NoProxy => 1,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Automatic => "AUTOMATIC_PROXY",
+            Self::Default => "DEFAULT_PROXY",
+            Self::NoProxy => "NO_PROXY",
+        }
+    }
+}
+
+/// Kegagalan satu langkah API WinHTTP, siap dicatat ke log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WinHttpFailure {
+    pub step: &'static str,
+    pub proxy: ProxyMode,
+    pub hresult: Option<u32>,
+    pub win32_code: Option<u32>,
+    pub message: String,
+}
+
+impl WinHttpFailure {
+    pub fn is_invalid_parameter(&self) -> bool {
+        self.win32_code == Some(87) || self.hresult == Some(0x8007_0057)
+    }
+}
+
+impl std::fmt::Display for WinHttpFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} gagal [proxy={}]", self.step, self.proxy.name())?;
+        if let Some(hresult) = self.hresult {
+            write!(f, " (0x{hresult:08X})")?;
+        } else if let Some(code) = self.win32_code {
+            write!(f, " (Win32 error {code})")?;
+        }
+        if !self.message.is_empty() {
+            write!(f, ": {}", self.message)?;
+        }
+        Ok(())
+    }
+}
+
+/// Keputusan fallback murni (diuji unit test): coba mode proxy
+/// berikutnya hanya untuk invalid-parameter (87/0x80070057) atau
+/// WinHttpOpen yang mengembalikan null, dan hanya bila masih ada mode
+/// berikutnya. Kegagalan jaringan biasa tidak diulang tiga kali.
+pub fn should_try_next_proxy(failure: &WinHttpFailure, attempt_index: usize) -> bool {
+    attempt_index + 1 < ProxyMode::FALLBACK_ORDER.len()
+        && (failure.is_invalid_parameter() || failure.step == "WinHttpOpen")
+}
+
+/// Header request. GitHub API mewajibkan User-Agent. String ini TIDAK
+/// boleh mengandung NUL: panjang slice UTF-16-nya diteruskan persis
+/// sebagai dwHeadersLength ke WinHttpSendRequest.
+pub fn build_request_headers(accept: &str) -> String {
+    format!("User-Agent: {USER_AGENT}\r\nAccept: {accept}\r\nX-GitHub-Api-Version: 2022-11-28\r\n")
+}
+
+/// Host yang boleh dituju redirect unduhan GitHub Releases.
+pub fn redirect_host_allowed(host: &str) -> bool {
+    let host = host.to_ascii_lowercase();
+    matches!(
+        host.as_str(),
+        "api.github.com" | "github.com" | "objects.githubusercontent.com"
+    ) || host.ends_with(".githubusercontent.com")
+}
+
+/// Validasi satu hop redirect: wajib HTTPS absolut (atau path absolut
+/// pada host yang sama) dan host masuk allowlist. Downgrade ke http
+/// dan host asing ditolak.
+pub fn validate_redirect_url(current_url: &str, location: &str) -> Result<String, UpdateError> {
+    let location = location.trim();
+    if let Some(path) = location.strip_prefix('/') {
+        let (host, _) = split_https_url(current_url)
+            .ok_or_else(|| UpdateError::Unexpected(format!("URL tidak valid: {current_url}")))?;
+        return Ok(format!("https://{host}/{path}"));
+    }
+    let (host, _) = split_https_url(location).ok_or_else(|| {
+        UpdateError::Unexpected(format!("redirect ditolak (bukan HTTPS valid): {location}"))
+    })?;
+    if !redirect_host_allowed(&host) {
+        return Err(UpdateError::Unexpected(format!(
+            "redirect ditolak ke host tidak dikenal: {host}"
+        )));
+    }
+    Ok(location.to_string())
+}
+
+/// Versi numerik x.x.x.x untuk MSI/VS_FIXEDFILEINFO: 2.0.0-rc.6 ->
+/// "2.0.0.6", 2.0.0 -> "2.0.0.0".
+pub fn numeric_version() -> String {
+    numeric_version_of(env!("CARGO_PKG_VERSION"))
+}
+
+pub fn numeric_version_of(version: &str) -> String {
+    let parsed = Version::parse(version);
+    match parsed {
+        Some(version) => {
+            let rc = version
+                .prerelease
+                .iter()
+                .find_map(|part| part.parse::<u64>().ok())
+                .unwrap_or(0);
+            format!(
+                "{}.{}.{}.{}",
+                version.major, version.minor, version.patch, rc
+            )
+        }
+        None => "0.0.0.0".to_string(),
+    }
+}
 
 #[cfg(windows)]
 fn http_get(url: &str, accept: &str) -> Result<Vec<u8>, UpdateError> {
+    let mut current_url = url.to_string();
+    // Maksimal 5 hop redirect manual, masing-masing divalidasi.
+    for _hop in 0..=5 {
+        let mut last_failure: Option<WinHttpFailure> = None;
+        let mut response = None;
+        for (attempt, proxy) in ProxyMode::FALLBACK_ORDER.iter().enumerate() {
+            match http_get_once(&current_url, accept, *proxy) {
+                Ok(result) => {
+                    response = Some(result);
+                    break;
+                }
+                Err(failure) => {
+                    crate::logging::log(&format!("updater {failure}"));
+                    let retry = should_try_next_proxy(&failure, attempt);
+                    last_failure = Some(failure);
+                    if !retry {
+                        break;
+                    }
+                    crate::logging::log(&format!(
+                        "updater mencoba fallback proxy {}",
+                        ProxyMode::FALLBACK_ORDER[attempt + 1].name()
+                    ));
+                }
+            }
+        }
+        let (status, location, body) = match response {
+            Some(result) => result,
+            None => {
+                return Err(UpdateError::Network(
+                    last_failure
+                        .map(|failure| failure.to_string())
+                        .unwrap_or_else(|| "WinHttpOpen gagal".to_string()),
+                ));
+            }
+        };
+        let (host, _) = split_https_url(&current_url).unwrap_or_default();
+        match status {
+            200 => return Ok(body),
+            301 | 302 | 303 | 307 | 308 => {
+                let location = location.ok_or_else(|| {
+                    UpdateError::Unexpected(format!(
+                        "HTTP {status} dari {host} tanpa header Location"
+                    ))
+                })?;
+                current_url = validate_redirect_url(&current_url, &location)?;
+            }
+            403 | 429 => {
+                return Err(UpdateError::RateLimited(format!(
+                    "HTTP {status} dari {host}"
+                )));
+            }
+            404 => {
+                return Err(UpdateError::Unexpected(format!(
+                    "HTTP 404 dari {host}: rilis/aset tidak ditemukan"
+                )));
+            }
+            _ => return Err(UpdateError::Network(format!("HTTP {status} dari {host}"))),
+        }
+    }
+    Err(UpdateError::Unexpected(
+        "terlalu banyak redirect dari GitHub (maksimal 5)".to_string(),
+    ))
+}
+
+#[cfg(windows)]
+fn http_get_once(
+    url: &str,
+    accept: &str,
+    proxy: ProxyMode,
+) -> Result<(u32, Option<String>, Vec<u8>), WinHttpFailure> {
+    use windows::Win32::Foundation::GetLastError;
     use windows::Win32::Networking::WinHttp::*;
     use windows::core::PCWSTR;
 
-    let (host, path) = split_https_url(url)
-        .ok_or_else(|| UpdateError::Unexpected(format!("URL tidak valid: {url}")))?;
+    let failure = |step: &'static str, error: windows::core::Error| {
+        let hresult = error.code().0 as u32;
+        WinHttpFailure {
+            step,
+            proxy,
+            hresult: Some(hresult),
+            win32_code: if hresult & 0xFFFF_0000 == 0x8007_0000 {
+                Some(hresult & 0xFFFF)
+            } else {
+                None
+            },
+            message: error.message(),
+        }
+    };
+    let null_failure = |step: &'static str| {
+        // SAFETY: GetLastError hanya membaca kode error thread ini.
+        let code = unsafe { GetLastError() }.0;
+        WinHttpFailure {
+            step,
+            proxy,
+            hresult: None,
+            win32_code: Some(code),
+            message: String::new(),
+        }
+    };
+
+    let (host, path) = split_https_url(url).ok_or_else(|| WinHttpFailure {
+        step: "split_https_url",
+        proxy,
+        hresult: None,
+        win32_code: None,
+        message: format!("URL tidak valid: {url}"),
+    })?;
     let wide = |text: &str| -> Vec<u16> { text.encode_utf16().chain([0]).collect() };
     let agent = wide(USER_AGENT);
     let host_w = wide(&host);
     let path_w = wide(&path);
     let verb = wide("GET");
-    let headers = wide(&format!(
-        "Accept: {accept}\r\nX-GitHub-Api-Version: 2022-11-28\r\n"
-    ));
+    // TANPA null terminator: panjang slice = dwHeadersLength persis.
+    // Null di dalam header ditolak WinHTTP asli (0x80070057).
+    let headers: Vec<u16> = build_request_headers(accept).encode_utf16().collect();
 
     struct Handle(*mut core::ffi::c_void);
     impl Drop for Handle {
         fn drop(&mut self) {
             if !self.0.is_null() {
+                // SAFETY: handle berasal dari WinHTTP dan hanya ditutup sekali.
                 unsafe {
                     let _ = WinHttpCloseHandle(self.0);
                 }
@@ -569,19 +820,23 @@ fn http_get(url: &str, accept: &str) -> Result<Vec<u8>, UpdateError> {
         }
     }
 
+    // SAFETY: semua string UTF-16 null-terminated hidup selama panggilan;
+    // handle dibungkus RAII dan tidak dipakai setelah ditutup.
     unsafe {
         let session = Handle(WinHttpOpen(
             PCWSTR(agent.as_ptr()),
-            WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+            WINHTTP_ACCESS_TYPE(proxy.access_type()),
             PCWSTR::null(),
             PCWSTR::null(),
             0,
         ));
         if session.0.is_null() {
-            return Err(UpdateError::Network("WinHttpOpen gagal".to_string()));
+            return Err(null_failure("WinHttpOpen"));
         }
         // Resolve 10s, connect 15s, send 15s, receive 60s (unduhan setup).
-        let _ = WinHttpSetTimeouts(session.0, 10_000, 15_000, 15_000, 60_000);
+        if let Err(error) = WinHttpSetTimeouts(session.0, 10_000, 15_000, 15_000, 60_000) {
+            crate::logging::log(&format!("updater {}", failure("WinHttpSetTimeouts", error)));
+        }
         let connect = Handle(WinHttpConnect(
             session.0,
             PCWSTR(host_w.as_ptr()),
@@ -589,7 +844,7 @@ fn http_get(url: &str, accept: &str) -> Result<Vec<u8>, UpdateError> {
             0,
         ));
         if connect.0.is_null() {
-            return Err(UpdateError::Network(format!("koneksi ke {host} gagal")));
+            return Err(null_failure("WinHttpConnect"));
         }
         let request = Handle(WinHttpOpenRequest(
             connect.0,
@@ -601,12 +856,25 @@ fn http_get(url: &str, accept: &str) -> Result<Vec<u8>, UpdateError> {
             WINHTTP_FLAG_SECURE,
         ));
         if request.0.is_null() {
-            return Err(UpdateError::Network("WinHttpOpenRequest gagal".to_string()));
+            return Err(null_failure("WinHttpOpenRequest"));
+        }
+        // Redirect manual + tervalidasi; jangan biarkan WinHTTP mengikuti
+        // redirect sendiri (termasuk potensi downgrade https->http).
+        let never = WINHTTP_OPTION_REDIRECT_POLICY_NEVER.to_ne_bytes();
+        if let Err(error) = WinHttpSetOption(
+            Some(request.0 as *const core::ffi::c_void),
+            WINHTTP_OPTION_REDIRECT_POLICY,
+            Some(&never),
+        ) {
+            crate::logging::log(&format!(
+                "updater {}",
+                failure("WinHttpSetOption(REDIRECT_POLICY)", error)
+            ));
         }
         WinHttpSendRequest(request.0, Some(&headers), None, 0, 0, 0)
-            .map_err(|error| UpdateError::Network(error.to_string()))?;
+            .map_err(|error| failure("WinHttpSendRequest", error))?;
         WinHttpReceiveResponse(request.0, core::ptr::null_mut())
-            .map_err(|error| UpdateError::Network(error.to_string()))?;
+            .map_err(|error| failure("WinHttpReceiveResponse", error))?;
 
         let mut status: u32 = 0;
         let mut status_len = std::mem::size_of::<u32>() as u32;
@@ -619,7 +887,14 @@ fn http_get(url: &str, accept: &str) -> Result<Vec<u8>, UpdateError> {
             &mut status_len,
             &mut index,
         )
-        .map_err(|error| UpdateError::Network(error.to_string()))?;
+        .map_err(|error| failure("WinHttpQueryHeaders(STATUS_CODE)", error))?;
+
+        let location = if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            query_location_header(request.0)
+                .map_err(|error| failure("WinHttpQueryHeaders(LOCATION)", error))?
+        } else {
+            None
+        };
 
         let mut body = Vec::new();
         let mut buffer = [0u8; 16_384];
@@ -631,28 +906,60 @@ fn http_get(url: &str, accept: &str) -> Result<Vec<u8>, UpdateError> {
                 buffer.len() as u32,
                 &mut read,
             )
-            .map_err(|error| UpdateError::Network(error.to_string()))?;
+            .map_err(|error| failure("WinHttpReadData", error))?;
             if read == 0 {
                 break;
             }
             body.extend_from_slice(&buffer[..read as usize]);
             if body.len() as u64 > MAX_DOWNLOAD_BYTES {
-                return Err(UpdateError::Unexpected(
-                    "unduhan melebihi batas 128 MB; dibatalkan".to_string(),
-                ));
+                return Err(WinHttpFailure {
+                    step: "WinHttpReadData",
+                    proxy,
+                    hresult: None,
+                    win32_code: None,
+                    message: "unduhan melebihi batas 128 MB; dibatalkan".to_string(),
+                });
             }
         }
+        Ok((status, location, body))
+    }
+}
 
-        match status {
-            200 => Ok(body),
-            403 | 429 => Err(UpdateError::RateLimited(format!(
-                "HTTP {status} dari {host}"
-            ))),
-            404 => Err(UpdateError::Unexpected(format!(
-                "HTTP 404 dari {host}: rilis/aset tidak ditemukan"
-            ))),
-            _ => Err(UpdateError::Network(format!("HTTP {status} dari {host}"))),
+#[cfg(windows)]
+fn query_location_header(
+    request: *mut core::ffi::c_void,
+) -> Result<Option<String>, windows::core::Error> {
+    use windows::Win32::Networking::WinHttp::*;
+    use windows::core::PCWSTR;
+    // SAFETY: pola dua panggilan standar WinHttpQueryHeaders; buffer
+    // dialokasikan sebesar ukuran yang dilaporkan panggilan pertama.
+    unsafe {
+        let mut len: u32 = 0;
+        let mut index: u32 = 0;
+        let _ = WinHttpQueryHeaders(
+            request,
+            WINHTTP_QUERY_LOCATION,
+            PCWSTR::null(),
+            None,
+            &mut len,
+            &mut index,
+        );
+        if len == 0 {
+            return Ok(None);
         }
+        let mut buffer = vec![0u16; (len as usize).div_ceil(2)];
+        let mut index: u32 = 0;
+        WinHttpQueryHeaders(
+            request,
+            WINHTTP_QUERY_LOCATION,
+            PCWSTR::null(),
+            Some(buffer.as_mut_ptr() as *mut core::ffi::c_void),
+            &mut len,
+            &mut index,
+        )?;
+        let units = (len as usize / 2).min(buffer.len());
+        let text = String::from_utf16_lossy(&buffer[..units]);
+        Ok(Some(text.trim_end_matches('\0').to_string()))
     }
 }
 
@@ -663,14 +970,24 @@ fn http_get(_url: &str, _accept: &str) -> Result<Vec<u8>, UpdateError> {
     ))
 }
 
-#[cfg(any(windows, test))]
 fn split_https_url(url: &str) -> Option<(String, String)> {
     let rest = url.strip_prefix("https://")?;
-    let (host, path) = match rest.find('/') {
+    let rest = rest.split('#').next()?;
+    let (authority, path) = match rest.find('/') {
         Some(at) => (&rest[..at], &rest[at..]),
         None => (rest, "/"),
     };
-    if host.is_empty() || host.contains('@') {
+    // Hostname murni untuk WinHttpConnect: tanpa userinfo, tanpa spasi,
+    // port hanya boleh 443 eksplisit (dibuang, port HTTPS default).
+    let host = match authority.rsplit_once(':') {
+        Some((host, "443")) => host,
+        Some(_) => return None,
+        None => authority,
+    };
+    if host.is_empty()
+        || host.contains('@')
+        || host.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+    {
         return None;
     }
     Some((host.to_string(), path.to_string()))
@@ -880,5 +1197,97 @@ mod tests {
         );
         assert!(split_https_url("http://api.github.com/").is_none());
         assert!(split_https_url("https://user@api.github.com/").is_none());
+        assert_eq!(
+            split_https_url("https://api.github.com:443/repos")
+                .unwrap()
+                .0,
+            "api.github.com"
+        );
+        assert!(split_https_url("https://api.github.com:8443/repos").is_none());
+    }
+
+    #[test]
+    fn winhttp_proxy_fallback_order_and_decision() {
+        assert_eq!(
+            ProxyMode::FALLBACK_ORDER,
+            [ProxyMode::Automatic, ProxyMode::Default, ProxyMode::NoProxy]
+        );
+        assert_eq!(ProxyMode::Automatic.access_type(), 4);
+        assert_eq!(ProxyMode::Default.access_type(), 0);
+        assert_eq!(ProxyMode::NoProxy.access_type(), 1);
+        let invalid = WinHttpFailure {
+            step: "WinHttpSendRequest",
+            proxy: ProxyMode::Automatic,
+            hresult: Some(0x8007_0057),
+            win32_code: Some(87),
+            message: "The parameter is incorrect.".to_string(),
+        };
+        assert!(invalid.is_invalid_parameter());
+        assert!(should_try_next_proxy(&invalid, 0));
+        assert!(should_try_next_proxy(&invalid, 1));
+        assert!(!should_try_next_proxy(&invalid, 2), "tidak ada mode ke-4");
+        assert!(invalid.to_string().contains("WinHttpSendRequest"));
+        assert!(invalid.to_string().contains("0x80070057"));
+        assert!(invalid.to_string().contains("AUTOMATIC_PROXY"));
+        // Kegagalan jaringan biasa tidak diulang ke semua mode proxy.
+        let network = WinHttpFailure {
+            step: "WinHttpReceiveResponse",
+            proxy: ProxyMode::Automatic,
+            hresult: Some(0x8007_2EE7),
+            win32_code: Some(12007),
+            message: String::new(),
+        };
+        assert!(!should_try_next_proxy(&network, 0));
+        // WinHttpOpen null selalu layak fallback.
+        let open_null = WinHttpFailure {
+            step: "WinHttpOpen",
+            proxy: ProxyMode::Automatic,
+            hresult: None,
+            win32_code: Some(87),
+            message: String::new(),
+        };
+        assert!(should_try_next_proxy(&open_null, 0));
+    }
+
+    #[test]
+    fn request_headers_have_user_agent_and_no_nul() {
+        let headers = build_request_headers("application/vnd.github+json");
+        assert!(headers.contains(&format!("User-Agent: {USER_AGENT}")));
+        assert!(headers.contains("Accept: application/vnd.github+json"));
+        assert!(!headers.contains('\0'), "NUL di header = 0x80070057");
+        assert!(headers.ends_with("\r\n"));
+    }
+
+    #[test]
+    fn redirect_validation_https_and_github_hosts_only() {
+        let current =
+            "https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc6/x.exe";
+        assert!(
+            validate_redirect_url(
+                current,
+                "https://objects.githubusercontent.com/github-production-release-asset/x"
+            )
+            .is_ok()
+        );
+        assert!(validate_redirect_url(current, "/lukmannurh/Luke-Capture/releases").is_ok());
+        // Downgrade http dan host asing ditolak.
+        assert!(validate_redirect_url(current, "http://objects.githubusercontent.com/x").is_err());
+        assert!(validate_redirect_url(current, "https://evil.example.com/x").is_err());
+        assert!(validate_redirect_url(current, "https://github.com.evil.com/x").is_err());
+        assert!(redirect_host_allowed(
+            "release-assets.githubusercontent.com"
+        ));
+        assert!(!redirect_host_allowed("notgithubusercontent.com"));
+    }
+
+    #[test]
+    fn numeric_version_for_msi_and_fileinfo() {
+        assert_eq!(numeric_version_of("2.0.0-rc.6"), "2.0.0.6");
+        assert_eq!(numeric_version_of("v2.0.0-rc6"), "2.0.0.6");
+        assert_eq!(numeric_version_of("2.0.0"), "2.0.0.0");
+        assert_eq!(
+            numeric_version(),
+            numeric_version_of(env!("CARGO_PKG_VERSION"))
+        );
     }
 }

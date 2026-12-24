@@ -20,6 +20,18 @@ open_editor_after_capture = true
 # hub = Control Hub, snip = langsung pilih area
 tray_left_click = "hub"
 cleanup_temp_files = true
+# RC6: false (default) = tombol X menutup Luke Capture sepenuhnya,
+# tidak ada proses latar belakang. true = hanya proses tray ringan
+# yang tetap aktif untuk hotkey global.
+close_to_tray = false
+# RC6: jalankan saat Windows menyala. Default false; entri Registry
+# Run hanya dibuat bila Anda mengaktifkannya di Pengaturan.
+run_at_startup = false
+# RC6: false (default) = screenshot TIDAK auto-simpan ke disk
+# (clipboard/editor dulu, file ditulis saat Simpan ditekan).
+auto_save_screenshots = false
+# Bahasa antarmuka: "id" (Indonesia) atau "en" (English).
+language = "id"
 
 [hotkeys]
 screenshot_region = "Ctrl+Shift+S"

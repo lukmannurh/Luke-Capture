@@ -24,9 +24,10 @@
 
 use super::{
     EncodeTestRequest, EncodeTestScenario, EncoderDimensions, EncoderMode, HNS_PER_SECOND,
-    Mp4FinalizeReport, Mp4Validation, Mp4ValidationError, VideoAssignment, VideoTimeline,
-    format_hresult, normalize_aac_bitrate_bps, normalize_encoder_dimensions, normalize_record_fps,
-    normalize_video_bitrate_bps, video_timestamp_for_slot,
+    Mp4FinalizeReport, Mp4Validation, Mp4ValidationError, Mp4WriterDropAction, VideoAssignment,
+    VideoTimeline, format_hresult, mp4_writer_drop_action, normalize_aac_bitrate_bps,
+    normalize_encoder_dimensions, normalize_record_fps, normalize_video_bitrate_bps,
+    video_timestamp_for_slot,
 };
 use crate::audio::{
     audio_sample_duration_hns, canonical_audio_timestamp_hns, silence_frames_before,
@@ -280,6 +281,21 @@ impl Mp4Writer {
         } else {
             EncoderMode::Software
         };
+        // Audit rc6: profil H.264 Main, input NV12 rapat (stride = lebar),
+        // timestamp kanonis per slot + SampleDuration eksak per slot
+        // (video_duration_for_slot); semua ditegakkan di media_type_video
+        // dan write_sample, dicatat di sini agar log membuktikannya.
+        crate::logging::log(&format!(
+            "mp4-writer profile=H264-Main input=NV12 {}x{} stride={} fps={}/1 sample_duration_hns={}..{} video_bitrate={} audio_bitrate={:?}",
+            dimensions.width,
+            dimensions.height,
+            dimensions.stride,
+            fps,
+            super::video_duration_for_slot(0, fps),
+            super::video_duration_for_slot(1, fps),
+            config.video_bitrate_bps,
+            config.audio_bitrate_bps,
+        ));
         crate::logging::log(&format!(
             "mp4-writer mode={} hardware=[{}] path={}",
             mode.name(),
@@ -347,6 +363,17 @@ impl Mp4Writer {
 
     pub fn hardware_probe(&self) -> &HardwareEncoderProbe {
         &self.probe
+    }
+
+    /// Sample video pertama sudah diterima encoder. Pemanggil rekam
+    /// memakai ini (bersama kesiapan writer) untuk me-reset counter
+    /// drop pasca-init (rc6 T6).
+    pub fn first_video_written(&self) -> bool {
+        self.state.borrow().first_video_written
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
     }
 
     /// Menulis satu frame NV12 rapat (`width*height*3/2` byte).
@@ -707,6 +734,89 @@ impl Mp4Writer {
     }
 }
 
+impl Mp4Writer {
+    /// Finalize darurat untuk `Drop` (rc6 T1): aliran audio tertahan dan
+    /// silence penutup dicoba, lalu `Finalize` tetap dipanggil walau
+    /// langkah sebelumnya gagal, agar file parsial sebisa mungkin tetap
+    /// dapat diputar. Error pertama dikembalikan untuk log; file tidak
+    /// pernah dihapus di sini.
+    fn finalize_best_effort(&self, state: &mut WriterState) -> Result<(), String> {
+        let mut first_error: Option<String> = None;
+        if let Err(error) = self.drain_pending_audio(state, None) {
+            first_error = Some(error);
+        }
+        let video_end = state.timeline.end_hns();
+        if state
+            .inner
+            .as_ref()
+            .is_some_and(|inner| inner.audio_stream.is_some())
+            && let Err(error) = self.fill_silence_until(state, video_end)
+            && first_error.is_none()
+        {
+            first_error = Some(error);
+        }
+        let Some(inner) = state.inner.take() else {
+            return Err(first_error.unwrap_or_else(|| "writer sudah ditutup".to_string()));
+        };
+        let finalize_result = unsafe {
+            inner
+                .writer
+                .Finalize()
+                .map_err(|error| mf_error("Finalize darurat MP4 gagal", error))
+        };
+        drop(inner); // Release COM + file lock sebelum pemanggil menyentuh file.
+        match (finalize_result, first_error) {
+            (Ok(()), None) => Ok(()),
+            (Ok(()), Some(error)) => Err(error),
+            (Err(error), _) => Err(error),
+        }
+    }
+}
+
+/// rc6 T1: rantai `?` di thread encoder (disk penuh, lock antivirus,
+/// WriteSample gagal) keluar tanpa `finalize_validated()`; Drop ini
+/// memastikan rekaman tidak hilang diam-diam. Catatan jujur: profil
+/// release memakai `panic = "abort"`, jadi Drop tidak berjalan saat
+/// panic/abort — hanya pada keluar normal termasuk jalur error `?`.
+impl Drop for Mp4Writer {
+    fn drop(&mut self) {
+        let Ok(mut state) = self.state.try_borrow_mut() else {
+            crate::logging::log(&format!(
+                "Mp4Writer drop: state sedang dipinjam, file parsial dipertahankan {}",
+                self.path.display()
+            ));
+            return;
+        };
+        match mp4_writer_drop_action(
+            state.inner.is_some(),
+            state.video_frames_written,
+            state.first_video_written,
+        ) {
+            Mp4WriterDropAction::NoOp => {}
+            Mp4WriterDropAction::ReleaseOnly => {
+                state.inner = None;
+                crate::logging::log(&format!(
+                    "Mp4Writer drop tanpa frame video: writer dilepas, file parsial dipertahankan {}",
+                    self.path.display()
+                ));
+            }
+            Mp4WriterDropAction::FinalizeBestEffort => {
+                let frames = state.video_frames_written;
+                match self.finalize_best_effort(&mut state) {
+                    Ok(()) => crate::logging::log(&format!(
+                        "Mp4Writer drop: finalize darurat berhasil frames={frames} path={}",
+                        self.path.display()
+                    )),
+                    Err(error) => crate::logging::log(&format!(
+                        "Mp4Writer drop: finalize darurat gagal ({error}), file parsial dipertahankan {}",
+                        self.path.display()
+                    )),
+                }
+            }
+        }
+    }
+}
+
 fn create_inner(
     path: &Path,
     config: WriterConfig,
@@ -1034,8 +1144,12 @@ pub fn validate_mp4(path: &Path) -> Result<Mp4Validation, Mp4ValidationError> {
                     break;
                 }
             };
-            let major = media.GetGUID(&MF_MT_MAJOR_TYPE).unwrap_or_default();
-            let subtype = media.GetGUID(&MF_MT_SUBTYPE).unwrap_or_default();
+            let major = media
+                .GetGUID(&MF_MT_MAJOR_TYPE)
+                .map_err(|error| validation_error("tipe stream MP4 tidak terbaca", error))?;
+            let subtype = media
+                .GetGUID(&MF_MT_SUBTYPE)
+                .map_err(|error| validation_error("subtipe stream MP4 tidak terbaca", error))?;
             if major == MFMediaType_Video {
                 if subtype != MFVideoFormat_H264 {
                     return Err(Mp4ValidationError::new(
@@ -1043,7 +1157,9 @@ pub fn validate_mp4(path: &Path) -> Result<Mp4Validation, Mp4ValidationError> {
                         "stream video bukan H.264",
                     ));
                 }
-                let size = media.GetUINT64(&MF_MT_FRAME_SIZE).unwrap_or(0);
+                let size = media
+                    .GetUINT64(&MF_MT_FRAME_SIZE)
+                    .map_err(|error| validation_error("ukuran frame MP4 tidak terbaca", error))?;
                 let width = (size >> 32) as u32;
                 let height = (size & 0xFFFF_FFFF) as u32;
                 if normalize_encoder_dimensions(width, height)
@@ -1054,6 +1170,20 @@ pub fn validate_mp4(path: &Path) -> Result<Mp4Validation, Mp4ValidationError> {
                         format!("dimensi video tidak valid/genap: {width}x{height}"),
                     ));
                 }
+                // Audit rc6: catat profil H.264 + frame rate nyata dari
+                // file (Main=77, Baseline=66, High=100 bila atribut ada).
+                // Tidak menggagalkan validasi: encoder hardware sah bisa
+                // menulis profil lain yang tetap dapat diputar.
+                let profile = media.GetUINT32(&MF_MT_MPEG2_PROFILE).ok();
+                let frame_rate = media.GetUINT64(&MF_MT_FRAME_RATE).unwrap_or(0);
+                crate::logging::log(&format!(
+                    "mp4-validate path={} profile={profile:?} frame_rate={}/{} {}x{}",
+                    path.display(),
+                    frame_rate >> 32,
+                    frame_rate & 0xFFFF_FFFF,
+                    width,
+                    height
+                ));
                 video = Some((index, width, height));
             } else if major == MFMediaType_Audio {
                 let rate = media
@@ -1111,7 +1241,9 @@ pub fn validate_mp4(path: &Path) -> Result<Mp4Validation, Mp4ValidationError> {
                 ));
             }
             if let Some(sample) = sample {
-                let bytes = sample.GetTotalLength().unwrap_or(0);
+                let bytes = sample.GetTotalLength().map_err(|error| {
+                    validation_error("panjang frame pertama tidak terbaca", error)
+                })?;
                 if bytes == 0 {
                     return Err(Mp4ValidationError::new(
                         "validasi MP4",

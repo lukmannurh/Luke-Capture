@@ -118,13 +118,122 @@ jobs:
           ) | Out-File -Encoding utf8 dist/BUILD-INFO.txt
           Get-Content dist/BUILD-INFO.txt
 
-      - name: Smoke test non-interactive mode
+      - name: Smoke test CLI, check-update nyata, VS_FIXEDFILEINFO (spec 9)
         shell: pwsh
         run: |
-          foreach ($mode in @('--version', '--self-check', '--list-monitors')) {
-            $process = Start-Process -FilePath dist/LukeCapture.exe -ArgumentList $mode -Wait -PassThru -WindowStyle Hidden
-            if ($process.ExitCode -ne 0) { throw "Smoke test $mode failed with exit code $($process.ExitCode)" }
+          $ErrorActionPreference = 'Stop'
+          $version = '${{ steps.version.outputs.tag }}'
+          $numeric = if ($version -match '^(\d+\.\d+\.\d+)(?:-rc\.?(\d+))?$') {
+            if ($Matches[2]) { "$($Matches[1]).$($Matches[2])" } else { "$($Matches[1]).0" }
+          } else { throw "Versi tidak dikenali: $version" }
+          function Invoke-Cli([string[]]$CliArgs, [int]$TimeoutSec = 30) {
+            $out = 'cli-out.txt'; $err = 'cli-err.txt'
+            $p = Start-Process -FilePath dist/LukeCapture.exe -ArgumentList $CliArgs -PassThru -WindowStyle Hidden -RedirectStandardOutput $out -RedirectStandardError $err
+            if (-not $p.WaitForExit($TimeoutSec * 1000)) { $p.Kill(); throw "CLI $($CliArgs -join ' ') timeout ${TimeoutSec}s" }
+            $text = ((Get-Content $out -Raw -ErrorAction SilentlyContinue) + (Get-Content $err -Raw -ErrorAction SilentlyContinue)).Trim()
+            Write-Host ">>> LukeCapture.exe $($CliArgs -join ' ') (exit $($p.ExitCode))`n$text"
+            return @{ ExitCode = $p.ExitCode; Text = $text }
           }
+          foreach ($mode in @('--version', '--self-check', '--list-monitors', '--list-windows')) {
+            $r = Invoke-Cli @($mode)
+            if ($r.ExitCode -ne 0) { throw "Smoke test $mode failed $($r.ExitCode): $($r.Text)" }
+            if (-not $r.Text) { throw "Smoke test $mode tidak mengeluarkan output" }
+          }
+          $r = Invoke-Cli @('--bogus-flag')
+          if ($r.ExitCode -eq 0) { throw 'Flag asing harus exit non-zero (S1)' }
+          # --check-update nyata ke GitHub: bukti error 0x80070057 RC5 hilang.
+          $r = Invoke-Cli @('--check-update', 'pre-release') 60
+          if ($r.Text -match '0x80070057') { throw "check-update masih 0x80070057: $($r.Text)" }
+          if ($r.ExitCode -ne 0) { throw "check-update gagal $($r.ExitCode): $($r.Text)" }
+          Write-Host "check-update OK tanpa 0x80070057: $($r.Text)"
+          # T5: VS_FIXEDFILEINFO terbaca dan sama dengan versi numerik.
+          $info = (Get-Item dist/LukeCapture.exe).VersionInfo
+          Write-Host "VS_FIXEDFILEINFO FileVersion=$($info.FileVersion) ProductVersion=$($info.ProductVersion) ProductName=$($info.ProductName)"
+          if ($info.FileVersion -ne $numeric) { throw "FileVersion '$($info.FileVersion)' != '$numeric'" }
+          if ($info.ProductVersion -ne $numeric) { throw "ProductVersion '$($info.ProductVersion)' != '$numeric'" }
+
+      - name: Lifecycle shutdown bersih dan mode tray (spec 1+9)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Add-Type -Namespace Win32 -Name Native -MemberDefinition @'
+          [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+          '@
+          New-Item -ItemType Directory -Force ci-app | Out-Null
+          Copy-Item dist/LukeCapture.exe ci-app/LukeCapture.exe -Force
+          function Write-CiConfig([bool]$CloseToTray) {
+            @(
+              'theme = "light"'
+              'check_updates_auto = false'
+              "close_to_tray = $($CloseToTray.ToString().ToLowerInvariant())"
+              'run_at_startup = false'
+              'auto_save_screenshots = false'
+              'language = "id"'
+              '[recording]'
+              'system_audio = false'
+              'microphone = false'
+              'countdown_seconds = 0'
+            ) | Out-File -Encoding ascii ci-app/config.toml
+          }
+          function Wait-HubWindow([int]$TimeoutSec = 20) {
+            $deadline = (Get-Date).AddSeconds($TimeoutSec)
+            while ((Get-Date) -lt $deadline) {
+              $hub = Get-Process LukeCapture -ErrorAction SilentlyContinue |
+                Where-Object { $_.MainWindowHandle -ne 0 -and $_.MainWindowTitle -eq 'Luke Capture' } |
+                Select-Object -First 1
+              if ($hub) { return $hub }
+              Start-Sleep -Milliseconds 250
+            }
+            throw 'Jendela Hub tidak muncul'
+          }
+          function Get-LukeProcesses {
+            @(Get-CimInstance Win32_Process -Filter "Name='LukeCapture.exe'" |
+              ForEach-Object { "$($_.ProcessId): $($_.CommandLine)" })
+          }
+          Get-Process LukeCapture -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+
+          # Skenario A: close_to_tray=false (default) -> WM_CLOSE = 0 proses <= 3 dtk.
+          Write-CiConfig $false
+          $hubProc = Start-Process -FilePath ci-app/LukeCapture.exe -ArgumentList '--hub' -PassThru
+          $hub = Wait-HubWindow
+          Start-Sleep -Seconds 1
+          Write-Host "Proses sebelum WM_CLOSE (close_to_tray=false): $(Get-LukeProcesses)"
+          $sw = [System.Diagnostics.Stopwatch]::StartNew()
+          [Win32.Native]::PostMessage($hub.MainWindowHandle, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
+          while ($sw.Elapsed.TotalSeconds -lt 3) {
+            if (-not (Get-Process LukeCapture -ErrorAction SilentlyContinue)) { break }
+            Start-Sleep -Milliseconds 100
+          }
+          $sw.Stop()
+          $left = @(Get-Process LukeCapture -ErrorAction SilentlyContinue)
+          Write-Host "Shutdown close_to_tray=false: $($left.Count) proses tersisa setelah $([math]::Round($sw.Elapsed.TotalSeconds,2)) dtk"
+          if ($left.Count -ne 0) { throw "Masih ada $($left.Count) proses LukeCapture setelah WM_CLOSE: $(Get-LukeProcesses)" }
+
+          # Skenario B: close_to_tray=true -> Hub keluar, hanya --tray tersisa.
+          Write-CiConfig $true
+          $hubProc = Start-Process -FilePath ci-app/LukeCapture.exe -ArgumentList '--hub' -PassThru
+          $hub = Wait-HubWindow
+          Start-Sleep -Seconds 2
+          Write-Host "Proses sebelum WM_CLOSE (close_to_tray=true): $(Get-LukeProcesses)"
+          [Win32.Native]::PostMessage($hub.MainWindowHandle, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
+          $deadline = (Get-Date).AddSeconds(10)
+          do {
+            Start-Sleep -Milliseconds 250
+            $cmds = Get-LukeProcesses
+          } while ((Get-Date) -lt $deadline -and @($cmds | Where-Object { $_ -notmatch '--tray' }).Count -gt 0)
+          Write-Host "Proses setelah WM_CLOSE (close_to_tray=true): $cmds"
+          if (@($cmds).Count -eq 0) { throw 'Mode tray: tidak ada proses --tray tersisa' }
+          if (@($cmds | Where-Object { $_ -notmatch '--tray' }).Count -gt 0) {
+            throw "Mode tray: child egui/Hub masih hidup: $cmds"
+          }
+          foreach ($proc in @(Get-Process LukeCapture -ErrorAction SilentlyContinue)) {
+            $ws = [math]::Round($proc.WorkingSet64 / 1MB, 2)
+            $priv = [math]::Round($proc.PrivateMemorySize64 / 1MB, 2)
+            Write-Host "Tray RAM PID $($proc.Id): Working Set $ws MiB, Private Bytes $priv MiB"
+          }
+          Get-Process LukeCapture -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+          Start-Sleep -Seconds 1
+          Remove-Item ci-app/config.toml -Force -ErrorAction SilentlyContinue
 
       - name: Encode test video-only and video+audio with ffprobe validation
         shell: pwsh
@@ -205,16 +314,16 @@ jobs:
           $setup = "release-assets/LukeCapture-v$version-windows-x64-setup.exe"
           if (-not (Test-Path $setup)) { throw "Setup tidak terbuat: $setup" }
 
-          # Instal rilis sebelumnya (RC4) dulu, lalu timpa RC ini tanpa
+          # Instal rilis sebelumnya (RC5) dulu, lalu timpa RC ini tanpa
           # uninstall: persis jalur upgrade pengguna + updater senyap.
           $installDir = Join-Path $env:LOCALAPPDATA 'Programs\LukeCapture-CI-Upgrade'
           if (Test-Path $installDir) { Remove-Item $installDir -Recurse -Force }
           New-Item -ItemType Directory -Force incoming | Out-Null
-          gh release download v2.0.0-rc4 --repo lukmannurh/Luke-Capture --pattern 'LukeCapture-v2.0.0-rc4-windows-x64-setup.exe' --dir incoming
-          if ($LASTEXITCODE -ne 0) { throw 'Installer RC4 tidak dapat diunduh untuk uji upgrade' }
-          $oldSetup = 'incoming/LukeCapture-v2.0.0-rc4-windows-x64-setup.exe'
+          gh release download v2.0.0-rc5 --repo lukmannurh/Luke-Capture --pattern 'LukeCapture-v2.0.0-rc5-windows-x64-setup.exe' --dir incoming
+          if ($LASTEXITCODE -ne 0) { throw 'Installer RC5 tidak dapat diunduh untuk uji upgrade' }
+          $oldSetup = 'incoming/LukeCapture-v2.0.0-rc5-windows-x64-setup.exe'
           $process = Start-Process $oldSetup -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',"/DIR=$installDir" -Wait -PassThru
-          if ($process.ExitCode -ne 0) { throw "Install RC4 gagal: $($process.ExitCode)" }
+          if ($process.ExitCode -ne 0) { throw "Install RC5 gagal: $($process.ExitCode)" }
 
           $configMarker = Join-Path $installDir 'config.toml'
           $resultMarker = Join-Path $installDir 'hasil-pengguna.txt'
@@ -236,20 +345,79 @@ jobs:
             $p = Start-Process (Join-Path $installDir 'LukeCapture.exe') -ArgumentList $mode -Wait -PassThru -WindowStyle Hidden
             if ($p.ExitCode -ne 0) { throw "Hasil upgrade $mode gagal: $($p.ExitCode)" }
           }
-          Write-Host "In-place upgrade RC4 -> $version OK: config utuh, 1 entri uninstall, DisplayVersion $displayVersion"
+          Write-Host "In-place upgrade RC5 -> $version OK: config utuh, 1 entri uninstall, DisplayVersion $displayVersion"
+
+          # Anti-background: installer tidak boleh membuat Startup Run,
+          # Scheduled Task, atau Windows Service.
+          function Assert-NoBackgroundPersistence([string]$Stage) {
+            $run = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -ErrorAction SilentlyContinue
+            if ($run -and $run.PSObject.Properties.Name -contains 'LukeCapture') {
+              throw "$Stage membuat entri Startup Run: $($run.LukeCapture)"
+            }
+            $tasks = @(Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object { $_.TaskName -match 'Luke' -or $_.TaskPath -match 'Luke' })
+            if ($tasks.Count -gt 0) { throw "$Stage membuat Scheduled Task: $($tasks.TaskName)" }
+            $services = @(Get-Service -ErrorAction SilentlyContinue | Where-Object { $_.Name -match 'Luke' -or $_.DisplayName -match 'Luke Capture' })
+            if ($services.Count -gt 0) { throw "$Stage membuat Windows Service: $($services.Name)" }
+            Write-Host "$Stage OK: tanpa Startup Run / Scheduled Task / Service"
+          }
+          Assert-NoBackgroundPersistence 'Setup.exe RC6 (upgrade)'
 
           $uninstaller = Get-ChildItem $installDir -Filter 'unins*.exe' | Select-Object -First 1
           $process = Start-Process $uninstaller.FullName -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait -PassThru
           if ($process.ExitCode -ne 0) { throw "Silent uninstall gagal: $($process.ExitCode)" }
+          Assert-NoBackgroundPersistence 'Setelah uninstall setup.exe'
 
-      - name: Screenshot UI (best effort)
-        continue-on-error: true
+      - name: MSI ProductVersion dan tanpa background persistence (T4, spec 9)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = '${{ steps.version.outputs.tag }}'
+          $numeric = if ($version -match '^(\d+\.\d+\.\d+)(?:-rc\.?(\d+))?$') {
+            if ($Matches[2]) { "$($Matches[1]).$($Matches[2])" } else { "$($Matches[1]).0" }
+          } else { throw "Versi tidak dikenali: $version" }
+          $wix = (Get-Command wix -ErrorAction SilentlyContinue).Source
+          if (-not $wix) {
+            dotnet tool install --global wix --version 5.0.2 | Out-Host
+            $env:PATH += ";$env:USERPROFILE\.dotnet\tools"
+            $wix = (Get-Command wix -ErrorAction Stop).Source
+          }
+          $msi = "release-assets/LukeCapture-v$version-windows-x64.msi"
+          & $wix build packaging\LukeCapture.wxs -o $msi | Out-Host
+          if ($LASTEXITCODE -ne 0) { throw "WiX build gagal: $LASTEXITCODE" }
+          # Baca ProductVersion langsung dari tabel Property MSI.
+          $installer = New-Object -ComObject WindowsInstaller.Installer
+          $db = $installer.OpenDatabase((Resolve-Path $msi).Path, 0)
+          $view = $db.OpenView("SELECT Value FROM Property WHERE Property='ProductVersion'")
+          $view.Execute()
+          $record = $view.Fetch()
+          $productVersion = $record.StringData(1)
+          Write-Host "MSI ProductVersion: $productVersion (diharapkan $numeric)"
+          if ($productVersion -ne $numeric) { throw "MSI ProductVersion '$productVersion' != '$numeric'" }
+          if ($productVersion -eq '1.0.0.1') { throw 'MSI ProductVersion masih hardcoded 1.0.0.1' }
+          $msiDir = Join-Path $env:LOCALAPPDATA 'Programs\LukeCapture-MSI-CI'
+          $process = Start-Process msiexec.exe -ArgumentList '/i',"`"$((Resolve-Path $msi).Path)`"",'/qn','/norestart',"INSTALLFOLDER=`"$msiDir`"" -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw "MSI silent install gagal: $($process.ExitCode)" }
+          $run = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -ErrorAction SilentlyContinue
+          if ($run -and $run.PSObject.Properties.Name -contains 'LukeCapture') { throw 'MSI membuat entri Startup Run' }
+          $tasks = @(Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object { $_.TaskName -match 'Luke' })
+          if ($tasks.Count -gt 0) { throw 'MSI membuat Scheduled Task' }
+          $services = @(Get-Service -ErrorAction SilentlyContinue | Where-Object { $_.Name -match 'Luke' })
+          if ($services.Count -gt 0) { throw 'MSI membuat Windows Service' }
+          Write-Host 'MSI OK: tanpa Startup Run / Scheduled Task / Service'
+          $process = Start-Process msiexec.exe -ArgumentList '/x',"`"$((Resolve-Path $msi).Path)`"",'/qn','/norestart' -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw "MSI silent uninstall gagal: $($process.ExitCode)" }
+
+      - name: Screenshot UI wajib inspeksi visual (spec 9)
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Continue'
-          New-Item -ItemType Directory -Force screenshots | Out-Null
+          New-Item -ItemType Directory -Force screenshots, ci-app | Out-Null
+          Copy-Item dist/LukeCapture.exe ci-app/LukeCapture.exe -Force
           Add-Type -AssemblyName System.Windows.Forms
           Add-Type -AssemblyName System.Drawing
+          Add-Type -Namespace Win32 -Name Cursor -MemberDefinition @'
+          [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+          '@
           function Save-Screenshot([string]$Name) {
             $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
             $bitmap = New-Object System.Drawing.Bitmap $bounds.Width, $bounds.Height
@@ -257,31 +425,67 @@ jobs:
             $graphics.CopyFromScreen($bounds.Location, [System.Drawing.Point]::Empty, $bounds.Size)
             $bitmap.Save("screenshots/$Name.png", [System.Drawing.Imaging.ImageFormat]::Png)
             $graphics.Dispose(); $bitmap.Dispose()
-            Write-Host "screenshot screenshots/$Name.png"
+            Write-Host "screenshot screenshots/$Name.png ($($bounds.Width)x$($bounds.Height))"
           }
-          # PNG uji untuk editor.
+          function Write-CiConfig([string]$Theme) {
+            $outDir = (Join-Path (Get-Location) 'record-out').Replace('\', '\\')
+            @(
+              "theme = `"$Theme`""
+              'check_updates_auto = false'
+              'close_to_tray = false'
+              'run_at_startup = false'
+              'auto_save_screenshots = false'
+              'language = "id"'
+              "output_directory = `"$outDir`""
+              '[recording]'
+              'system_audio = false'
+              'microphone = false'
+              'countdown_seconds = 0'
+            ) | Out-File -Encoding ascii ci-app/config.toml
+          }
+          function Stop-Luke {
+            Get-Process LukeCapture -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+            Start-Sleep -Seconds 1
+          }
+          # PNG uji untuk editor: gradasi + bentuk agar toolbar/kanvas terbaca.
           $testPng = Join-Path (Get-Location) 'screenshots\uji-editor.png'
           $bmp = New-Object System.Drawing.Bitmap 640, 360
           $g = [System.Drawing.Graphics]::FromImage($bmp)
           $g.Clear([System.Drawing.Color]::FromArgb(0, 128, 128))
+          $g.FillRectangle([System.Drawing.Brushes]::White, 60, 60, 220, 140)
+          $g.FillEllipse([System.Drawing.Brushes]::Orange, 360, 80, 180, 180)
           $g.Dispose(); $bmp.Save($testPng, [System.Drawing.Imaging.ImageFormat]::Png); $bmp.Dispose()
 
-          # Hub (termasuk Settings di dalamnya), Editor, Pre-Record.
-          # Runner CI tidak interaktif penuh; langkah ini best-effort dan
-          # tidak menggagalkan build. Verifikasi visual tetap manual.
           $shots = @(
-            @{ Name = 'hub';        Args = @('--hub') },
-            @{ Name = 'settings';   Args = @('--hub', '--settings') },
-            @{ Name = 'editor';     Args = @('--editor', $testPng) },
-            @{ Name = 'pre-record'; Args = @('--record') }
+            @{ Name = '01-hub-terang';    Theme = 'light'; Args = @('--hub') },
+            @{ Name = '02-hub-gelap';     Theme = 'dark';  Args = @('--hub') },
+            @{ Name = '03-pengaturan';    Theme = 'light'; Args = @('--hub', '--settings') },
+            @{ Name = '04-pre-record';    Theme = 'light'; Args = @('--hub', '--record') },
+            @{ Name = '05-editor';        Theme = 'light'; Args = @('--editor', $testPng) },
+            @{ Name = '06-overlay-loupe'; Theme = 'light'; Args = @('--overlay') },
+            @{ Name = '07-toolbar-rekam'; Theme = 'light'; Args = @('--record', '0', '0', '640', '360') }
           )
           foreach ($shot in $shots) {
-            $process = Start-Process -FilePath dist/LukeCapture.exe -ArgumentList $shot.Args -PassThru
+            Stop-Luke
+            Write-CiConfig $shot.Theme
+            $process = Start-Process -FilePath ci-app/LukeCapture.exe -ArgumentList $shot.Args -PassThru
             Start-Sleep -Seconds 4
+            if ($shot.Name -eq '06-overlay-loupe') {
+              $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+              [Win32.Cursor]::SetCursorPos([int]($bounds.Width / 2), [int]($bounds.Height / 2)) | Out-Null
+              Start-Sleep -Seconds 1
+            }
             Save-Screenshot $shot.Name
-            Get-Process LukeCapture -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-            Start-Sleep -Seconds 1
+            Stop-Luke
           }
+          Remove-Item ci-app/config.toml -Force -ErrorAction SilentlyContinue
+          $missing = @()
+          foreach ($shot in $shots) {
+            $file = "screenshots/$($shot.Name).png"
+            if (-not (Test-Path $file) -or (Get-Item $file).Length -lt 10000) { $missing += $file }
+            else { Write-Host "$file $((Get-Item $file).Length) byte" }
+          }
+          if ($missing.Count -gt 0) { throw "Screenshot wajib hilang/kecil: $($missing -join ', ')" }
 
       - name: Upload screenshots
         if: always()

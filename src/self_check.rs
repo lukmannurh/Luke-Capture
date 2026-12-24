@@ -47,6 +47,39 @@ pub fn run() -> Result<Vec<String>, String> {
         let monitors = crate::app::windows::list_monitors()?;
         report.push(format!("monitor terdeteksi: {}", monitors.len()));
     }
+    // RC6: default anti-background + hotkey + bahasa + filter Save As.
+    let config = crate::config::Config::default();
+    if config.close_to_tray || config.run_at_startup || config.auto_save_screenshots {
+        return Err("default RC6 harus close_to_tray/startup/auto-save OFF".to_string());
+    }
+    report.push("default close_to_tray=false startup=false auto-save=false ok".to_string());
+    let hotkeys = config
+        .hotkeys
+        .parsed_all()
+        .map_err(|error| error.to_string())?;
+    report.push(format!("hotkey config terparse: {}", hotkeys.len()));
+    for &key in crate::config::TextKey::ALL {
+        if crate::config::translate(crate::config::Language::Id, key).is_empty()
+            || crate::config::translate(crate::config::Language::En, key).is_empty()
+        {
+            return Err(format!("terjemahan kosong untuk {key:?}"));
+        }
+    }
+    report.push(format!(
+        "terjemahan ID/EN lengkap: {} kunci",
+        crate::config::TextKey::ALL.len()
+    ));
+    if crate::paths::save_as_filters().len() != 3 {
+        return Err("filter Save As harus PNG/JPEG/WebP terpisah".to_string());
+    }
+    report.push("filter Save As PNG/JPEG/WebP terpisah ok".to_string());
+    report.push(format!(
+        "updater proxy fallback: {} -> {} -> {} (User-Agent {})",
+        crate::updater::ProxyMode::FALLBACK_ORDER[0].name(),
+        crate::updater::ProxyMode::FALLBACK_ORDER[1].name(),
+        crate::updater::ProxyMode::FALLBACK_ORDER[2].name(),
+        crate::updater::USER_AGENT
+    ));
     report.push("self-check ok".to_string());
     Ok(report)
 }

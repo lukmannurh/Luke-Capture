@@ -1,11 +1,11 @@
 #ifndef AppVersion
-  #define AppVersion "2.0.0-rc5"
+  #define AppVersion "2.0.0-rc6"
 #endif
 ; Versi numerik x.x.x.x untuk VersionInfoVersion (AppVersion boleh
 ; mengandung suffix -rcN). build-release-assets.ps1 menghitungnya:
-; 2.0.0-rc5 -> 2.0.0.5.
+; 2.0.0-rc6 -> 2.0.0.6.
 #ifndef AppVersionNumeric
-  #define AppVersionNumeric "2.0.0.5"
+  #define AppVersionNumeric "2.0.0.6"
 #endif
 #ifndef SourceDir
   #define SourceDir "..\dist"
@@ -68,6 +68,10 @@ UninstallDisplayName={#AppName}
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
+; RC6 anti-background: installer TIDAK membuat entri Startup/Run,
+; Scheduled Task, atau Windows Service. Opsi "Jalankan saat Windows
+; menyala" default OFF dan hanya dibuat aplikasi bila pengguna
+; mengaktifkannya sendiri di Pengaturan.
 [Tasks]
 Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Additional shortcuts:"; Flags: unchecked
 
@@ -91,6 +95,16 @@ Name: "{userdesktop}\Luke Capture"; Filename: "{app}\{#AppExeName}"; Tasks: desk
 
 [Run]
 Filename: "{app}\{#AppExeName}"; Description: "Launch Luke Capture"; Flags: nowait postinstall skipifsilent unchecked
+
+[Code]
+// RC6: cabut entri Startup (Registry Run) yang mungkin dibuat aplikasi
+// atas pilihan pengguna sendiri, agar uninstall bersih total.
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  if CurUninstallStep = usUninstall then
+    RegDeleteValue(HKEY_CURRENT_USER,
+      'Software\Microsoft\Windows\CurrentVersion\Run', 'LukeCapture');
+end;
 
 [Messages]
 FinishedLabel=Luke Capture terpasang. Buka dari Start Menu atau ikon Luke Capture di system tray (^). Klik kiri ikon tray membuka Control Hub.

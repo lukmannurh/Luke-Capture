@@ -5,8 +5,9 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
-    /// Folder hasil default. Default-nya path aktual
-    /// (%USERPROFILE%\Pictures\Luke Capture), tidak pernah kosong.
+    /// Folder hasil default. Default-nya path aktual dari Known Folder
+    /// Pictures (FOLDERID_Pictures, mengikuti pengalihan OneDrive)
+    /// + "Luke Capture", tidak pernah kosong.
     pub output_directory: String,
     /// true (default): setiap simpan menampilkan dialog Save As.
     /// false: simpan langsung ke `last_save_folder`/folder default.
@@ -29,6 +30,20 @@ pub struct Config {
     pub open_editor_after_capture: bool,
     pub cleanup_temp_files: bool,
     pub tray_left_click: String,
+    /// RC6 anti-background: false (default) = tombol X / Keluar menutup
+    /// Luke Capture sepenuhnya, tidak ada proses tray tersisa. true =
+    /// hanya proses Win32 --tray ringan yang tetap hidup untuk hotkey
+    /// global. Toggle eksplisit di Pengaturan.
+    pub close_to_tray: bool,
+    /// "Jalankan saat Windows menyala". Default OFF; tidak ada entri
+    /// Startup/Registry Run yang dibuat sebelum pengguna mengaktifkan.
+    pub run_at_startup: bool,
+    /// "Simpan otomatis ke folder default" untuk screenshot. Default
+    /// OFF: hasil hanya ke clipboard/editor, file ditulis saat pengguna
+    /// klik Simpan / Simpan Sebagai.
+    pub auto_save_screenshots: bool,
+    /// Bahasa antarmuka: "id" (default) atau "en".
+    pub language: Language,
     pub hotkeys: Hotkeys,
     pub recording: RecordingConfig,
 }
@@ -147,13 +162,17 @@ impl Default for Config {
             update_channel: UpdateChannel::default(),
             theme: ThemeMode::default(),
             image_format: ImageFormat::Png,
-            filename_pattern: "capture-%Y-%m-%d_%H-%M-%S".to_string(),
+            filename_pattern: "LukeCapture_%Y-%m-%d_%H-%M-%S".to_string(),
             delay_seconds: 0,
             include_cursor: false,
             copy_to_clipboard: true,
             open_editor_after_capture: true,
             cleanup_temp_files: true,
             tray_left_click: "hub".to_string(),
+            close_to_tray: false,
+            run_at_startup: false,
+            auto_save_screenshots: false,
+            language: Language::default(),
             hotkeys: Hotkeys::default(),
             recording: RecordingConfig::default(),
         }
@@ -183,13 +202,138 @@ impl Default for RecordingConfig {
     }
 }
 
-impl Config {
-    pub fn load(path: &Path) -> Result<Self, ConfigError> {
-        if !path.exists() {
-            return Ok(Self::default());
+/// Hasil memuat config yang membedakan tiga keadaan (K1). UI wajib
+/// memakai ini (bukan `unwrap_or_default()`) agar config rusak tidak
+/// pernah diam-diam ditimpa nilai default.
+#[derive(Debug)]
+pub enum ConfigLoad {
+    /// File ada dan valid.
+    Loaded(Config),
+    /// File tidak ada: config default, belum ditulis ke disk.
+    Missing(Config),
+    /// File ada tetapi TOML rusak. Salinan cadangan sudah dibuat di
+    /// `backup_path`; file asli TIDAK diubah. Tampilkan
+    /// `dialog_message()` dan hanya tulis ulang setelah pengguna
+    /// secara eksplisit memilih Reset ke Default
+    /// (`Config::reset_to_default` / `save_after_explicit_reset`).
+    Corrupt {
+        path: PathBuf,
+        backup_path: Option<PathBuf>,
+        error: String,
+    },
+    /// File ada tetapi tidak dapat dibaca (izin/disk). Jangan timpa.
+    IoError { path: PathBuf, error: String },
+}
+
+impl ConfigLoad {
+    pub fn dialog_title(&self) -> &'static str {
+        "Konfigurasi Luke Capture rusak"
+    }
+
+    /// Pesan siap tampil di dialog peringatan (berisi error TOML
+    /// termasuk barisnya, path cadangan, dan jaminan tidak ditimpa).
+    pub fn dialog_message(&self) -> Option<String> {
+        match self {
+            Self::Corrupt {
+                path,
+                backup_path,
+                error,
+            } => Some(format!(
+                "Berkas konfigurasi tidak dapat dibaca:\n{}\n\nError TOML:\n{error}\n\nSalinan cadangan: {}\n\nPengaturan Anda BELUM diubah atau ditimpa. Perbaiki berkas itu secara manual, atau pilih Reset ke Default untuk menulis ulang konfigurasi bawaan (cadangan tetap disimpan).",
+                path.display(),
+                backup_path
+                    .as_ref()
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_else(|| "(gagal dibuat)".to_string())
+            )),
+            Self::IoError { path, error } => Some(format!(
+                "Berkas konfigurasi tidak dapat diakses:\n{}\n\n{error}\n\nPengaturan Anda belum diubah.",
+                path.display()
+            )),
+            Self::Loaded(_) | Self::Missing(_) => None,
         }
-        let text = fs::read_to_string(path)?;
-        Self::parse(&text)
+    }
+
+    /// Config yang aman dipakai untuk sesi ini tanpa menulis apa pun:
+    /// default hanya di memori bila file hilang/rusak.
+    pub fn config_or_default_in_memory(self) -> Config {
+        match self {
+            Self::Loaded(config) | Self::Missing(config) => config,
+            Self::Corrupt { .. } | Self::IoError { .. } => Config::default(),
+        }
+    }
+
+    pub fn is_corrupt(&self) -> bool {
+        matches!(self, Self::Corrupt { .. })
+    }
+}
+
+/// Path cadangan untuk config rusak: `config.toml` -> `config.toml.bak`.
+pub fn config_backup_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".bak");
+    PathBuf::from(name)
+}
+
+fn backup_config_file(path: &Path) -> Option<PathBuf> {
+    let backup = config_backup_path(path);
+    fs::copy(path, &backup).ok().map(|_| backup)
+}
+
+/// Perilaku tombol X / Keluar sesuai toggle `close_to_tray`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseAction {
+    /// Tutup total: semua proses berhenti (default RC6).
+    QuitCompletely,
+    /// Hanya proses --tray Win32 ringan yang tetap hidup.
+    HideToTray,
+}
+
+impl Config {
+    /// Muat config. File tidak ada = default (bukan error); error parse
+    /// TOML dan error I/O dibedakan lewat `ConfigError`.
+    pub fn load(path: &Path) -> Result<Self, ConfigError> {
+        match fs::read_to_string(path) {
+            Ok(text) => Self::parse(&text),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(error) => Err(ConfigError::Io(error)),
+        }
+    }
+
+    /// Muat config untuk UI (K1): bila TOML rusak, buat `.bak`, laporkan
+    /// error untuk dialog, dan JANGAN mengubah file asli.
+    pub fn load_or_report(path: &Path) -> ConfigLoad {
+        match fs::read_to_string(path) {
+            Ok(text) => match Self::parse(&text) {
+                Ok(config) => ConfigLoad::Loaded(config),
+                Err(error) => ConfigLoad::Corrupt {
+                    path: path.to_path_buf(),
+                    backup_path: backup_config_file(path),
+                    error: error.to_string(),
+                },
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                ConfigLoad::Missing(Self::default())
+            }
+            Err(error) => ConfigLoad::IoError {
+                path: path.to_path_buf(),
+                error: error.to_string(),
+            },
+        }
+    }
+
+    pub fn close_action(&self) -> CloseAction {
+        if self.close_to_tray {
+            CloseAction::HideToTray
+        } else {
+            CloseAction::QuitCompletely
+        }
+    }
+
+    /// true hanya bila pengguna mengaktifkan simpan otomatis manual.
+    /// Default false: screenshot tidak ditulis ke disk tanpa klik Simpan.
+    pub fn should_auto_save_capture(&self) -> bool {
+        self.auto_save_screenshots
     }
 
     /// Parse TOML text already read by the caller (preference merging
@@ -198,14 +342,54 @@ impl Config {
         Ok(toml::from_str(text)?)
     }
 
+    /// Simpan config. K1: bila file yang ada di disk RUSAK (gagal parse),
+    /// penyimpanan DITOLAK dan `.bak` dibuat — config pengguna tidak
+    /// pernah ditimpa diam-diam. Satu-satunya jalan menimpa file rusak
+    /// adalah konfirmasi eksplisit Reset ke Default
+    /// (`reset_to_default` / `save_after_explicit_reset`).
     pub fn save(&self, path: &Path) -> Result<(), ConfigError> {
+        if let Ok(existing) = fs::read_to_string(path)
+            && let Err(error) = Self::parse(&existing)
+        {
+            return Err(ConfigError::CorruptExisting {
+                path: path.to_path_buf(),
+                backup_path: backup_config_file(path),
+                error: error.to_string(),
+            });
+        }
+        self.write_atomic(path)
+    }
+
+    /// Tulis config ini menimpa file rusak HANYA setelah pengguna secara
+    /// eksplisit mengonfirmasi Reset ke Default di dialog K1.
+    pub fn save_after_explicit_reset(&self, path: &Path) -> Result<(), ConfigError> {
+        if path.exists() {
+            let _ = backup_config_file(path);
+        }
+        self.write_atomic(path)
+    }
+
+    /// Reset eksplisit ke default: cadangan `.bak` dibuat dulu, lalu
+    /// config default ditulis. Panggil hanya dari tombol Reset dialog.
+    pub fn reset_to_default(path: &Path) -> Result<Self, ConfigError> {
+        let config = Self::default();
+        config.save_after_explicit_reset(path)?;
+        Ok(config)
+    }
+
+    fn write_atomic(&self, path: &Path) -> Result<(), ConfigError> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
         let text = toml::to_string_pretty(self)?;
         let temp = path.with_extension("toml.tmp");
         fs::write(&temp, text)?;
-        fs::rename(temp, path)?;
+        // rename menimpa tujuan di Windows maupun Unix untuk file biasa;
+        // hapus tujuan dulu hanya bila rename gagal karena tujuan ada.
+        if fs::rename(&temp, path).is_err() {
+            let _ = fs::remove_file(path);
+            fs::rename(&temp, path)?;
+        }
         Ok(())
     }
 
@@ -271,10 +455,45 @@ pub fn app_data_directory() -> PathBuf {
 }
 
 fn default_pictures_directory() -> PathBuf {
+    // R2: Known Folder Pictures mengikuti pengalihan folder (mis. ke
+    // OneDrive); hardcode USERPROFILE\\Pictures bisa salah folder.
+    if let Some(pictures) = known_folder_pictures() {
+        return pictures.join("Luke Capture");
+    }
     if let Some(profile) = std::env::var_os("USERPROFILE") {
         return PathBuf::from(profile).join("Pictures").join("Luke Capture");
     }
     std::env::temp_dir().join("Luke Capture")
+}
+
+#[cfg(windows)]
+fn known_folder_pictures() -> Option<PathBuf> {
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{FOLDERID_Pictures, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
+    // SAFETY: SHGetKnownFolderPath mengembalikan PWSTR null-terminated
+    // milik pemanggil; disalin ke PathBuf lalu dibebaskan CoTaskMemFree.
+    unsafe {
+        let raw = SHGetKnownFolderPath(&FOLDERID_Pictures, KF_FLAG_DEFAULT, None).ok()?;
+        if raw.is_null() {
+            return None;
+        }
+        let mut len = 0usize;
+        while *raw.0.add(len) != 0 {
+            len += 1;
+        }
+        let text = String::from_utf16_lossy(std::slice::from_raw_parts(raw.0, len));
+        CoTaskMemFree(Some(raw.0 as *const core::ffi::c_void));
+        if text.trim().is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(text))
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn known_folder_pictures() -> Option<PathBuf> {
+    None
 }
 
 fn directory_is_writable(dir: &Path) -> bool {
@@ -293,6 +512,13 @@ pub enum ConfigError {
     Io(std::io::Error),
     Parse(toml::de::Error),
     Serialize(toml::ser::Error),
+    /// K1: penyimpanan ditolak karena config di disk rusak; file asli
+    /// tidak ditimpa dan cadangan `.bak` sudah dibuat.
+    CorruptExisting {
+        path: PathBuf,
+        backup_path: Option<PathBuf>,
+        error: String,
+    },
 }
 
 impl std::fmt::Display for ConfigError {
@@ -301,6 +527,19 @@ impl std::fmt::Display for ConfigError {
             Self::Io(error) => write!(f, "Konfigurasi tidak dapat diakses: {error}"),
             Self::Parse(error) => write!(f, "Konfigurasi TOML tidak valid: {error}"),
             Self::Serialize(error) => write!(f, "Konfigurasi tidak dapat ditulis: {error}"),
+            Self::CorruptExisting {
+                path,
+                backup_path,
+                error,
+            } => write!(
+                f,
+                "Konfigurasi di {} rusak dan TIDAK ditimpa ({error}). Cadangan: {}. Pilih Reset ke Default secara eksplisit untuk menulis ulang.",
+                path.display(),
+                backup_path
+                    .as_ref()
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_else(|| "(gagal dibuat)".to_string())
+            ),
         }
     }
 }
@@ -319,6 +558,615 @@ impl From<toml::de::Error> for ConfigError {
 impl From<toml::ser::Error> for ConfigError {
     fn from(value: toml::ser::Error) -> Self {
         Self::Serialize(value)
+    }
+}
+
+// ------------------------------------------------------------- Bahasa
+
+/// Bahasa antarmuka. Di config.toml: `language = "id"` / `"en"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Language {
+    #[default]
+    #[serde(alias = "indonesia", alias = "id-ID")]
+    Id,
+    #[serde(alias = "english", alias = "en-US")]
+    En,
+}
+
+impl Language {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Id => "id",
+            Self::En => "en",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "id" | "indonesia" | "id-id" => Some(Self::Id),
+            "en" | "english" | "en-us" => Some(Self::En),
+            _ => None,
+        }
+    }
+
+    pub fn t(self, key: TextKey) -> &'static str {
+        translate(self, key)
+    }
+}
+
+/// Kunci teks layar utama. Tabel ID/EN di `translate` bersifat
+/// exhaustive: menambah kunci tanpa kedua terjemahan tidak akan
+/// terkompilasi; unit test memeriksa tidak ada teks kosong.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextKey {
+    CaptureArea,
+    Fullscreen,
+    RecordScreen,
+    OpenEditor,
+    Pin,
+    OutputFolder,
+    Settings,
+    CheckUpdate,
+    Quit,
+    Back,
+    MainMenu,
+    FooterCloseQuits,
+    FooterCloseToTray,
+    CloseToTray,
+    CloseToTrayHint,
+    RunAtStartup,
+    LanguageLabel,
+    HotkeysLabel,
+    HotkeyRegion,
+    HotkeyFullscreen,
+    HotkeyRecording,
+    HotkeyPrintScreen,
+    HotkeyConflict,
+    AutoSaveScreenshots,
+    AlwaysAskSaveLocation,
+    CheckUpdatesAuto,
+    UpdateChannelLabel,
+    ThemeLabel,
+    Save,
+    SaveAs,
+    Copy,
+    Cancel,
+    StartRecording,
+    Pause,
+    Resume,
+    Stop,
+    Discard,
+    Microphone,
+    SystemAudio,
+    Countdown,
+    QualityPreset,
+    FpsLabel,
+    BackToMainMenu,
+    PlayVideo,
+    OpenFolder,
+    Edit,
+    UpdateAvailable,
+    UpToDate,
+    CheckingUpdate,
+    ConfigCorruptTitle,
+    ResetToDefault,
+    KeepMyConfig,
+    UnsavedChanges,
+    SaveAndQuit,
+    DiscardAndQuit,
+    DragToSelectArea,
+    Recording,
+    Seconds,
+    ImageFormatLabel,
+    OutputDirectoryLabel,
+    IncludeCursor,
+    CopyToClipboard,
+    OpenEditorAfterCapture,
+    VersionLabel,
+    Tagline,
+    RecordArea,
+    Area,
+    Window,
+    Audio,
+    Storage,
+    AskLocation,
+    AutoSaveShort,
+    SaveSettings,
+}
+
+impl TextKey {
+    pub const ALL: &'static [TextKey] = &[
+        Self::CaptureArea,
+        Self::Fullscreen,
+        Self::RecordScreen,
+        Self::OpenEditor,
+        Self::Pin,
+        Self::OutputFolder,
+        Self::Settings,
+        Self::CheckUpdate,
+        Self::Quit,
+        Self::Back,
+        Self::MainMenu,
+        Self::FooterCloseQuits,
+        Self::FooterCloseToTray,
+        Self::CloseToTray,
+        Self::CloseToTrayHint,
+        Self::RunAtStartup,
+        Self::LanguageLabel,
+        Self::HotkeysLabel,
+        Self::HotkeyRegion,
+        Self::HotkeyFullscreen,
+        Self::HotkeyRecording,
+        Self::HotkeyPrintScreen,
+        Self::HotkeyConflict,
+        Self::AutoSaveScreenshots,
+        Self::AlwaysAskSaveLocation,
+        Self::CheckUpdatesAuto,
+        Self::UpdateChannelLabel,
+        Self::ThemeLabel,
+        Self::Save,
+        Self::SaveAs,
+        Self::Copy,
+        Self::Cancel,
+        Self::StartRecording,
+        Self::Pause,
+        Self::Resume,
+        Self::Stop,
+        Self::Discard,
+        Self::Microphone,
+        Self::SystemAudio,
+        Self::Countdown,
+        Self::QualityPreset,
+        Self::FpsLabel,
+        Self::BackToMainMenu,
+        Self::PlayVideo,
+        Self::OpenFolder,
+        Self::Edit,
+        Self::UpdateAvailable,
+        Self::UpToDate,
+        Self::CheckingUpdate,
+        Self::ConfigCorruptTitle,
+        Self::ResetToDefault,
+        Self::KeepMyConfig,
+        Self::UnsavedChanges,
+        Self::SaveAndQuit,
+        Self::DiscardAndQuit,
+        Self::DragToSelectArea,
+        Self::Recording,
+        Self::Seconds,
+        Self::ImageFormatLabel,
+        Self::OutputDirectoryLabel,
+        Self::IncludeCursor,
+        Self::CopyToClipboard,
+        Self::OpenEditorAfterCapture,
+        Self::VersionLabel,
+        Self::Tagline,
+        Self::RecordArea,
+        Self::Area,
+        Self::Window,
+        Self::Audio,
+        Self::Storage,
+        Self::AskLocation,
+        Self::AutoSaveShort,
+        Self::SaveSettings,
+    ];
+}
+
+pub fn translate(language: Language, key: TextKey) -> &'static str {
+    use Language::{En, Id};
+    use TextKey::*;
+    match (language, key) {
+        (Id, CaptureArea) => "Ambil Area",
+        (En, CaptureArea) => "Capture Area",
+        (Id, Fullscreen) => "Layar Penuh",
+        (En, Fullscreen) => "Fullscreen",
+        (Id, RecordScreen) => "Rekam Layar",
+        (En, RecordScreen) => "Record Screen",
+        (Id, OpenEditor) => "Buka Editor",
+        (En, OpenEditor) => "Open Editor",
+        (Id, Pin) => "Sematkan",
+        (En, Pin) => "Pin",
+        (Id, OutputFolder) => "Folder Hasil",
+        (En, OutputFolder) => "Output Folder",
+        (Id, Settings) => "Pengaturan",
+        (En, Settings) => "Settings",
+        (Id, CheckUpdate) => "Cek Update",
+        (En, CheckUpdate) => "Check for Updates",
+        (Id, Quit) => "Keluar",
+        (En, Quit) => "Quit",
+        (Id, Back) => "← Kembali",
+        (En, Back) => "← Back",
+        (Id, MainMenu) => "← Menu Utama",
+        (En, MainMenu) => "← Main Menu",
+        (Id, FooterCloseQuits) => "Menutup jendela akan menutup Luke Capture sepenuhnya.",
+        (En, FooterCloseQuits) => "Closing the window quits Luke Capture completely.",
+        (Id, FooterCloseToTray) => {
+            "Menutup jendela menyembunyikan Luke Capture ke system tray (hotkey global tetap aktif)."
+        }
+        (En, FooterCloseToTray) => {
+            "Closing the window hides Luke Capture to the system tray (global hotkeys stay active)."
+        }
+        (Id, CloseToTray) => {
+            "Tetap aktif di system tray saat jendela ditutup (untuk hotkey global)"
+        }
+        (En, CloseToTray) => "Stay in the system tray when the window closes (for global hotkeys)",
+        (Id, CloseToTrayHint) => {
+            "Jika mati, hotkey global hanya aktif selama jendela terbuka dan aplikasi benar-benar berhenti saat ditutup."
+        }
+        (En, CloseToTrayHint) => {
+            "When off, global hotkeys work only while the window is open and the app fully stops when closed."
+        }
+        (Id, RunAtStartup) => "Jalankan saat Windows menyala",
+        (En, RunAtStartup) => "Run when Windows starts",
+        (Id, LanguageLabel) => "Bahasa",
+        (En, LanguageLabel) => "Language",
+        (Id, HotkeysLabel) => "Hotkey global",
+        (En, HotkeysLabel) => "Global hotkeys",
+        (Id, HotkeyRegion) => "Ambil area",
+        (En, HotkeyRegion) => "Capture area",
+        (Id, HotkeyFullscreen) => "Layar penuh",
+        (En, HotkeyFullscreen) => "Fullscreen",
+        (Id, HotkeyRecording) => "Mulai/stop rekam",
+        (En, HotkeyRecording) => "Start/stop recording",
+        (Id, HotkeyPrintScreen) => "Tombol Print Screen mengambil area",
+        (En, HotkeyPrintScreen) => "Print Screen key captures an area",
+        (Id, HotkeyConflict) => "Hotkey bentrok dengan aksi lain; ubah salah satunya.",
+        (En, HotkeyConflict) => "This hotkey conflicts with another action; change one of them.",
+        (Id, AutoSaveScreenshots) => "Simpan otomatis ke folder default",
+        (En, AutoSaveScreenshots) => "Automatically save to the default folder",
+        (Id, AlwaysAskSaveLocation) => "Selalu tanya lokasi simpan (Save As)",
+        (En, AlwaysAskSaveLocation) => "Always ask where to save (Save As)",
+        (Id, CheckUpdatesAuto) => "Cek pembaruan otomatis saat dibuka",
+        (En, CheckUpdatesAuto) => "Check for updates automatically on open",
+        (Id, UpdateChannelLabel) => "Kanal pembaruan",
+        (En, UpdateChannelLabel) => "Update channel",
+        (Id, ThemeLabel) => "Tema",
+        (En, ThemeLabel) => "Theme",
+        (Id, Save) => "Simpan",
+        (En, Save) => "Save",
+        (Id, SaveAs) => "Simpan Sebagai...",
+        (En, SaveAs) => "Save As...",
+        (Id, Copy) => "Salin",
+        (En, Copy) => "Copy",
+        (Id, Cancel) => "Batal",
+        (En, Cancel) => "Cancel",
+        (Id, StartRecording) => "Mulai Rekam",
+        (En, StartRecording) => "Start Recording",
+        (Id, Pause) => "Jeda",
+        (En, Pause) => "Pause",
+        (Id, Resume) => "Lanjut",
+        (En, Resume) => "Resume",
+        (Id, Stop) => "Berhenti",
+        (En, Stop) => "Stop",
+        (Id, Discard) => "Buang",
+        (En, Discard) => "Discard",
+        (Id, Microphone) => "Mikrofon",
+        (En, Microphone) => "Microphone",
+        (Id, SystemAudio) => "Suara Sistem",
+        (En, SystemAudio) => "System Audio",
+        (Id, Countdown) => "Hitung Mundur",
+        (En, Countdown) => "Countdown",
+        (Id, QualityPreset) => "Preset Kualitas",
+        (En, QualityPreset) => "Quality Preset",
+        (Id, FpsLabel) => "FPS",
+        (En, FpsLabel) => "FPS",
+        (Id, BackToMainMenu) => "Kembali ke Menu Utama",
+        (En, BackToMainMenu) => "Back to Main Menu",
+        (Id, PlayVideo) => "Putar Video",
+        (En, PlayVideo) => "Play Video",
+        (Id, OpenFolder) => "Buka Folder",
+        (En, OpenFolder) => "Open Folder",
+        (Id, Edit) => "Edit",
+        (En, Edit) => "Edit",
+        (Id, UpdateAvailable) => "Pembaruan tersedia",
+        (En, UpdateAvailable) => "Update available",
+        (Id, UpToDate) => "Sudah versi terbaru",
+        (En, UpToDate) => "Already up to date",
+        (Id, CheckingUpdate) => "Memeriksa pembaruan...",
+        (En, CheckingUpdate) => "Checking for updates...",
+        (Id, ConfigCorruptTitle) => "Konfigurasi Luke Capture rusak",
+        (En, ConfigCorruptTitle) => "Luke Capture configuration is damaged",
+        (Id, ResetToDefault) => "Reset ke Default",
+        (En, ResetToDefault) => "Reset to Default",
+        (Id, KeepMyConfig) => "Pertahankan Konfigurasi Saya",
+        (En, KeepMyConfig) => "Keep My Configuration",
+        (Id, UnsavedChanges) => "Ada perubahan yang belum disimpan.",
+        (En, UnsavedChanges) => "There are unsaved changes.",
+        (Id, SaveAndQuit) => "Simpan & Keluar",
+        (En, SaveAndQuit) => "Save & Quit",
+        (Id, DiscardAndQuit) => "Buang & Keluar",
+        (En, DiscardAndQuit) => "Discard & Quit",
+        (Id, DragToSelectArea) => "Seret untuk memilih area",
+        (En, DragToSelectArea) => "Drag to select an area",
+        (Id, Recording) => "Merekam",
+        (En, Recording) => "Recording",
+        (Id, Seconds) => "detik",
+        (En, Seconds) => "seconds",
+        (Id, ImageFormatLabel) => "Format gambar",
+        (En, ImageFormatLabel) => "Image format",
+        (Id, OutputDirectoryLabel) => "Folder hasil",
+        (En, OutputDirectoryLabel) => "Output folder",
+        (Id, IncludeCursor) => "Sertakan kursor",
+        (En, IncludeCursor) => "Include cursor",
+        (Id, CopyToClipboard) => "Salin ke clipboard",
+        (En, CopyToClipboard) => "Copy to clipboard",
+        (Id, OpenEditorAfterCapture) => "Buka editor setelah screenshot",
+        (En, OpenEditorAfterCapture) => "Open the editor after a screenshot",
+        (Id, VersionLabel) => "Versi",
+        (En, VersionLabel) => "Version",
+        (Id, Tagline) => "Screenshot, rekam layar, dan editor ringan.",
+        (En, Tagline) => "Lightweight screenshots, screen recording, and editor.",
+        (Id, RecordArea) => "Area rekaman",
+        (En, RecordArea) => "Recording area",
+        (Id, Area) => "Area",
+        (En, Area) => "Area",
+        (Id, Window) => "Jendela",
+        (En, Window) => "Window",
+        (Id, Audio) => "Audio",
+        (En, Audio) => "Audio",
+        (Id, Storage) => "Penyimpanan",
+        (En, Storage) => "Storage",
+        (Id, AskLocation) => "Tanya lokasi",
+        (En, AskLocation) => "Ask location",
+        (Id, AutoSaveShort) => "Auto-simpan",
+        (En, AutoSaveShort) => "Auto-save",
+        (Id, SaveSettings) => "Simpan Pengaturan",
+        (En, SaveSettings) => "Save Settings",
+    }
+}
+
+// ------------------------------------------------------------- Hotkey
+
+/// Nilai modifier `RegisterHotKey` (Win32 MOD_*), tanpa MOD_NOREPEAT;
+/// pemanggil boleh menambahkan 0x4000 sendiri.
+pub mod hotkey_modifiers {
+    pub const ALT: u32 = 0x0001;
+    pub const CONTROL: u32 = 0x0002;
+    pub const SHIFT: u32 = 0x0004;
+    pub const WIN: u32 = 0x0008;
+    pub const NOREPEAT: u32 = 0x4000;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedHotkey {
+    pub modifiers: u32,
+    /// Virtual-key code Win32 (VK_*).
+    pub vk: u32,
+    /// Bentuk kanonik, mis. "Ctrl+Shift+S".
+    pub canonical: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HotkeyAction {
+    ScreenshotRegion,
+    ScreenshotFullscreen,
+    ToggleRecording,
+    PrintScreen,
+}
+
+impl HotkeyAction {
+    /// ID unik untuk RegisterHotKey; jangan diubah antar-rilis.
+    pub fn id(self) -> i32 {
+        match self {
+            Self::ScreenshotRegion => 1,
+            Self::ScreenshotFullscreen => 2,
+            Self::ToggleRecording => 3,
+            Self::PrintScreen => 4,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ScreenshotRegion => "screenshot_region",
+            Self::ScreenshotFullscreen => "screenshot_fullscreen",
+            Self::ToggleRecording => "toggle_recording",
+            Self::PrintScreen => "print_screen",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegisteredHotkey {
+    pub action: HotkeyAction,
+    pub id: i32,
+    pub parsed: ParsedHotkey,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HotkeyError {
+    Empty,
+    UnknownKey(String),
+    DuplicateModifier(String),
+    MultipleKeys(String),
+    /// Tombol huruf/angka tanpa modifier akan membajak pengetikan.
+    ModifierRequired(String),
+    Conflict {
+        first: &'static str,
+        second: &'static str,
+        canonical: String,
+    },
+}
+
+impl std::fmt::Display for HotkeyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Empty => write!(f, "hotkey kosong"),
+            Self::UnknownKey(key) => write!(f, "tombol hotkey tidak dikenal: {key}"),
+            Self::DuplicateModifier(part) => write!(f, "modifier hotkey ganda: {part}"),
+            Self::MultipleKeys(text) => write!(f, "hotkey hanya boleh satu tombol utama: {text}"),
+            Self::ModifierRequired(text) => {
+                write!(f, "hotkey {text} membutuhkan Ctrl/Alt/Shift/Win")
+            }
+            Self::Conflict {
+                first,
+                second,
+                canonical,
+            } => write!(f, "hotkey {canonical} bentrok: {first} dan {second}"),
+        }
+    }
+}
+
+impl std::error::Error for HotkeyError {}
+
+fn vk_for_key(key: &str) -> Option<(u32, String)> {
+    let upper = key.trim().to_ascii_uppercase();
+    let single = |vk: u32, name: &str| Some((vk, name.to_string()));
+    match upper.as_str() {
+        "PRINTSCREEN" | "PRINT SCREEN" | "PRTSC" | "SNAPSHOT" => single(0x2C, "PrintScreen"),
+        "SPACE" => single(0x20, "Space"),
+        "ESC" | "ESCAPE" => single(0x1B, "Esc"),
+        "TAB" => single(0x09, "Tab"),
+        "ENTER" | "RETURN" => single(0x0D, "Enter"),
+        "BACKSPACE" => single(0x08, "Backspace"),
+        "DELETE" | "DEL" => single(0x2E, "Delete"),
+        "INSERT" | "INS" => single(0x2D, "Insert"),
+        "HOME" => single(0x24, "Home"),
+        "END" => single(0x23, "End"),
+        "PAGEUP" | "PGUP" => single(0x21, "PageUp"),
+        "PAGEDOWN" | "PGDN" => single(0x22, "PageDown"),
+        "LEFT" => single(0x25, "Left"),
+        "UP" => single(0x26, "Up"),
+        "RIGHT" => single(0x27, "Right"),
+        "DOWN" => single(0x28, "Down"),
+        ";" => single(0xBA, ";"),
+        "=" => single(0xBB, "="),
+        "," => single(0xBC, ","),
+        "-" => single(0xBD, "-"),
+        "." => single(0xBE, "."),
+        "/" => single(0xBF, "/"),
+        "`" => single(0xC0, "`"),
+        "[" => single(0xDB, "["),
+        "\\" => single(0xDC, "\\"),
+        "]" => single(0xDD, "]"),
+        "'" => single(0xDE, "'"),
+        _ => {
+            if upper.len() == 1 {
+                let ch = upper.chars().next()?;
+                if ch.is_ascii_alphanumeric() {
+                    return Some((ch as u32, upper));
+                }
+                return None;
+            }
+            if let Some(number) = upper.strip_prefix('F')
+                && let Ok(n) = number.parse::<u32>()
+                && (1..=24).contains(&n)
+            {
+                return Some((0x70 + n - 1, format!("F{n}")));
+            }
+            None
+        }
+    }
+}
+
+/// Parse hotkey config seperti "Ctrl+Shift+S", "Alt+F9", "PrintScreen".
+/// String kosong = hotkey dinonaktifkan (ditangani `Hotkeys::parsed_all`).
+pub fn parse_hotkey(text: &str) -> Result<ParsedHotkey, HotkeyError> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Err(HotkeyError::Empty);
+    }
+    let mut modifiers = 0u32;
+    let mut key: Option<(u32, String)> = None;
+    for part in text.split('+') {
+        let part = part.trim();
+        if part.is_empty() {
+            return Err(HotkeyError::UnknownKey(text.to_string()));
+        }
+        let modifier = match part.to_ascii_lowercase().as_str() {
+            "ctrl" | "control" => Some(hotkey_modifiers::CONTROL),
+            "alt" => Some(hotkey_modifiers::ALT),
+            "shift" => Some(hotkey_modifiers::SHIFT),
+            "win" | "windows" | "super" | "meta" => Some(hotkey_modifiers::WIN),
+            _ => None,
+        };
+        if let Some(modifier) = modifier {
+            if modifiers & modifier != 0 {
+                return Err(HotkeyError::DuplicateModifier(part.to_string()));
+            }
+            modifiers |= modifier;
+            continue;
+        }
+        if key.is_some() {
+            return Err(HotkeyError::MultipleKeys(text.to_string()));
+        }
+        key = Some(vk_for_key(part).ok_or_else(|| HotkeyError::UnknownKey(part.to_string()))?);
+    }
+    let (vk, key_name) = key.ok_or_else(|| HotkeyError::UnknownKey(text.to_string()))?;
+    let bare_allowed = (0x70..=0x87).contains(&vk) || vk == 0x2C; // F1-F24 / PrintScreen
+    if modifiers == 0 && !bare_allowed {
+        return Err(HotkeyError::ModifierRequired(text.to_string()));
+    }
+    let mut canonical = String::new();
+    for (flag, name) in [
+        (hotkey_modifiers::CONTROL, "Ctrl"),
+        (hotkey_modifiers::ALT, "Alt"),
+        (hotkey_modifiers::SHIFT, "Shift"),
+        (hotkey_modifiers::WIN, "Win"),
+    ] {
+        if modifiers & flag != 0 {
+            canonical.push_str(name);
+            canonical.push('+');
+        }
+    }
+    canonical.push_str(&key_name);
+    Ok(ParsedHotkey {
+        modifiers,
+        vk,
+        canonical,
+    })
+}
+
+impl Hotkeys {
+    /// T3: parse SELURUH hotkey config (bukan hanya print_screen) dan
+    /// deteksi konflik antar-aksi. String kosong menonaktifkan aksi itu.
+    /// `print_screen = true` setara hotkey PrintScreen tanpa modifier
+    /// untuk aksi ambil area, dan ikut dicek konfliknya.
+    pub fn parsed_all(&self) -> Result<Vec<RegisteredHotkey>, HotkeyError> {
+        let mut out: Vec<RegisteredHotkey> = Vec::new();
+        for (action, text) in [
+            (HotkeyAction::ScreenshotRegion, &self.screenshot_region),
+            (
+                HotkeyAction::ScreenshotFullscreen,
+                &self.screenshot_fullscreen,
+            ),
+            (HotkeyAction::ToggleRecording, &self.toggle_recording),
+        ] {
+            if text.trim().is_empty() {
+                continue;
+            }
+            out.push(RegisteredHotkey {
+                action,
+                id: action.id(),
+                parsed: parse_hotkey(text)?,
+            });
+        }
+        if self.print_screen {
+            out.push(RegisteredHotkey {
+                action: HotkeyAction::PrintScreen,
+                id: HotkeyAction::PrintScreen.id(),
+                parsed: parse_hotkey("PrintScreen")?,
+            });
+        }
+        for (index, left) in out.iter().enumerate() {
+            for right in &out[index + 1..] {
+                if left.parsed.modifiers == right.parsed.modifiers
+                    && left.parsed.vk == right.parsed.vk
+                {
+                    return Err(HotkeyError::Conflict {
+                        first: left.action.label(),
+                        second: right.action.label(),
+                        canonical: left.parsed.canonical.clone(),
+                    });
+                }
+                debug_assert_ne!(left.id, right.id);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn validate(&self) -> Result<Vec<RegisteredHotkey>, HotkeyError> {
+        self.parsed_all()
     }
 }
 
@@ -406,5 +1254,163 @@ mod tests {
         let parsed: Config = toml::from_str(&text).unwrap();
         assert_eq!(parsed.hotkeys.screenshot_region, "Ctrl+Shift+S");
         assert_eq!(parsed.image_format, ImageFormat::Png);
+    }
+
+    fn temp_config_path(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "luke-capture-config-test-{}-{tag}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir.join("config.toml")
+    }
+
+    #[test]
+    fn rc6_defaults_close_total_no_startup_no_auto_save() {
+        let config = Config::default();
+        assert!(!config.close_to_tray, "default X = keluar total");
+        assert_eq!(config.close_action(), CloseAction::QuitCompletely);
+        assert!(!config.run_at_startup, "startup default OFF");
+        assert!(!config.auto_save_screenshots, "auto-save default OFF");
+        assert!(!config.should_auto_save_capture());
+        assert_eq!(config.language, Language::Id);
+        assert!(config.filename_pattern.starts_with("LukeCapture_"));
+        // Config lama tanpa field RC6 tetap aman (serde default).
+        let old: Config = toml::from_str("image_format = \"png\"\n").unwrap();
+        assert!(!old.close_to_tray && !old.run_at_startup && !old.auto_save_screenshots);
+        // Toggle ON bertahan di TOML.
+        let on: Config = toml::from_str(
+            "close_to_tray = true\nrun_at_startup = true\nauto_save_screenshots = true\nlanguage = \"en\"\n",
+        )
+        .unwrap();
+        assert_eq!(on.close_action(), CloseAction::HideToTray);
+        assert!(on.run_at_startup && on.should_auto_save_capture());
+        assert_eq!(on.language, Language::En);
+    }
+
+    #[test]
+    fn corrupt_config_creates_bak_and_is_never_overwritten() {
+        let path = temp_config_path("corrupt");
+        let broken = "[recording]\ncountdown_seconds = \"lima\"\n";
+        fs::write(&path, broken).unwrap();
+        // load_or_report: .bak dibuat, file asli utuh, pesan dialog jelas.
+        let load = Config::load_or_report(&path);
+        assert!(load.is_corrupt());
+        let message = load.dialog_message().unwrap();
+        assert!(message.contains("BELUM diubah"), "{message}");
+        assert!(message.contains("config.toml.bak"), "{message}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), broken);
+        assert_eq!(
+            fs::read_to_string(config_backup_path(&path)).unwrap(),
+            broken
+        );
+        // save() biasa (jalur Simpan Pengaturan) DITOLAK, tidak menimpa.
+        let error = Config::default().save(&path).unwrap_err();
+        assert!(matches!(error, ConfigError::CorruptExisting { .. }));
+        assert_eq!(fs::read_to_string(&path).unwrap(), broken);
+        // Hanya Reset eksplisit yang boleh menulis ulang; .bak tetap ada.
+        let reset = Config::reset_to_default(&path).unwrap();
+        assert!(!reset.close_to_tray);
+        assert!(Config::load(&path).is_ok());
+        assert_eq!(
+            fs::read_to_string(config_backup_path(&path)).unwrap(),
+            broken
+        );
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn missing_config_is_default_not_corrupt() {
+        let path = temp_config_path("missing");
+        assert!(matches!(
+            Config::load_or_report(&path),
+            ConfigLoad::Missing(_)
+        ));
+        assert!(!path.exists(), "load tidak menulis file");
+        Config::default().save(&path).unwrap();
+        assert!(matches!(
+            Config::load_or_report(&path),
+            ConfigLoad::Loaded(_)
+        ));
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn hotkey_parser_all_actions_unique_ids_and_conflicts() {
+        let hotkeys = Hotkeys {
+            screenshot_region: "ctrl+shift+s".to_string(),
+            screenshot_fullscreen: "Alt+F9".to_string(),
+            toggle_recording: "Win+Shift+R".to_string(),
+            print_screen: true,
+        };
+        let parsed = hotkeys.parsed_all().unwrap();
+        assert_eq!(parsed.len(), 4);
+        let mut ids: Vec<i32> = parsed.iter().map(|h| h.id).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), 4, "ID hotkey harus unik");
+        assert_eq!(parsed[0].parsed.canonical, "Ctrl+Shift+S");
+        assert_eq!(parsed[0].parsed.vk, 'S' as u32);
+        assert_eq!(
+            parsed[0].parsed.modifiers,
+            hotkey_modifiers::CONTROL | hotkey_modifiers::SHIFT
+        );
+        assert_eq!(parsed[3].parsed.vk, 0x2C);
+        // Konflik antar-aksi terdeteksi, termasuk melawan PrintScreen.
+        let conflict = Hotkeys {
+            screenshot_fullscreen: "Ctrl+Shift+S".to_string(),
+            ..hotkeys.clone()
+        };
+        assert!(matches!(
+            conflict.parsed_all(),
+            Err(HotkeyError::Conflict { .. })
+        ));
+        let conflict_ps = Hotkeys {
+            screenshot_region: "PrintScreen".to_string(),
+            ..hotkeys.clone()
+        };
+        assert!(matches!(
+            conflict_ps.parsed_all(),
+            Err(HotkeyError::Conflict { .. })
+        ));
+        // Kosong = nonaktif; huruf tanpa modifier ditolak; tombol asing ditolak.
+        let disabled = Hotkeys {
+            screenshot_region: String::new(),
+            print_screen: false,
+            ..hotkeys
+        };
+        assert_eq!(disabled.parsed_all().unwrap().len(), 2);
+        assert!(matches!(
+            parse_hotkey("S"),
+            Err(HotkeyError::ModifierRequired(_))
+        ));
+        assert!(matches!(
+            parse_hotkey("Ctrl+Banana"),
+            Err(HotkeyError::UnknownKey(_))
+        ));
+        assert_eq!(parse_hotkey("F9").unwrap().vk, 0x78);
+    }
+
+    #[test]
+    fn translations_id_en_complete_and_nonempty() {
+        assert!(!TextKey::ALL.is_empty());
+        for &key in TextKey::ALL {
+            let id = translate(Language::Id, key);
+            let en = translate(Language::En, key);
+            assert!(!id.trim().is_empty(), "ID kosong untuk {key:?}");
+            assert!(!en.trim().is_empty(), "EN kosong untuk {key:?}");
+        }
+        assert_eq!(Language::Id.t(TextKey::CaptureArea), "Ambil Area");
+        assert_eq!(Language::En.t(TextKey::CaptureArea), "Capture Area");
+        assert_eq!(Language::parse("english"), Some(Language::En));
+        assert_eq!(Language::parse("id"), Some(Language::Id));
+        assert_eq!(Language::parse("fr"), None);
+        // Footer jujur mengikuti toggle close_to_tray.
+        assert!(
+            Language::Id
+                .t(TextKey::FooterCloseQuits)
+                .contains("sepenuhnya")
+        );
     }
 }

@@ -1571,6 +1571,116 @@ pub struct Mp4FinalizeReport {
     pub hardware_encoders_found: Vec<String>,
 }
 
+/// Timer toolbar rekam `HH:MM:SS` dengan leading zero di semua komponen
+/// (rc6 T6): 1 detik tampil `00:00:01`, bukan `00:00:1`. Jam boleh
+/// melewati 99 untuk rekaman sangat panjang (`100:00:00`).
+pub fn format_record_timer(total_seconds: u64) -> String {
+    format!(
+        "{:02}:{:02}:{:02}",
+        total_seconds / 3600,
+        total_seconds / 60 % 60,
+        total_seconds % 60
+    )
+}
+
+/// Penghitung frame drop rekam yang baru aktif setelah encoder siap dan
+/// frame video pertama berhasil ditulis (rc6 T6, akar "drop 231").
+///
+/// Sebelum `arm_after_first_frame`, semua drop yang dilaporkan adalah
+/// artefak inisialisasi: gate rekam terbuka sementara `Mp4Writer`
+/// (MFStartup/probe hardware/BeginWriting) dan frame capture pertama
+/// masih berjalan di i3 lama, sehingga slot pacing yang terlewat dan
+/// antrean channel penuh terhitung ratusan dalam detik pertama. Drop
+/// pra-arm diabaikan dan counter di-reset tepat saat arm, jadi badge
+/// toolbar hanya menunjukkan drop nyata selama rekaman berjalan.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct DropCounterGate {
+    armed: bool,
+    dropped: u64,
+}
+
+impl DropCounterGate {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_armed(&self) -> bool {
+        self.armed
+    }
+
+    pub fn dropped(&self) -> u64 {
+        self.dropped
+    }
+
+    /// Mencatat `count` frame drop. Sebelum arm: diabaikan (artefak init).
+    pub fn note_drops(&mut self, count: u64) {
+        if self.armed {
+            self.dropped = self.dropped.saturating_add(count);
+        }
+    }
+
+    /// Encoder siap + frame pertama tertulis: reset counter ke nol dan
+    /// mulai menghitung drop nyata. Mengembalikan jumlah drop pra-arm
+    /// yang dibuang (untuk log), selalu 0 karena tidak pernah dicatat.
+    pub fn arm_after_first_frame(&mut self) -> u64 {
+        let discarded = if self.armed { 0 } else { self.dropped };
+        self.dropped = 0;
+        self.armed = true;
+        discarded
+    }
+}
+
+/// Badge drop toolbar hanya muncul bila laju drop nyata melewati
+/// 5 frame/detik (rc6 T6); drop sesekali tidak mengotori toolbar.
+pub fn drop_badge_visible(drops_in_window: u64, window_seconds: f64) -> bool {
+    window_seconds > 0.0 && drops_in_window as f64 / window_seconds > 5.0
+}
+
+/// Keputusan cleanup `Mp4Writer::drop` (rc6 T1): jalur `?` yang keluar
+/// sebelum `finalize_validated()` tidak boleh menghilangkan rekaman.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mp4WriterDropAction {
+    /// Writer sudah difinalisasi/ditutup eksplisit: tidak ada yang dilakukan.
+    NoOp,
+    /// Ada frame video tertulis: coba finalize best-effort agar file
+    /// parsial tetap dapat diputar/dipulihkan.
+    FinalizeBestEffort,
+    /// Belum ada frame video: cukup lepas writer (buka file lock),
+    /// file parsial dibiarkan untuk pemulihan/pembersihan berikutnya.
+    ReleaseOnly,
+}
+
+pub fn mp4_writer_drop_action(
+    inner_present: bool,
+    video_frames_written: u64,
+    first_video_written: bool,
+) -> Mp4WriterDropAction {
+    if !inner_present {
+        Mp4WriterDropAction::NoOp
+    } else if first_video_written && video_frames_written > 0 {
+        Mp4WriterDropAction::FinalizeBestEffort
+    } else {
+        Mp4WriterDropAction::ReleaseOnly
+    }
+}
+
+/// Perlakuan berkas `*.partial.mp4` sisa rekaman sebelumnya (rc6 T7):
+/// 0 byte tidak berisi apa pun dan aman dibersihkan otomatis; di atas
+/// 0 byte harus ditanyakan ke pengguna, tidak pernah dihapus diam-diam.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PartialFileAction {
+    RemoveEmpty,
+    PromptRecovery,
+}
+
+pub fn classify_partial_file(file_bytes: u64) -> PartialFileAction {
+    if file_bytes == 0 {
+        PartialFileAction::RemoveEmpty
+    } else {
+        PartialFileAction::PromptRecovery
+    }
+}
+
 /// Skenario `--encode-test`: video saja dan video+audio sintetis, keduanya
 /// lewat pipeline `IMFSinkWriter` yang sama dengan rekaman asli.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1851,6 +1961,67 @@ mod nv12_tests {
                 .unwrap()
                 .is_err()
         );
+    }
+
+    #[test]
+    fn record_timer_always_has_leading_zeros() {
+        assert_eq!(format_record_timer(0), "00:00:00");
+        assert_eq!(format_record_timer(1), "00:00:01");
+        assert_eq!(format_record_timer(9), "00:00:09");
+        assert_eq!(format_record_timer(61), "00:01:01");
+        assert_eq!(format_record_timer(3_661), "01:01:01");
+        assert_eq!(format_record_timer(36_000), "10:00:00");
+    }
+
+    #[test]
+    fn drop_counter_resets_after_encoder_and_first_frame_ready() {
+        let mut gate = DropCounterGate::new();
+        // Artefak init (kasus "drop 231"): tidak terhitung sebelum arm.
+        gate.note_drops(231);
+        assert_eq!(gate.dropped(), 0);
+        assert!(!gate.is_armed());
+        gate.arm_after_first_frame();
+        assert!(gate.is_armed());
+        assert_eq!(gate.dropped(), 0);
+        // Drop nyata sesudah arm terhitung.
+        gate.note_drops(3);
+        gate.note_drops(2);
+        assert_eq!(gate.dropped(), 5);
+        // Badge hanya di atas 5 fps.
+        assert!(!drop_badge_visible(5, 1.0));
+        assert!(drop_badge_visible(6, 1.0));
+        assert!(drop_badge_visible(11, 2.0));
+        assert!(!drop_badge_visible(100, 0.0));
+    }
+
+    #[test]
+    fn mp4_writer_drop_safety_decision() {
+        // Sudah finalize eksplisit: Drop tidak menyentuh apa pun.
+        assert_eq!(
+            mp4_writer_drop_action(false, 90, true),
+            Mp4WriterDropAction::NoOp
+        );
+        assert_eq!(
+            mp4_writer_drop_action(false, 0, false),
+            Mp4WriterDropAction::NoOp
+        );
+        // Error tulis di tengah rekaman: finalize best-effort, jaga parsial.
+        assert_eq!(
+            mp4_writer_drop_action(true, 90, true),
+            Mp4WriterDropAction::FinalizeBestEffort
+        );
+        // Belum ada frame: lepas writer saja, jangan finalize stream kosong.
+        assert_eq!(
+            mp4_writer_drop_action(true, 0, false),
+            Mp4WriterDropAction::ReleaseOnly
+        );
+        assert_eq!(
+            mp4_writer_drop_action(true, 0, true),
+            Mp4WriterDropAction::ReleaseOnly
+        );
+        // Klasifikasi parsial T7.
+        assert_eq!(classify_partial_file(0), PartialFileAction::RemoveEmpty);
+        assert_eq!(classify_partial_file(1), PartialFileAction::PromptRecovery);
     }
 
     #[test]

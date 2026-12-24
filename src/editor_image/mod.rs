@@ -411,6 +411,10 @@ pub struct EditorDocument {
     selection: Option<ObjectId>,
     undo_stack: Vec<DocumentState>,
     redo_stack: Vec<DocumentState>,
+    /// Monotonic mutation counter (K2). Every document mutation goes
+    /// through `mark_dirty`, so the UI can tell "changed since save /
+    /// since the size estimate was computed" without guessing.
+    revision: u64,
 }
 
 impl EditorDocument {
@@ -422,7 +426,20 @@ impl EditorDocument {
             selection: None,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
+            revision: 0,
         }
+    }
+
+    /// Single dirty-flag helper (K2): EVERY mutation of the document
+    /// (add, move, property change, delete, crop, undo/redo, rotate/flip,
+    /// padding, scale) must call this. The UI mirrors it into its texture
+    /// dirty flag + debounced size estimate.
+    pub fn mark_dirty(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     pub fn base_dimensions(&self) -> (u32, u32) {
@@ -490,6 +507,8 @@ impl EditorDocument {
     }
 
     fn record_history(&mut self) {
+        // Every history-recorded mutation is a document change (K2).
+        self.mark_dirty();
         self.undo_stack.push(self.state.clone());
         if self.undo_stack.len() > HISTORY_LIMIT {
             self.undo_stack.remove(0);
@@ -504,6 +523,7 @@ impl EditorDocument {
         let current = std::mem::replace(&mut self.state, previous);
         self.redo_stack.push(current);
         self.prune_selection();
+        self.mark_dirty();
         true
     }
 
@@ -514,6 +534,7 @@ impl EditorDocument {
         let current = std::mem::replace(&mut self.state, next);
         self.undo_stack.push(current);
         self.prune_selection();
+        self.mark_dirty();
         true
     }
 
@@ -725,6 +746,7 @@ impl EditorDocument {
         match self.state.objects.iter_mut().find(|o| o.id == id) {
             Some(object) => {
                 object.shape.translate(dx, dy);
+                self.mark_dirty();
                 true
             }
             None => false,
@@ -756,9 +778,42 @@ impl EditorDocument {
                 *current = text.to_string();
                 *current_bg = background;
                 *current_size = font_size.max(8.0);
+                self.mark_dirty();
                 true
             }
             _ => false,
+        }
+    }
+
+    /// Recolours the selected object without recording history; the UI
+    /// records one snapshot for the whole picker gesture.
+    pub fn recolor_selected_live(&mut self, color: Color) -> bool {
+        let Some(id) = self.selection else {
+            return false;
+        };
+        match self.state.objects.iter_mut().find(|o| o.id == id) {
+            Some(object) => {
+                object.color = color;
+                self.mark_dirty();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Changes the selected object's thickness without recording history
+    /// (one snapshot per slider gesture, taken by the UI).
+    pub fn set_selected_thickness_live(&mut self, thickness: f32) -> bool {
+        let Some(id) = self.selection else {
+            return false;
+        };
+        match self.state.objects.iter_mut().find(|o| o.id == id) {
+            Some(object) => {
+                object.thickness = thickness.max(0.5);
+                self.mark_dirty();
+                true
+            }
+            None => false,
         }
     }
 
@@ -1236,60 +1291,151 @@ fn clamped_region(canvas: &Canvas, rect: RectF) -> Option<(i32, i32, i32, i32)> 
 }
 
 /// Strong multi-pass box blur over a region (for hiding sensitive data).
+///
+/// S7: separable sliding-window box blur. The old `(2r+1)^2` kernel cloned
+/// the whole canvas three times and froze the UI thread on large regions;
+/// this is O(region) per pass with one small region buffer, and large
+/// radii additionally downscale first (detail is destroyed either way,
+/// which is the point of the tool).
 fn blur_region(canvas: &mut Canvas, rect: RectF, radius: u32) {
     let Some((x0, y0, x1, y1)) = clamped_region(canvas, rect) else {
         return;
     };
     let radius = radius.clamp(1, 64) as i32;
-    // Three passes approximate a gaussian and destroy fine detail.
-    for _ in 0..3 {
-        let source = canvas.pixels.clone();
-        let (cw, ch) = (canvas.width, canvas.height);
-        let sample = |x: i32, y: i32| -> [u32; 4] {
-            let sx = x.clamp(0, cw as i32 - 1) as usize;
-            let sy = y.clamp(0, ch as i32 - 1) as usize;
-            let idx = (sy * cw as usize + sx) * 4;
-            [
-                source[idx] as u32,
-                source[idx + 1] as u32,
-                source[idx + 2] as u32,
-                source[idx + 3] as u32,
-            ]
-        };
-        // Horizontal then vertical would need a second buffer; a direct
-        // (2r+1)^2 kernel is fine for screenshot-sized regions and simpler
-        // to reason about. Cap work by stepping when radius is large.
-        let step = if radius > 16 { 2 } else { 1 };
-        for y in y0..y1 {
-            for x in x0..x1 {
+    let width = (x1 - x0) as usize;
+    let height = (y1 - y0) as usize;
+    // Work buffer: region plus a radius-wide margin of real pixels so the
+    // edges blur against their surroundings, not against a hard border.
+    let mx0 = (x0 - radius).max(0);
+    let my0 = (y0 - radius).max(0);
+    let mx1 = (x1 + radius).min(canvas.width as i32);
+    let my1 = (y1 + radius).min(canvas.height as i32);
+    let mw = (mx1 - mx0) as usize;
+    let mh = (my1 - my0) as usize;
+    let mut buf = vec![[0u8; 4]; mw * mh];
+    for y in 0..mh {
+        for x in 0..mw {
+            let idx = ((my0 as usize + y) * canvas.width as usize + (mx0 as usize + x)) * 4;
+            buf[y * mw + x] = [
+                canvas.pixels[idx],
+                canvas.pixels[idx + 1],
+                canvas.pixels[idx + 2],
+                canvas.pixels[idx + 3],
+            ];
+        }
+    }
+    // Downscale-blur for big radii: shrink by `factor`, blur there with a
+    // small radius, then expand back. Same visual destruction, far less work.
+    let factor = if radius >= 24 {
+        4usize
+    } else if radius >= 12 {
+        2
+    } else {
+        1
+    };
+    let (mut work, ww, wh) = if factor > 1 {
+        let sw = mw.div_ceil(factor);
+        let sh = mh.div_ceil(factor);
+        let mut small = vec![[0u8; 4]; sw * sh];
+        for sy in 0..sh {
+            for sx in 0..sw {
                 let mut sum = [0u32; 4];
                 let mut count = 0u32;
-                let mut ky = -radius;
-                while ky <= radius {
-                    let mut kx = -radius;
-                    while kx <= radius {
-                        let px = sample(x + kx, y + ky);
-                        for c in 0..4 {
-                            sum[c] += px[c];
+                for dy in 0..factor {
+                    for dx in 0..factor {
+                        let (px, py) = (sx * factor + dx, sy * factor + dy);
+                        if px < mw && py < mh {
+                            let p = buf[py * mw + px];
+                            for c in 0..4 {
+                                sum[c] += p[c] as u32;
+                            }
+                            count += 1;
                         }
-                        count += 1;
-                        kx += step;
                     }
-                    ky += step;
                 }
-                canvas.set_pixel(
-                    x,
-                    y,
-                    Color::rgba(
-                        (sum[0] / count) as u8,
-                        (sum[1] / count) as u8,
-                        (sum[2] / count) as u8,
-                        (sum[3] / count) as u8,
-                    ),
-                );
+                small[sy * sw + sx] = [
+                    (sum[0] / count) as u8,
+                    (sum[1] / count) as u8,
+                    (sum[2] / count) as u8,
+                    (sum[3] / count) as u8,
+                ];
+            }
+        }
+        (small, sw, sh)
+    } else {
+        (buf, mw, mh)
+    };
+    let small_radius = ((radius as usize) / factor).max(1);
+    // Three separable passes approximate a gaussian.
+    for _ in 0..3 {
+        work = box_blur_axis(&work, ww, wh, small_radius, true);
+        work = box_blur_axis(&work, ww, wh, small_radius, false);
+    }
+    // Write the region back (nearest-neighbour expand when downscaled;
+    // the blur already removed the detail nearest would alias).
+    for y in 0..height {
+        for x in 0..width {
+            let bx = ((x0 - mx0) as usize + x) / factor;
+            let by = ((y0 - my0) as usize + y) / factor;
+            let p = work[by.min(wh - 1) * ww + bx.min(ww - 1)];
+            canvas.set_pixel(
+                x0 + x as i32,
+                y0 + y as i32,
+                Color::rgba(p[0], p[1], p[2], p[3]),
+            );
+        }
+    }
+}
+
+/// One sliding-window box-blur pass along one axis: O(w*h) regardless of
+/// radius, edge-clamped. This replaces the old quadratic kernel (S7).
+fn box_blur_axis(
+    src: &[[u8; 4]],
+    width: usize,
+    height: usize,
+    radius: usize,
+    horizontal: bool,
+) -> Vec<[u8; 4]> {
+    let mut dst = vec![[0u8; 4]; width * height];
+    let window = (radius * 2 + 1) as u32;
+    let lines = if horizontal { height } else { width };
+    let length = if horizontal { width } else { height };
+    let at = |line: usize, pos: i32| -> [u8; 4] {
+        let pos = pos.clamp(0, length as i32 - 1) as usize;
+        if horizontal {
+            src[line * width + pos]
+        } else {
+            src[pos * width + line]
+        }
+    };
+    for line in 0..lines {
+        let mut sum = [0u32; 4];
+        for offset in -(radius as i32)..=(radius as i32) {
+            let p = at(line, offset);
+            for c in 0..4 {
+                sum[c] += p[c] as u32;
+            }
+        }
+        for pos in 0..length {
+            let avg = [
+                (sum[0] / window) as u8,
+                (sum[1] / window) as u8,
+                (sum[2] / window) as u8,
+                (sum[3] / window) as u8,
+            ];
+            if horizontal {
+                dst[line * width + pos] = avg;
+            } else {
+                dst[pos * width + line] = avg;
+            }
+            let leaving = at(line, pos as i32 - radius as i32);
+            let entering = at(line, pos as i32 + radius as i32 + 1);
+            for c in 0..4 {
+                sum[c] = sum[c] - leaving[c] as u32 + entering[c] as u32;
             }
         }
     }
+    dst
 }
 
 /// Pixelate a region into solid averaged blocks.
@@ -2033,7 +2179,7 @@ pub fn decide_save(
 }
 
 /// Default file name with a WIB (UTC+7, no DST) timestamp, e.g.
-/// `Screenshot_2026-12-24_10-37-00.png`. Pure: the UI passes Unix seconds.
+/// `LukeCapture_2026-12-24_10-37-00.png`. Pure: the UI passes Unix seconds.
 pub fn screenshot_filename_wib(unix_seconds: i64, extension: &str) -> String {
     let wib = unix_seconds + 7 * 3600;
     let days = wib.div_euclid(86_400);
@@ -2044,7 +2190,7 @@ pub fn screenshot_filename_wib(unix_seconds: i64, extension: &str) -> String {
         .trim_start_matches('.')
         .to_ascii_lowercase();
     format!(
-        "Screenshot_{year:04}-{month:02}-{day:02}_{:02}-{:02}-{:02}.{ext}",
+        "LukeCapture_{year:04}-{month:02}-{day:02}_{:02}-{:02}-{:02}.{ext}",
         secs / 3600,
         (secs % 3600) / 60,
         secs % 60,
@@ -2503,17 +2649,17 @@ mod tests {
         // 2026-12-24 10:37:00 WIB == 03:37:00 UTC.
         assert_eq!(
             screenshot_filename_wib(1_798_083_420, "png"),
-            "Screenshot_2026-12-24_10-37-00.png"
+            "LukeCapture_2026-12-24_10-37-00.png"
         );
         // Unix epoch is 07:00 WIB on 1970-01-01.
         assert_eq!(
             screenshot_filename_wib(0, ".jpg"),
-            "Screenshot_1970-01-01_07-00-00.jpg"
+            "LukeCapture_1970-01-01_07-00-00.jpg"
         );
         // Day rollover: 17:30 UTC is already tomorrow 00:30 WIB.
         assert_eq!(
             screenshot_filename_wib(1_798_083_420 + 14 * 3600, "webp"),
-            "Screenshot_2026-12-25_00-37-00.webp"
+            "LukeCapture_2026-12-25_00-37-00.webp"
         );
     }
 
@@ -2530,5 +2676,92 @@ mod tests {
         // Save As always asks, whatever the toggle.
         assert_eq!(decide_save(false, true, true), AskLocation);
         assert_eq!(decide_save(true, true, true), AskLocation);
+    }
+
+    #[test]
+    fn every_mutation_marks_dirty_including_delete_selected() {
+        // K2 regression: delete_selected used to leave the canvas stale.
+        let mut doc = EditorDocument::new(100, 80);
+        let start = doc.revision();
+        let id = doc.add_object(
+            Shape::Rectangle {
+                rect: RectF::new(1.0, 1.0, 10.0, 10.0),
+                filled: false,
+            },
+            Color::rgb(255, 0, 0),
+            3.0,
+        );
+        assert!(doc.revision() > start, "add_object harus mark_dirty");
+        let after_add = doc.revision();
+        assert!(doc.select(Some(id)));
+        assert!(doc.delete_selected());
+        assert!(
+            doc.revision() > after_add,
+            "delete_selected harus mark_dirty (K2)"
+        );
+        // Transform + property + history mutations all bump the revision.
+        let mut last = doc.revision();
+        doc.rotate_cw();
+        assert!(doc.revision() > last);
+        last = doc.revision();
+        doc.toggle_flip_horizontal();
+        assert!(doc.revision() > last);
+        last = doc.revision();
+        doc.set_padding(Padding::uniform(8, Color::WHITE));
+        assert!(doc.revision() > last);
+        last = doc.revision();
+        assert!(doc.undo());
+        assert!(doc.revision() > last, "undo harus mark_dirty");
+        last = doc.revision();
+        assert!(doc.redo());
+        assert!(doc.revision() > last, "redo harus mark_dirty");
+        // Live property edits too.
+        doc.add_object(
+            Shape::Line {
+                from: Point::new(0.0, 0.0),
+                to: Point::new(5.0, 5.0),
+            },
+            Color::BLACK,
+            2.0,
+        );
+        last = doc.revision();
+        assert!(doc.recolor_selected_live(Color::rgb(0, 0, 255)));
+        assert!(doc.revision() > last);
+        last = doc.revision();
+        assert!(doc.set_selected_thickness_live(6.0));
+        assert!(doc.revision() > last);
+        last = doc.revision();
+        assert!(doc.translate_selected_live(1.0, 1.0));
+        assert!(doc.revision() > last);
+    }
+
+    #[test]
+    fn separable_blur_large_radius_still_destroys_detail() {
+        // S7: big radius takes the downscale path; result must still be
+        // a smooth average, not the original checkerboard.
+        let mut doc = EditorDocument::new(64, 64);
+        doc.add_object(
+            Shape::Blur {
+                rect: RectF::new(0.0, 0.0, 64.0, 64.0),
+                radius: 32,
+            },
+            Color::BLACK,
+            1.0,
+        );
+        let mut rgba = Vec::new();
+        for y in 0..64 {
+            for x in 0..64 {
+                let v = if (x + y) % 2 == 0 { 0 } else { 255 };
+                rgba.extend_from_slice(&[v, v, v, 255]);
+            }
+        }
+        let base = ImageBuffer::new(64, 64, rgba).unwrap();
+        let out = doc.render(&base).unwrap();
+        let centre = (32 * 64 + 32) * 4;
+        let value = out.rgba[centre];
+        assert!(
+            (100..=155).contains(&value),
+            "blur besar harus rata-rata ~127, dapat {value}"
+        );
     }
 }

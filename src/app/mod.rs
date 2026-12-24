@@ -134,6 +134,17 @@ pub struct UiPrefs {
     pub last_save_dir: String,
     /// The "tetap aktif di system tray" toast is shown only once.
     pub hub_tray_toast_shown: bool,
+    /// RC6: X closes the whole app by default. Only when this is ON does
+    /// the lightweight Win32 `--tray` process stay alive for hotkeys.
+    /// Mirrored to config.toml `close_to_tray` (primary) like the other
+    /// prefs; ui-prefs.txt is the legacy fallback.
+    pub close_to_tray: bool,
+    /// RC6: screenshots are NOT written to disk by default; they go to
+    /// the clipboard / editor (from temp) until the user presses Simpan.
+    /// Mirrored to config.toml `auto_save_screenshots`.
+    pub auto_save_screenshot: bool,
+    /// RC6 UI language: "id" (default) or "en", mirrored to config.toml.
+    pub language: String,
 }
 
 impl Default for UiPrefs {
@@ -144,6 +155,9 @@ impl Default for UiPrefs {
             theme: "system".to_string(),
             last_save_dir: String::new(),
             hub_tray_toast_shown: false,
+            close_to_tray: false,
+            auto_save_screenshot: false,
+            language: "id".to_string(),
         }
     }
 }
@@ -164,6 +178,11 @@ impl UiPrefs {
                 }
                 "last_save_dir" => prefs.last_save_dir = value.to_string(),
                 "hub_tray_toast_shown" => prefs.hub_tray_toast_shown = value == "true",
+                "close_to_tray" => prefs.close_to_tray = value == "true",
+                "auto_save_screenshot" => prefs.auto_save_screenshot = value == "true",
+                "language" if matches!(value, "id" | "en") => {
+                    prefs.language = value.to_string();
+                }
                 _ => {}
             }
         }
@@ -179,6 +198,9 @@ impl UiPrefs {
             theme: config.theme.as_str().to_string(),
             last_save_dir: config.last_save_folder.clone(),
             hub_tray_toast_shown,
+            close_to_tray: config.close_to_tray,
+            auto_save_screenshot: config.auto_save_screenshots,
+            language: config.language.as_str().to_string(),
         }
     }
 
@@ -193,18 +215,265 @@ impl UiPrefs {
         if !self.last_save_dir.trim().is_empty() {
             config.last_save_folder = self.last_save_dir.clone();
         }
+        config.close_to_tray = self.close_to_tray;
+        config.auto_save_screenshots = self.auto_save_screenshot;
+        if let Some(language) = crate::config::Language::parse(&self.language) {
+            config.language = language;
+        }
     }
 
     pub fn serialize(&self) -> String {
         format!(
-            "ask_save_location={}\nauto_update_check={}\ntheme={}\nlast_save_dir={}\nhub_tray_toast_shown={}\n",
+            "ask_save_location={}\nauto_update_check={}\ntheme={}\nlast_save_dir={}\nhub_tray_toast_shown={}\nclose_to_tray={}\nauto_save_screenshot={}\nlanguage={}\n",
             self.ask_save_location,
             self.auto_update_check,
             self.theme,
             self.last_save_dir,
-            self.hub_tray_toast_shown
+            self.hub_tray_toast_shown,
+            self.close_to_tray,
+            self.auto_save_screenshot,
+            self.language
         )
     }
+}
+
+// ---------------------------------------------------------------------------
+// RC6 pure policy: close lifecycle, auto-save, Save-As filters, hotkey
+// parsing/conflicts, and the ID/EN string table for the main screens.
+// ---------------------------------------------------------------------------
+
+/// What pressing X on the Hub does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseAction {
+    /// Default: quit everything (Hub, tray, recording).
+    QuitAll,
+    /// Opt-in only: Hub closes, lightweight tray stays for hotkeys.
+    HideToTray,
+}
+
+pub fn close_action(close_to_tray: bool) -> CloseAction {
+    if close_to_tray {
+        CloseAction::HideToTray
+    } else {
+        CloseAction::QuitAll
+    }
+}
+
+/// Where a finished screenshot goes. With auto-save OFF (default) nothing
+/// is written to the output folder: the editor / Quick Action Bar works
+/// from a temp file and only Simpan writes a real file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptureFinish {
+    EditorFromTemp,
+    QuickActionFromTemp,
+    SavedThenEditor,
+    SavedThenQuickAction,
+}
+
+pub fn capture_finish(auto_save_screenshot: bool, open_editor: bool) -> CaptureFinish {
+    match (auto_save_screenshot, open_editor) {
+        (false, true) => CaptureFinish::EditorFromTemp,
+        (false, false) => CaptureFinish::QuickActionFromTemp,
+        (true, true) => CaptureFinish::SavedThenEditor,
+        (true, false) => CaptureFinish::SavedThenQuickAction,
+    }
+}
+
+/// Save-As "Save as type" choices for images: three separate, clear
+/// entries instead of one vague "Gambar" (RC6 section 5).
+pub const IMAGE_SAVE_FILTERS: &[(&str, &str)] = &[
+    ("Gambar PNG (*.png)", "*.png"),
+    ("Gambar JPEG (*.jpg;*.jpeg)", "*.jpg;*.jpeg"),
+    ("Gambar WebP (*.webp)", "*.webp"),
+];
+
+/// 1-based filter index for an extension, for the native dialog.
+pub fn image_filter_index(extension: &str) -> u32 {
+    match extension
+        .trim()
+        .trim_start_matches('.')
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "jpg" | "jpeg" => 2,
+        "webp" => 3,
+        _ => 1,
+    }
+}
+
+/// A parsed global hotkey such as `Ctrl+Shift+S`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedHotkey {
+    pub ctrl: bool,
+    pub shift: bool,
+    pub alt: bool,
+    pub win: bool,
+    /// Windows virtual-key code.
+    pub vk: u32,
+    /// Normalised label, e.g. `Ctrl+Shift+S`.
+    pub label: String,
+}
+
+/// Parses `Ctrl+Shift+S`, `Alt+F9`, `PrintScreen`, ... Returns `None` for
+/// anything unrecognised so Settings can reject it instead of silently
+/// registering nothing (T3). A bare letter/digit without a modifier is
+/// rejected: it would swallow normal typing system-wide.
+pub fn parse_hotkey(text: &str) -> Option<ParsedHotkey> {
+    let mut ctrl = false;
+    let mut shift = false;
+    let mut alt = false;
+    let mut win = false;
+    let mut key: Option<(u32, String)> = None;
+    for part in text.split('+') {
+        let part = part.trim();
+        if part.is_empty() {
+            return None;
+        }
+        match part.to_ascii_lowercase().as_str() {
+            "ctrl" | "control" => ctrl = true,
+            "shift" => shift = true,
+            "alt" => alt = true,
+            "win" | "windows" | "meta" | "super" => win = true,
+            _ => {
+                if key.is_some() {
+                    return None;
+                }
+                key = Some(parse_hotkey_key(part)?);
+            }
+        }
+    }
+    let (vk, key_label) = key?;
+    let is_print_screen = vk == 0x2C; // VK_SNAPSHOT
+    if !ctrl && !shift && !alt && !win && !is_print_screen {
+        return None;
+    }
+    let mut label = String::new();
+    if ctrl {
+        label.push_str("Ctrl+");
+    }
+    if alt {
+        label.push_str("Alt+");
+    }
+    if shift {
+        label.push_str("Shift+");
+    }
+    if win {
+        label.push_str("Win+");
+    }
+    label.push_str(&key_label);
+    Some(ParsedHotkey {
+        ctrl,
+        shift,
+        alt,
+        win,
+        vk,
+        label,
+    })
+}
+
+fn parse_hotkey_key(part: &str) -> Option<(u32, String)> {
+    let upper = part.to_ascii_uppercase();
+    if upper.len() == 1 {
+        let ch = upper.chars().next()?;
+        if ch.is_ascii_alphanumeric() {
+            return Some((ch as u32, upper));
+        }
+        return None;
+    }
+    if let Some(number) = upper.strip_prefix('F')
+        && let Ok(n) = number.parse::<u32>()
+        && (1..=24).contains(&n)
+    {
+        return Some((0x70 + n - 1, upper)); // VK_F1..
+    }
+    let (vk, label) = match upper.as_str() {
+        "PRINTSCREEN" | "PRINT SCREEN" | "PRTSC" | "SNAPSHOT" => (0x2C, "PrintScreen"),
+        "SPACE" => (0x20, "Space"),
+        "TAB" => (0x09, "Tab"),
+        "ESC" | "ESCAPE" => (0x1B, "Esc"),
+        "ENTER" | "RETURN" => (0x0D, "Enter"),
+        "HOME" => (0x24, "Home"),
+        "END" => (0x23, "End"),
+        "PAGEUP" | "PGUP" => (0x21, "PageUp"),
+        "PAGEDOWN" | "PGDN" => (0x22, "PageDown"),
+        "INSERT" | "INS" => (0x2D, "Insert"),
+        "DELETE" | "DEL" => (0x2E, "Delete"),
+        "LEFT" => (0x25, "Left"),
+        "UP" => (0x26, "Up"),
+        "RIGHT" => (0x27, "Right"),
+        "DOWN" => (0x28, "Down"),
+        _ => return None,
+    };
+    Some((vk, label.to_string()))
+}
+
+/// Human-readable problems for a set of named hotkeys: unparseable entries
+/// and duplicates (including the fixed Ctrl+Shift+Z zoom marker).
+/// Empty result = safe to save/register.
+pub fn hotkey_problems(named: &[(&str, &str)]) -> Vec<String> {
+    let mut problems = Vec::new();
+    let mut seen: Vec<(String, String)> =
+        vec![("Penanda zoom".to_string(), "Ctrl+Shift+Z".to_string())];
+    for (name, text) in named {
+        match parse_hotkey(text) {
+            None => problems.push(format!("{name}: \"{text}\" tidak dikenal")),
+            Some(parsed) => {
+                if let Some((other, _)) = seen.iter().find(|(_, label)| *label == parsed.label) {
+                    problems.push(format!("{name} ({}) bentrok dengan {other}", parsed.label));
+                } else {
+                    seen.push((name.to_string(), parsed.label));
+                }
+            }
+        }
+    }
+    problems
+}
+
+/// ID/EN lookup for the main screens. Single source of truth is
+/// `config::translate` (exhaustive `TextKey` table); this maps the
+/// stable string keys used by the egui screens onto it, so the two
+/// tables can never drift apart again. Unknown keys return the key
+/// itself so a missing translation is visible instead of blank.
+pub fn text<'a>(language: &str, key: &'a str) -> &'a str {
+    use crate::config::TextKey::*;
+    let text_key = match key {
+        "tagline" => Tagline,
+        "capture_area" => CaptureArea,
+        "fullscreen" => Fullscreen,
+        "record_screen" => RecordScreen,
+        "open_editor" => OpenEditor,
+        "pin" => Pin,
+        "output_folder" => OutputFolder,
+        "settings" => Settings,
+        "check_update" => CheckUpdate,
+        "checking_update" => CheckingUpdate,
+        "quit" => Quit,
+        "back" => Back,
+        "main_menu" => MainMenu,
+        "close_quits" => FooterCloseQuits,
+        "close_to_tray_note" => FooterCloseToTray,
+        "start_record" => StartRecording,
+        "record_area" => RecordArea,
+        "area" => Area,
+        "window" => Window,
+        "quality_preset" => QualityPreset,
+        "audio" => Audio,
+        "microphone" => Microphone,
+        "system_audio" => SystemAudio,
+        "countdown" => Countdown,
+        "storage" => Storage,
+        "ask_location" => AskLocation,
+        "auto_save" => AutoSaveShort,
+        "save_settings" => SaveSettings,
+        "language" => LanguageLabel,
+        "copy" => Copy,
+        "save" => Save,
+        "save_as" => SaveAs,
+        "version" => VersionLabel,
+        _ => return key,
+    };
+    let language = crate::config::Language::parse(language).unwrap_or_default();
+    crate::config::translate(language, text_key)
 }
 
 #[cfg(test)]
@@ -330,11 +599,132 @@ mod tests {
             theme: "light".to_string(),
             last_save_dir: String::new(),
             hub_tray_toast_shown: false,
+            ..UiPrefs::default()
         };
         edited.apply_to_config(&mut config);
         assert!(config.always_ask_save_location);
         assert!(config.check_updates_auto);
         assert_eq!(config.theme, crate::config::ThemeMode::Light);
         assert_eq!(config.last_save_folder, "D:/Hasil");
+    }
+
+    #[test]
+    fn rc6_defaults_close_total_no_auto_save_indonesian() {
+        let prefs = UiPrefs::default();
+        assert!(!prefs.close_to_tray, "default X = keluar total");
+        assert!(!prefs.auto_save_screenshot, "default tanpa auto-save");
+        assert_eq!(prefs.language, "id");
+        assert_eq!(close_action(prefs.close_to_tray), CloseAction::QuitAll);
+        assert_eq!(close_action(true), CloseAction::HideToTray);
+        // Round-trip through ui-prefs.txt format.
+        let parsed = UiPrefs::parse(&prefs.serialize());
+        assert_eq!(parsed, prefs);
+        let changed =
+            UiPrefs::parse("close_to_tray=true\nauto_save_screenshot=true\nlanguage=en\n");
+        assert!(changed.close_to_tray && changed.auto_save_screenshot);
+        assert_eq!(changed.language, "en");
+        // Garbage language falls back to Indonesian, never blank UI.
+        assert_eq!(UiPrefs::parse("language=xx\n").language, "id");
+    }
+
+    #[test]
+    fn capture_finish_without_auto_save_never_writes_output() {
+        assert_eq!(capture_finish(false, true), CaptureFinish::EditorFromTemp);
+        assert_eq!(
+            capture_finish(false, false),
+            CaptureFinish::QuickActionFromTemp
+        );
+        assert_eq!(capture_finish(true, true), CaptureFinish::SavedThenEditor);
+        assert_eq!(
+            capture_finish(true, false),
+            CaptureFinish::SavedThenQuickAction
+        );
+    }
+
+    #[test]
+    fn save_as_filters_are_three_separate_choices() {
+        assert_eq!(IMAGE_SAVE_FILTERS.len(), 3);
+        assert_eq!(IMAGE_SAVE_FILTERS[0].0, "Gambar PNG (*.png)");
+        assert_eq!(IMAGE_SAVE_FILTERS[1].0, "Gambar JPEG (*.jpg;*.jpeg)");
+        assert_eq!(IMAGE_SAVE_FILTERS[2].0, "Gambar WebP (*.webp)");
+        assert_eq!(image_filter_index("png"), 1);
+        assert_eq!(image_filter_index(".jpg"), 2);
+        assert_eq!(image_filter_index("jpeg"), 2);
+        assert_eq!(image_filter_index("webp"), 3);
+    }
+
+    #[test]
+    fn hotkey_parser_and_conflict_detection() {
+        let parsed = parse_hotkey("Ctrl+Shift+S").unwrap();
+        assert!(parsed.ctrl && parsed.shift && !parsed.alt);
+        assert_eq!(parsed.vk, 'S' as u32);
+        assert_eq!(parsed.label, "Ctrl+Shift+S");
+        assert_eq!(parse_hotkey("alt+f9").unwrap().label, "Alt+F9");
+        assert_eq!(parse_hotkey("PrintScreen").unwrap().vk, 0x2C);
+        // Bare typing keys and junk are rejected.
+        assert!(parse_hotkey("S").is_none());
+        assert!(parse_hotkey("Ctrl+").is_none());
+        assert!(parse_hotkey("Ctrl+Banana").is_none());
+        assert!(parse_hotkey("Ctrl+S+F").is_none());
+        let ok = hotkey_problems(&[
+            ("Area", "Ctrl+Shift+S"),
+            ("Layar penuh", "Ctrl+Shift+F"),
+            ("Rekam", "Ctrl+Shift+R"),
+        ]);
+        assert!(ok.is_empty(), "{ok:?}");
+        let dup = hotkey_problems(&[("Area", "Ctrl+Shift+S"), ("Rekam", "shift+ctrl+s")]);
+        assert_eq!(dup.len(), 1);
+        let zoom = hotkey_problems(&[("Area", "Ctrl+Shift+Z")]);
+        assert_eq!(zoom.len(), 1, "bentrok penanda zoom harus terdeteksi");
+        let junk = hotkey_problems(&[("Area", "Ctrl+Banana")]);
+        assert_eq!(junk.len(), 1);
+    }
+
+    #[test]
+    fn id_en_table_is_complete() {
+        // Every string key the screens use resolves in both languages
+        // through the single config::translate table.
+        for key in [
+            "tagline",
+            "capture_area",
+            "fullscreen",
+            "record_screen",
+            "open_editor",
+            "pin",
+            "output_folder",
+            "settings",
+            "check_update",
+            "checking_update",
+            "quit",
+            "back",
+            "main_menu",
+            "close_quits",
+            "close_to_tray_note",
+            "start_record",
+            "record_area",
+            "area",
+            "window",
+            "quality_preset",
+            "audio",
+            "microphone",
+            "system_audio",
+            "countdown",
+            "storage",
+            "ask_location",
+            "auto_save",
+            "save_settings",
+            "language",
+            "copy",
+            "save",
+            "save_as",
+            "version",
+        ] {
+            assert_ne!(text("id", key), key, "ID belum diterjemahkan: {key}");
+            assert_ne!(text("en", key), key, "EN belum diterjemahkan: {key}");
+            assert!(!text("id", key).trim().is_empty());
+            assert!(!text("en", key).trim().is_empty());
+        }
+        assert_eq!(text("en", "capture_area"), "Capture Area");
+        assert_eq!(text("id", "kunci-asing"), "kunci-asing");
     }
 }
