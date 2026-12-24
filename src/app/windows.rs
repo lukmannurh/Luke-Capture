@@ -623,6 +623,9 @@ struct HubApp {
     system_dark: Option<bool>,
     applied_dark: Option<bool>,
     record_area_mode: String,
+    /// Profil adaptif perangkat, dideteksi sekali saat startup Hub
+    /// (RC7 Tahap 2): rekomendasi preset/FPS, bukan kunci paksa.
+    profile: crate::device_profile::DeviceProfile,
     record_window_index: usize,
     record_windows: Vec<WindowInfo>,
     ask_save_record: bool,
@@ -937,6 +940,109 @@ fn secondary_button(
         eframe::egui::vec2(ui.available_width(), 40.0),
         0,
     )
+}
+
+/// Baris slider volume Pre-Record (RC7 Tahap 2): tombol -/+ aktif
+/// (langkah 5%), slider draggable 0-150% (boost di atas 100%),
+/// angka % live, dan toggle mute. Nilai yang sama persis dipakai
+/// sebagai gain PCM WASAPI sebelum encoder.
+fn volume_slider_row(
+    ui: &mut eframe::egui::Ui,
+    dark: bool,
+    label: &str,
+    percent: &mut u32,
+    muted: &mut bool,
+) {
+    let colors = palette(dark);
+    *percent = crate::audio::clamp_volume_percent(*percent);
+    ui.horizontal(|ui| {
+        if hub_button(
+            ui,
+            dark,
+            "-",
+            &format!("Kurangi volume {label} 5%"),
+            eframe::egui::vec2(36.0, 32.0),
+            0,
+        )
+        .clicked()
+        {
+            *percent = crate::audio::step_volume_percent(*percent, false);
+        }
+        let slider_width = (ui.available_width() - 190.0).max(90.0);
+        ui.add_sized(
+            eframe::egui::vec2(slider_width, 32.0),
+            eframe::egui::Slider::new(percent, 0..=crate::audio::MAX_VOLUME_PERCENT)
+                .show_value(false)
+                .step_by(5.0),
+        )
+        .on_hover_cursor(eframe::egui::CursorIcon::PointingHand)
+        .on_hover_text(format!("Volume {label}: seret 0-100%, boost sampai 150%"));
+        if hub_button(
+            ui,
+            dark,
+            "+",
+            &format!("Tambah volume {label} 5%"),
+            eframe::egui::vec2(36.0, 32.0),
+            0,
+        )
+        .clicked()
+        {
+            *percent = crate::audio::step_volume_percent(*percent, true);
+        }
+        ui.add_sized(
+            eframe::egui::vec2(52.0, 32.0),
+            eframe::egui::Label::new(
+                eframe::egui::RichText::new(format!("{percent}%"))
+                    .size(14.0)
+                    .strong()
+                    .color(if *muted || *percent == 0 {
+                        colors.red
+                    } else {
+                        colors.text
+                    }),
+            ),
+        );
+        let mute_label = if *muted { "Mute: AKTIF" } else { "Mute" };
+        if hub_button(
+            ui,
+            dark,
+            mute_label,
+            &format!("Bisukan {label} tanpa mengubah nilai slider"),
+            eframe::egui::vec2(96.0, 32.0),
+            if *muted { 2 } else { 0 },
+        )
+        .clicked()
+        {
+            *muted = !*muted;
+        }
+    });
+}
+
+/// Baris ringkas profil perangkat + tombol reset rekomendasi.
+/// Mengembalikan true bila tombol reset diklik.
+fn device_profile_row(
+    ui: &mut eframe::egui::Ui,
+    dark: bool,
+    profile: &crate::device_profile::DeviceProfile,
+) -> bool {
+    let colors = palette(dark);
+    ui.label(
+        eframe::egui::RichText::new(profile.summary_line())
+            .size(12.0)
+            .color(colors.secondary),
+    )
+    .on_hover_text(
+        "Rekomendasi dari spek perangkat ini (layar, CPU, RAM, encoder). Bukan kunci: preset dan FPS tetap bebas dipilih.",
+    );
+    hub_button(
+        ui,
+        dark,
+        "Reset ke Rekomendasi Perangkat",
+        "Terapkan preset + FPS rekomendasi perangkat ini",
+        eframe::egui::vec2(280.0, 36.0),
+        0,
+    )
+    .clicked()
 }
 
 impl HubApp {
@@ -1297,16 +1403,30 @@ impl HubApp {
                     .on_hover_cursor(eframe::egui::CursorIcon::PointingHand)
                     .on_hover_text(tooltip);
             }
-            // RC7 1.4: fps sudah di-clamp 24/30/60 saat config load;
-            // UI menawarkan ketiganya (60 tidak lagi dipaksa ke 30).
-            self.config.recording.fps = crate::config::clamp_fps(self.config.recording.fps);
+            // RC7 Tahap 2: pilihan FPS mengikuti profil perangkat
+            // (rendah 24|30|60; layar refresh tinggi sampai 90/120).
+            // Nilai config di-snap ke pilihan perangkat ini, tetapi
+            // pengguna tetap bebas memilih 60 di laptop lama.
+            self.config.recording.fps = self.profile.effective_fps(self.config.recording.fps);
             ui.horizontal(|ui| {
                 ui.label("FPS");
-                for fps in crate::config::ALLOWED_FPS {
+                for fps in self.profile.fps_options.clone() {
                     ui.radio_value(&mut self.config.recording.fps, fps, format!("{fps}"))
                         .on_hover_cursor(eframe::egui::CursorIcon::PointingHand);
                 }
             });
+            if crate::device_profile::frame_drop_note_needed(
+                self.profile.class,
+                self.config.recording.fps,
+            ) {
+                ui.label(
+                    eframe::egui::RichText::new(
+                        "60 FPS di perangkat ini bisa drop frame; 30 FPS lebih mulus.",
+                    )
+                    .size(12.0)
+                    .color(colors.secondary),
+                );
+            }
             if self.config.recording.preset == "tajam" {
                 ui.label(
                     eframe::egui::RichText::new(
@@ -1339,6 +1459,13 @@ impl HubApp {
                     .desired_height(10.0),
             )
             .on_hover_text("Level mikrofon saat ini");
+            volume_slider_row(
+                ui,
+                dark,
+                "mikrofon",
+                &mut self.config.recording.microphone_volume_percent,
+                &mut self.config.recording.microphone_muted,
+            );
             ui.horizontal(|ui| {
                 ui.checkbox(
                     &mut self.config.recording.system_audio,
@@ -1354,6 +1481,13 @@ impl HubApp {
                     .desired_height(10.0),
             )
             .on_hover_text("Level suara sistem saat ini");
+            volume_slider_row(
+                ui,
+                dark,
+                "suara sistem",
+                &mut self.config.recording.system_volume_percent,
+                &mut self.config.recording.system_muted,
+            );
             ui.add_space(4.0);
             ui.label(
                 eframe::egui::RichText::new(ui_text(&lang, "countdown"))
@@ -1400,6 +1534,12 @@ impl HubApp {
                     .color(colors.secondary),
             );
         });
+        ui.add_space(4.0);
+        let profile = self.profile.clone();
+        if device_profile_row(ui, dark, &profile) {
+            profile.apply_recommendation(&mut self.config.recording);
+            self.status = format!("Diterapkan: {}", profile.summary_line());
+        }
         if !self.status.is_empty() {
             ui.label(
                 eframe::egui::RichText::new(&self.status)
@@ -1469,6 +1609,15 @@ impl HubApp {
                     "Selalu tanya lokasi penyimpanan setiap kali menyimpan",
                 )
                 .on_hover_cursor(eframe::egui::CursorIcon::PointingHand);
+                // RC7 Tahap 2: profil adaptif perangkat di Pengaturan.
+                let profile = self.profile.clone();
+                if device_profile_row(ui, dark, &profile) {
+                    profile.apply_recommendation(&mut self.config.recording);
+                    self.status = format!(
+                        "Preset/FPS rekomendasi diterapkan ({}). Tekan Simpan Pengaturan untuk menyimpan.",
+                        profile.summary_line()
+                    );
+                }
                 ui.checkbox(&mut self.config.open_editor_after_capture, "Buka editor setelah capture")
                     .on_hover_cursor(eframe::egui::CursorIcon::PointingHand)
                     .on_hover_text("OFF: Quick Action Bar (Salin | Simpan | Edit | Sematkan | Menu Utama)");
@@ -1619,7 +1768,7 @@ impl eframe::App for HubApp {
             self.applied_view = Some(self.view);
             let size = match self.view {
                 HubView::Main => [520.0, 360.0],
-                HubView::Record => [760.0, 480.0],
+                HubView::Record => [760.0, 580.0],
                 HubView::Settings => [640.0, 600.0],
             };
             ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(
@@ -1845,6 +1994,11 @@ fn run_hub(initial_view: HubView) -> Result<(), String> {
     // saat startup Hub (tanpa dialog; parsial berisi tetap untuk
     // pemulihan saat rekaman berikutnya dimulai).
     let _ = crate::encode::remove_empty_partial_files(&config.resolved_output_directory());
+    // RC7 Tahap 2: folder temp Review juga disapu 0 byte saat
+    // startup; rekaman review berisi tidak disentuh.
+    let _ = crate::encode::remove_empty_review_files(&crate::paths::review_temp_dir());
+    // Deteksi profil perangkat sekali saat startup (tanpa jaringan).
+    let profile = crate::device_profile::DeviceProfile::detect().clone();
     let prefs = load_ui_prefs();
     // Merged prefs (config primary, legacy fallback) become the config
     // values the Hub shows and the auto-update toggle obeys.
@@ -1871,7 +2025,7 @@ fn run_hub(initial_view: HubView) -> Result<(), String> {
     }
     let initial_size = match initial_view {
         HubView::Main => [520.0, 360.0],
-        HubView::Record => [760.0, 480.0],
+        HubView::Record => [760.0, 580.0],
         HubView::Settings => [640.0, 600.0],
     };
     let options = eframe::NativeOptions {
@@ -1899,6 +2053,7 @@ fn run_hub(initial_view: HubView) -> Result<(), String> {
                 system_dark: None,
                 applied_dark: None,
                 record_area_mode: "fullscreen".to_string(),
+                profile,
                 record_window_index: 0,
                 record_windows: list_windows().unwrap_or_default(),
                 ask_save_record,
@@ -2784,6 +2939,36 @@ pub fn copy_image_to_clipboard(image: &ImageBuffer) -> Result<(), String> {
         if result.is_err() {
             let _ = GlobalFree(Some(memory));
             return Err("Screenshot gagal disalin ke clipboard.".to_string());
+        }
+    }
+    Ok(())
+}
+
+/// Salin teks ke clipboard sebagai CF_UNICODETEXT (13), mis. path
+/// rekaman dari layar Review. Kegagalan dilaporkan, tidak diam-diam.
+pub fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
+    const CF_UNICODETEXT: u32 = 13;
+    let wide: Vec<u16> = text.encode_utf16().chain([0]).collect();
+    unsafe {
+        let memory = GlobalAlloc(GMEM_MOVEABLE, wide.len() * 2)
+            .map_err(|error| format!("Memori clipboard gagal dialokasikan: {error}"))?;
+        let pointer = GlobalLock(memory) as *mut u16;
+        if pointer.is_null() {
+            let _ = GlobalFree(Some(memory));
+            return Err("Memori clipboard gagal dikunci.".to_string());
+        }
+        std::ptr::copy_nonoverlapping(wide.as_ptr(), pointer, wide.len());
+        let _ = GlobalUnlock(memory);
+        if OpenClipboard(None).is_err() {
+            let _ = GlobalFree(Some(memory));
+            return Err("Clipboard sedang dipakai aplikasi lain.".to_string());
+        }
+        let _ = EmptyClipboard();
+        let result = SetClipboardData(CF_UNICODETEXT, Some(HANDLE(memory.0)));
+        let _ = CloseClipboard();
+        if result.is_err() {
+            let _ = GlobalFree(Some(memory));
+            return Err("Teks gagal disalin ke clipboard.".to_string());
         }
     }
     Ok(())

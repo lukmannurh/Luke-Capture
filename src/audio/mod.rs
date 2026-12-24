@@ -67,6 +67,16 @@ impl SourceSettings {
         }
     }
 
+    /// Dari slider volume Pre-Record: 0-100% normal, boost sampai
+    /// 150% (RC7 Tahap 2). Mute memaksa gain efektif 0 tanpa
+    /// menghapus nilai slider pengguna.
+    pub fn from_volume_percent(percent: u32, muted: bool) -> Self {
+        Self {
+            gain: volume_percent_to_gain(percent),
+            muted,
+        }
+    }
+
     pub fn effective_gain(self) -> f32 {
         if self.muted {
             0.0
@@ -79,6 +89,30 @@ impl SourceSettings {
 impl Default for SourceSettings {
     fn default() -> Self {
         Self::UNITY
+    }
+}
+
+/// Batas slider volume Pre-Record: 0% (senyap) sampai boost 150%.
+pub const MAX_VOLUME_PERCENT: u32 = 150;
+/// Langkah tombol -/+ slider volume.
+pub const VOLUME_STEP_PERCENT: u32 = 5;
+
+pub fn clamp_volume_percent(percent: u32) -> u32 {
+    percent.min(MAX_VOLUME_PERCENT)
+}
+
+/// Persen slider -> gain linear PCM: 0% = 0,0; 100% = 1,0; 150% = 1,5.
+pub fn volume_percent_to_gain(percent: u32) -> f32 {
+    clamp_volume_percent(percent) as f32 / 100.0
+}
+
+/// Tombol -/+ slider: langkah tetap, berhenti tepat di 0%/150%.
+pub fn step_volume_percent(percent: u32, up: bool) -> u32 {
+    let percent = clamp_volume_percent(percent);
+    if up {
+        clamp_volume_percent(percent.saturating_add(VOLUME_STEP_PERCENT))
+    } else {
+        percent.saturating_sub(VOLUME_STEP_PERCENT)
     }
 }
 
@@ -470,6 +504,50 @@ mod tests {
             mix_system_and_microphone(None, None, Default::default(), Default::default()),
             Vec::<f32>::new()
         );
+    }
+
+    #[test]
+    fn volume_percent_gain_0_sampai_150_dan_mute() {
+        // RC7 Tahap 2: gain slider benar-benar diterapkan ke PCM
+        // sebelum encoder (mix_system_and_microphone).
+        assert_eq!(volume_percent_to_gain(0), 0.0);
+        assert_eq!(volume_percent_to_gain(50), 0.5);
+        assert_eq!(volume_percent_to_gain(100), 1.0);
+        assert_eq!(volume_percent_to_gain(150), 1.5);
+        assert_eq!(volume_percent_to_gain(999), 1.5, "boost dibatasi 150%");
+        assert_eq!(clamp_volume_percent(151), 150);
+
+        let half = mix_system_and_microphone(
+            Some(&[0.4, -0.4]),
+            None,
+            SourceSettings::from_volume_percent(50, false),
+            SourceSettings::UNITY,
+        );
+        assert_eq!(half, vec![0.2, -0.2]);
+        let boosted = mix_system_and_microphone(
+            None,
+            Some(&[0.4, -0.4]),
+            SourceSettings::UNITY,
+            SourceSettings::from_volume_percent(150, false),
+        );
+        assert_eq!(boosted, vec![0.6, -0.6]);
+        // Boost tidak pernah melewati full-scale (clamp sample).
+        let clipped = apply_gain(&[0.9], SourceSettings::from_volume_percent(150, false));
+        assert_eq!(clipped, vec![1.0]);
+        // Mute menang atas slider berapa pun; 0% juga senyap.
+        let muted = mix_system_and_microphone(
+            Some(&[0.5, 0.5]),
+            Some(&[0.5, 0.5]),
+            SourceSettings::from_volume_percent(150, true),
+            SourceSettings::from_volume_percent(0, false),
+        );
+        assert_eq!(muted, vec![0.0, 0.0]);
+        // Tombol -/+ langkah 5%, berhenti di batas.
+        assert_eq!(step_volume_percent(100, true), 105);
+        assert_eq!(step_volume_percent(100, false), 95);
+        assert_eq!(step_volume_percent(150, true), 150);
+        assert_eq!(step_volume_percent(0, false), 0);
+        assert_eq!(step_volume_percent(3, false), 0);
     }
 
     #[test]

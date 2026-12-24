@@ -149,6 +149,12 @@ pub struct RecordingConfig {
     pub system_audio: bool,
     pub microphone: bool,
     pub countdown_seconds: u32,
+    /// Volume mikrofon Pre-Record 0-150% (100 = normal, >100 boost).
+    pub microphone_volume_percent: u32,
+    /// Volume suara sistem Pre-Record 0-150%.
+    pub system_volume_percent: u32,
+    pub microphone_muted: bool,
+    pub system_muted: bool,
 }
 
 impl Default for Config {
@@ -198,16 +204,22 @@ impl Default for RecordingConfig {
             system_audio: true,
             microphone: false,
             countdown_seconds: 0,
+            microphone_volume_percent: 100,
+            system_volume_percent: 100,
+            microphone_muted: false,
+            system_muted: false,
         }
     }
 }
 
-/// FPS rekaman yang diizinkan (RC7 Tahap 1, audit 1.4). Profil
-/// adaptif perangkat (Tahap 2) boleh merekomendasikan salah satunya,
-/// tetapi nilai di luar daftar ini tidak pernah dipakai apa adanya.
-pub const ALLOWED_FPS: [u32; 3] = [24, 30, 60];
+/// FPS rekaman yang diizinkan (RC7 Tahap 1 audit 1.4; 90/120
+/// ditambah Tahap 2 untuk layar refresh tinggi). Profil adaptif
+/// perangkat menyaring daftar ini per layar (mis. laptop 60 Hz
+/// hanya ditawari 24|30|60); nilai di luar daftar tidak pernah
+/// dipakai apa adanya.
+pub const ALLOWED_FPS: [u32; 5] = [24, 30, 60, 90, 120];
 
-/// Clamp/snap FPS ke nilai terizinkan terdekat: 999 -> 60, 0 -> 24,
+/// Clamp/snap FPS ke nilai terizinkan terdekat: 999 -> 120, 0 -> 24,
 /// nilai sah tidak berubah. Seri (mis. 45) memilih yang lebih rendah
 /// agar beban CPU/iGPU lama tidak naik tanpa diminta.
 pub fn clamp_fps(fps: u32) -> u32 {
@@ -257,6 +269,10 @@ const KNOWN_RECORDING_KEYS: &[&str] = &[
     "system_audio",
     "microphone",
     "countdown_seconds",
+    "microphone_volume_percent",
+    "system_volume_percent",
+    "microphone_muted",
+    "system_muted",
 ];
 
 /// Daftar kunci asing dalam teks config.toml (mis. `kunci_asing`,
@@ -441,20 +457,25 @@ impl Config {
     /// Parse TOML text already read by the caller (preference merging
     /// checks key presence on the same snapshot it parses).
     ///
-    /// RC7 1.4: `recording.fps` langsung di-clamp ke 24/30/60 saat
-    /// load (fps = 999 tidak lagi lolos sampai halaman Pengaturan
-    /// dibuka), dan kunci asing diperingatkan di log, bukan dibuang
-    /// diam-diam. Keduanya non-blocking: config tetap dimuat.
+    /// RC7 1.4: `recording.fps` langsung di-clamp ke nilai terizinkan
+    /// saat load (fps = 999 tidak lagi lolos sampai halaman
+    /// Pengaturan dibuka), dan kunci asing diperingatkan di log,
+    /// bukan dibuang diam-diam. Keduanya non-blocking: config tetap
+    /// dimuat. Volume audio di-clamp 0-150% dengan cara yang sama.
     pub fn parse(text: &str) -> Result<Self, ConfigError> {
         let mut config: Self = toml::from_str(text)?;
         let clamped = clamp_fps(config.recording.fps);
         if clamped != config.recording.fps {
             crate::logging::log(&format!(
-                "config: recording.fps={} di luar nilai terizinkan 24/30/60, di-clamp ke {clamped}",
+                "config: recording.fps={} di luar nilai terizinkan 24/30/60/90/120, di-clamp ke {clamped}",
                 config.recording.fps
             ));
             config.recording.fps = clamped;
         }
+        config.recording.microphone_volume_percent =
+            crate::audio::clamp_volume_percent(config.recording.microphone_volume_percent);
+        config.recording.system_volume_percent =
+            crate::audio::clamp_volume_percent(config.recording.system_volume_percent);
         if let Some(warning) = unknown_keys_warning(text) {
             crate::logging::log(&warning);
         }
@@ -510,6 +531,10 @@ impl Config {
         // dari jalur save mana pun.
         let mut clamped = self.clone();
         clamped.recording.fps = clamp_fps(clamped.recording.fps);
+        clamped.recording.microphone_volume_percent =
+            crate::audio::clamp_volume_percent(clamped.recording.microphone_volume_percent);
+        clamped.recording.system_volume_percent =
+            crate::audio::clamp_volume_percent(clamped.recording.system_volume_percent);
         let text = toml::to_string_pretty(&clamped)?;
         let temp = path.with_extension("toml.tmp");
         fs::write(&temp, text)?;
@@ -1525,7 +1550,10 @@ mod tests {
     fn fps_clamped_to_allowed_values_on_load_and_save() {
         // RC7 1.4: fps = 999 di-clamp langsung saat load, bukan
         // menunggu halaman Pengaturan dibuka.
-        assert_eq!(clamp_fps(999), 60);
+        assert_eq!(clamp_fps(999), 120);
+        assert_eq!(clamp_fps(90), 90);
+        assert_eq!(clamp_fps(120), 120);
+        assert_eq!(clamp_fps(75), 60, "seri 60/90 memilih beban lebih rendah");
         assert_eq!(clamp_fps(0), 24);
         assert_eq!(clamp_fps(1), 24);
         assert_eq!(clamp_fps(24), 24);
@@ -1534,7 +1562,7 @@ mod tests {
         assert_eq!(clamp_fps(45), 30, "seri memilih beban lebih rendah");
         assert_eq!(clamp_fps(59), 60);
         let parsed = Config::parse("[recording]\nfps = 999\n").unwrap();
-        assert_eq!(parsed.recording.fps, 60);
+        assert_eq!(parsed.recording.fps, 120);
         let parsed = Config::parse("[recording]\nfps = 24\n").unwrap();
         assert_eq!(parsed.recording.fps, 24);
         // Jalur save pun tidak menulis fps tidak sah ke disk.
@@ -1543,9 +1571,34 @@ mod tests {
         config.recording.fps = 999;
         config.save(&path).unwrap();
         let text = fs::read_to_string(&path).unwrap();
-        assert!(text.contains("fps = 60"), "{text}");
-        assert_eq!(Config::load(&path).unwrap().recording.fps, 60);
+        assert!(text.contains("fps = 120"), "{text}");
+        assert_eq!(Config::load(&path).unwrap().recording.fps, 120);
         let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn volume_percent_clamped_and_old_config_defaults_100() {
+        // Config lama tanpa field volume: default 100%, tidak mute.
+        let parsed = Config::parse("[recording]\nfps = 30\n").unwrap();
+        assert_eq!(parsed.recording.microphone_volume_percent, 100);
+        assert_eq!(parsed.recording.system_volume_percent, 100);
+        assert!(!parsed.recording.microphone_muted);
+        assert!(!parsed.recording.system_muted);
+        // Di luar 0-150% di-clamp saat load.
+        let parsed = Config::parse(
+            "[recording]\nmicrophone_volume_percent = 999\nsystem_volume_percent = 150\nmicrophone_muted = true\n",
+        )
+        .unwrap();
+        assert_eq!(parsed.recording.microphone_volume_percent, 150);
+        assert_eq!(parsed.recording.system_volume_percent, 150);
+        assert!(parsed.recording.microphone_muted);
+        // Kunci volume dikenal, bukan kunci asing.
+        assert!(
+            unknown_keys_warning(
+                "[recording]\nmicrophone_volume_percent = 80\nsystem_muted = true\n"
+            )
+            .is_none()
+        );
     }
 
     #[test]

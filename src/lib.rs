@@ -2,6 +2,7 @@ pub mod app;
 pub mod audio;
 pub mod capture;
 pub mod config;
+pub mod device_profile;
 pub mod editor_image;
 pub mod editor_video;
 pub mod encode;

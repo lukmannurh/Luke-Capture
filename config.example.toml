@@ -45,3 +45,8 @@ fps = 30
 system_audio = true
 microphone = false
 countdown_seconds = 0
+# Volume Pre-Record 0-150% (100 normal, di atas 100 boost) + mute.
+microphone_volume_percent = 100
+system_volume_percent = 100
+microphone_muted = false
+system_muted = false

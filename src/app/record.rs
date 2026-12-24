@@ -1,8 +1,8 @@
 use super::windows::{
-    action_dialog, append_zoom_marker, capture_gdi_cursor, clear_zoom_markers, dpi_scale,
-    last_save_dir_or, list_monitors, load_ui_prefs, move_file_with_fallback, read_zoom_markers,
-    run_countdown, save_as_dialog, scaled, segoe_font, spawn_mode, spawn_mode_args_list, toast,
-    unix_ms_now, virtual_screen_rect,
+    action_dialog, append_zoom_marker, capture_gdi_cursor, clear_zoom_markers,
+    copy_text_to_clipboard, dpi_scale, last_save_dir_or, list_monitors, load_ui_prefs,
+    move_file_with_fallback, read_zoom_markers, run_countdown, save_as_dialog, scaled, segoe_font,
+    spawn_mode, spawn_mode_args_list, toast, unix_ms_now, virtual_screen_rect,
 };
 use crate::audio::windows::WasapiCapture;
 use crate::audio::{SourceSettings, f32_slice_to_i16, mix_system_and_microphone};
@@ -12,8 +12,8 @@ use crate::config::{Config, default_config_path};
 use crate::encode::windows::{Mp4Writer, validate_mp4};
 use crate::encode::{
     DropCounterGate, Mp4FinalizeReport, Mp4ValidationError, Nv12FrameCache, PartialFileAction,
-    classify_partial_file, drop_badge_visible, format_record_timer, remove_file_if_empty,
-    scale_bgra_nearest_into,
+    classify_partial_file, drop_badge_visible, format_record_timer, remove_empty_review_files,
+    remove_file_if_empty, scale_bgra_nearest_into,
 };
 use crate::geometry::Rect;
 use std::path::{Path, PathBuf};
@@ -176,11 +176,28 @@ fn run_record_inner(args: &[String]) -> Result<(), String> {
         None => virtual_screen_rect()?,
     };
     let preset = RecordingPreset::parse(&config.recording.preset).unwrap_or(RecordingPreset::Hemat);
-    let resolved = preset.resolve(rect.width, rect.height, Some(config.recording.fps));
+    // RC7 Tahap 2: FPS efektif disaring profil perangkat (layar
+    // 60 Hz tidak merekam 120 FPS; laptop lama tetap boleh 60).
+    let profile = crate::device_profile::DeviceProfile::detect();
+    let effective_fps = profile.effective_fps(config.recording.fps);
+    if effective_fps != config.recording.fps {
+        crate::logging::log(&format!(
+            "record: fps config {} di-snap ke {effective_fps} untuk perangkat ini ({})",
+            config.recording.fps,
+            profile.summary_line()
+        ));
+    }
+    let resolved = preset.resolve(rect.width, rect.height, Some(effective_fps));
     let output_dir = config.resolved_output_directory();
     std::fs::create_dir_all(&output_dir).map_err(|error| error.to_string())?;
+    // RC7 Tahap 2 (3.2): rekaman ditulis ke temp Review dulu, TIDAK
+    // langsung permanen di folder hasil. Folder hasil hanya menerima
+    // file sesudah pengguna menekan Simpan/Simpan Sebagai di Review.
+    let review_dir = crate::paths::review_temp_dir();
+    std::fs::create_dir_all(&review_dir).map_err(|error| error.to_string())?;
+    let _ = remove_empty_review_files(&review_dir);
     let stamp = crate::utils::timestamp_stem("%Y-%m-%d_%H-%M-%S");
-    let partial = output_dir.join(format!("recording-{stamp}.partial.mp4"));
+    let partial = review_dir.join(format!("recording-{stamp}.partial.mp4"));
     let final_path = output_dir.join(format!("recording-{stamp}.mp4"));
     let ask_save = ask_save_arg || load_ui_prefs().ask_save_location;
 
@@ -429,6 +446,31 @@ fn run_record_inner(args: &[String]) -> Result<(), String> {
 
     let audio_state = state.clone();
     let audio_sender = sender.clone();
+    // RC7 Tahap 2: gain slider volume Pre-Record (0-150% + mute)
+    // diterapkan ke PCM WASAPI di mixer, sebelum masuk encoder.
+    let system_settings = SourceSettings::from_volume_percent(
+        config.recording.system_volume_percent,
+        config.recording.system_muted,
+    );
+    let microphone_settings = SourceSettings::from_volume_percent(
+        config.recording.microphone_volume_percent,
+        config.recording.microphone_muted,
+    );
+    crate::logging::log(&format!(
+        "record: volume sistem {}%{} mikrofon {}%{}",
+        config.recording.system_volume_percent,
+        if config.recording.system_muted {
+            " (mute)"
+        } else {
+            ""
+        },
+        config.recording.microphone_volume_percent,
+        if config.recording.microphone_muted {
+            " (mute)"
+        } else {
+            ""
+        },
+    ));
     let audio = std::thread::spawn(move || {
         // WASAPI opens during the countdown too.
         let system = WasapiCapture::system_loopback().ok();
@@ -466,12 +508,20 @@ fn run_record_inner(args: &[String]) -> Result<(), String> {
             } else {
                 Vec::new()
             };
-            audio_state
-                .system_peak
-                .store(peak_of(&system_samples).to_bits(), Ordering::Relaxed);
-            audio_state
-                .mic_peak
-                .store(peak_of(&mic_samples).to_bits(), Ordering::Relaxed);
+            // Peak toolbar menunjukkan level sesudah gain/mute,
+            // sama dengan yang benar-benar masuk encoder.
+            audio_state.system_peak.store(
+                (peak_of(&system_samples) * system_settings.effective_gain())
+                    .clamp(0.0, 1.0)
+                    .to_bits(),
+                Ordering::Relaxed,
+            );
+            audio_state.mic_peak.store(
+                (peak_of(&mic_samples) * microphone_settings.effective_gain())
+                    .clamp(0.0, 1.0)
+                    .to_bits(),
+                Ordering::Relaxed,
+            );
             let active = audio_state.active_elapsed(paused_total);
             let target_frames = (active.as_secs_f64() * 48_000.0) as u64;
             if target_frames > frames_written {
@@ -479,8 +529,8 @@ fn run_record_inner(args: &[String]) -> Result<(), String> {
                 let mixed = mix_system_and_microphone(
                     Some(&system_samples),
                     Some(&mic_samples),
-                    SourceSettings::UNITY,
-                    SourceSettings::UNITY,
+                    system_settings,
+                    microphone_settings,
                 );
                 let mut stereo = vec![0.0f32; needed * 2];
                 let available = mixed.len().min(stereo.len());
@@ -537,6 +587,9 @@ fn run_record_inner(args: &[String]) -> Result<(), String> {
                 "File parsial gagal dihapus setelah batal: {error}"
             ));
         }
+        // RC7 Tahap 2: Cancel juga membersihkan sisa 0 byte folder
+        // temp Review (berkas berisi tidak disentuh).
+        let _ = remove_empty_review_files(&crate::paths::review_temp_dir());
         toast("Luke Capture", "Rekaman dibatalkan.");
         spawn_mode("--hub");
         return Ok(());
@@ -624,6 +677,7 @@ fn run_record_inner(args: &[String]) -> Result<(), String> {
         if let Err(error) = std::fs::remove_file(&partial) {
             crate::logging::log(&format!("Rekaman buangan gagal dihapus: {error}"));
         }
+        let _ = remove_empty_review_files(&crate::paths::review_temp_dir());
         clear_zoom_markers();
         toast("Luke Capture", "Rekaman dibuang");
         spawn_mode("--hub");
@@ -717,37 +771,29 @@ fn run_record_inner(args: &[String]) -> Result<(), String> {
         events,
     };
 
-    let mut current_path = final_path.clone();
-    if ask_save {
-        let default_name = final_path
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_string();
-        let initial = last_save_dir_or(&output_dir);
-        match save_as_dialog(
-            "Simpan Rekaman Sebagai",
-            &initial,
-            &default_name,
-            "Video MP4 (*.mp4)",
-            "*.mp4",
-            "mp4",
-        ) {
-            Some(chosen) => {
-                move_file_with_fallback(&partial, &chosen)?;
-                current_path = chosen;
-            }
-            None => {
-                // Cancel is not an error: keep the default location.
-                move_file_with_fallback(&partial, &final_path)?;
-            }
-        }
-    } else {
-        move_file_with_fallback(&partial, &final_path)?;
+    // RC7 Tahap 2 (3.2): Stop membuka layar Review. Rekaman tetap
+    // di temp (rename .partial -> .mp4 di folder review) sampai
+    // pengguna menekan Simpan/Simpan Sebagai/Buang/Kembali.
+    let review_path = partial.with_file_name(format!("recording-{stamp}.mp4"));
+    if let Err(error) = move_file_with_fallback(&partial, &review_path) {
+        crate::logging::log(&format!(
+            "Rekaman gagal dipindah ke temp review {}: {error}",
+            review_path.display()
+        ));
+        return Err(format!(
+            "Rekaman selesai tetapi gagal disiapkan untuk Review.\nFile parsial dipertahankan: {}\n{error}",
+            partial.display()
+        ));
     }
-    write_sidecar(&current_path, &telemetry);
-    toast("Rekaman tersimpan", &current_path.display().to_string());
-    record_result_dialog(&mut current_path, &telemetry, &report);
+    let _ = remove_empty_review_files(&crate::paths::review_temp_dir());
+    review_recording(
+        review_path,
+        final_path,
+        output_dir,
+        ask_save,
+        &telemetry,
+        &report,
+    );
     Ok(())
 }
 
@@ -872,17 +918,22 @@ fn record_validation_failure_dialog(partial: &Path, error: &Mp4ValidationError) 
     }
 }
 
-/// Record finished: Putar Video / Simpan Sebagai... / Edit Video /
-/// Buka Folder / Kembali ke Hub. The body carries the finalize/
-/// validation report read back from the file itself.
-fn record_result_dialog(
-    current_path: &mut PathBuf,
+/// Layar Review pasca-Stop (RC7 Tahap 2, master 3.2): rekaman
+/// berada di temp dan BELUM disimpan permanen. Pengguna memilih
+/// Putar / Edit-Trim / Simpan / Simpan Sebagai / Salin Path /
+/// Buang / Kembali ke Hub. Bila jendela egui gagal dibuka (driver
+/// GL lama), fallback dialog Win32 dengan aksi yang sama persis.
+fn review_recording(
+    temp_path: PathBuf,
+    default_path: PathBuf,
+    output_dir: PathBuf,
+    ask_save: bool,
     telemetry: &crate::telemetry::Telemetry,
     report: &Mp4FinalizeReport,
 ) {
     let validation = &report.validation;
     let summary = format!(
-        "Durasi {:.1} detik, {}x{}, {:.1} MB, audio {}, encoder {}.\nFrame video {}, duplikat dibuang {}, silence {}.",
+        "Validasi Source Reader: OK\nDurasi {:.1} detik, {}x{}, {:.1} MB, audio {}, encoder {}.\nFrame video {}, duplikat dibuang {}, silence {}.",
         validation.duration_seconds(),
         validation.video_width,
         validation.video_height,
@@ -900,83 +951,439 @@ fn record_result_dialog(
         report.dropped_duplicate_video_frames,
         report.silence_frames_written,
     );
-    loop {
-        let body = format!(
-            "Rekaman tersimpan:\n{}\n\n{summary}",
-            current_path.display()
-        );
-        match action_dialog(
-            "Rekaman Selesai",
-            &body,
-            &[
-                "Putar Video",
-                "Cek Validitas MP4",
-                "Simpan Sebagai...",
-                "Edit Video",
-                "Buka Folder",
-                "Kembali ke Hub",
-            ],
+    // Thumbnail frame pertama dari Source Reader yang sama dengan
+    // validasi; kegagalan thumbnail tidak menggagalkan Review.
+    let thumbnail = crate::editor_video::windows_reader::SourceReader::open(&temp_path)
+        .and_then(|reader| reader.frame_at(std::time::Duration::ZERO))
+        .map(|frame| frame.downscale_max_width(560))
+        .map_err(|error| {
+            crate::logging::log(&format!(
+                "Thumbnail Review gagal {}: {error}",
+                temp_path.display()
+            ));
+            error
+        })
+        .ok();
+    let app = ReviewApp {
+        temp_path: temp_path.clone(),
+        default_path,
+        output_dir,
+        ask_save,
+        telemetry: telemetry.clone(),
+        summary,
+        thumbnail,
+        texture: None,
+        saved_path: None,
+        status: String::new(),
+        play_error: None,
+        finished: false,
+    };
+    let options = eframe::NativeOptions {
+        renderer: eframe::Renderer::Glow,
+        viewport: eframe::egui::ViewportBuilder::default()
+            .with_title("Luke Capture - Review Rekaman")
+            .with_inner_size([640.0, 640.0])
+            .with_min_inner_size([520.0, 480.0]),
+        ..Default::default()
+    };
+    let result = eframe::run_native(
+        "Luke Capture Review Rekaman",
+        options,
+        Box::new(move |_cc| Ok(Box::new(app))),
+    );
+    if let Err(error) = result {
+        crate::logging::log(&format!(
+            "Layar Review egui gagal dibuka ({error}); fallback dialog Win32"
+        ));
+        // App sudah berpindah ke run_native; bangun ulang state
+        // fallback dari path temp yang sama.
+        review_fallback_dialog(&temp_path, ask_save, telemetry, report);
+    }
+}
+
+struct ReviewApp {
+    temp_path: PathBuf,
+    default_path: PathBuf,
+    output_dir: PathBuf,
+    ask_save: bool,
+    telemetry: crate::telemetry::Telemetry,
+    summary: String,
+    thumbnail: Option<crate::image_buffer::ImageBuffer>,
+    texture: Option<eframe::egui::TextureHandle>,
+    saved_path: Option<PathBuf>,
+    status: String,
+    play_error: Option<String>,
+    finished: bool,
+}
+
+impl ReviewApp {
+    fn current_path(&self) -> &Path {
+        self.saved_path.as_deref().unwrap_or(&self.temp_path)
+    }
+
+    fn save_to(&mut self, chosen: PathBuf) {
+        let source = self.current_path().to_path_buf();
+        if chosen == source {
+            self.status = "Rekaman sudah berada di lokasi itu.".to_string();
+            return;
+        }
+        let old_sidecar = sidecar_path(&source);
+        match move_file_with_fallback(&source, &chosen) {
+            Ok(()) => {
+                let sidecar_moved = old_sidecar.exists()
+                    && move_file_with_fallback(&old_sidecar, &sidecar_path(&chosen)).is_ok();
+                if !sidecar_moved {
+                    write_sidecar(&chosen, &self.telemetry);
+                }
+                self.saved_path = Some(chosen.clone());
+                self.status = format!("Tersimpan: {}", chosen.display());
+                toast("Rekaman tersimpan", &chosen.display().to_string());
+            }
+            Err(error) => {
+                crate::logging::log(&format!("Review simpan gagal: {error}"));
+                self.status = format!(
+                    "Gagal menyimpan ke {}: {error}\nRekaman masih aman di temp Review.",
+                    chosen.display()
+                );
+            }
+        }
+    }
+
+    fn save_as(&mut self) {
+        let current = self.current_path().to_path_buf();
+        let default_name = self
+            .default_path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string();
+        let initial = last_save_dir_or(&self.output_dir);
+        match save_as_dialog(
+            "Simpan Rekaman Sebagai",
+            &initial,
+            &default_name,
+            "Video MP4 (*.mp4)",
+            "*.mp4",
+            "mp4",
         ) {
-            Some(0) => play_video_or_help(current_path),
-            Some(1) => check_mp4_validity_dialog(current_path),
-            Some(2) => {
-                let default_name = current_path
-                    .file_name()
+            Some(chosen) => self.save_to(chosen),
+            // Batal Save As: tetap di Review, TIDAK diam-diam
+            // menyimpan ke lokasi default.
+            None => {
+                self.status = if self.saved_path.is_some() {
+                    format!("Simpan dibatalkan. File tetap di {}", current.display())
+                } else {
+                    "Simpan dibatalkan. Rekaman masih di temp Review, belum disimpan permanen."
+                        .to_string()
+                };
+            }
+        }
+    }
+
+    fn save_primary(&mut self) {
+        // Master 3.8: jalur simpan akhir menghormati opsi selalu
+        // tanya lokasi (default ON).
+        match super::review_save_decision(self.ask_save) {
+            super::ReviewSaveDecision::AskLocation => self.save_as(),
+            super::ReviewSaveDecision::SaveToDefault => {
+                let stem = self
+                    .default_path
+                    .file_stem()
                     .unwrap_or_default()
                     .to_string_lossy()
                     .to_string();
-                let initial =
-                    last_save_dir_or(current_path.parent().unwrap_or_else(|| Path::new(".")));
-                if let Some(chosen) = save_as_dialog(
-                    "Simpan Rekaman Sebagai",
-                    &initial,
-                    &default_name,
-                    "Video MP4 (*.mp4)",
-                    "*.mp4",
-                    "mp4",
-                ) && chosen != *current_path
+                let target = crate::paths::unique_output_path(&self.output_dir, &stem, "mp4");
+                self.save_to(target);
+            }
+        }
+    }
+
+    fn discard(&mut self) {
+        if self.saved_path.is_some() {
+            self.status =
+                "Rekaman sudah tersimpan permanen; Buang hanya untuk temp Review.".to_string();
+            return;
+        }
+        match std::fs::remove_file(&self.temp_path) {
+            Ok(()) => toast("Luke Capture", "Rekaman dibuang"),
+            Err(error) => {
+                crate::logging::log(&format!("Review buang gagal: {error}"));
+                toast("Luke Capture", "Gagal membuang rekaman temp.");
+            }
+        }
+        let _ = remove_empty_review_files(&crate::paths::review_temp_dir());
+        spawn_mode("--hub");
+        self.finished = true;
+    }
+
+    fn back_to_hub(&mut self) {
+        if self.saved_path.is_none() {
+            // Belum disimpan: file tetap di temp Review (tidak
+            // dihapus, tidak disimpan permanen) dan path-nya jelas.
+            crate::logging::log(&format!(
+                "Review ditutup tanpa simpan; rekaman tetap di temp: {}",
+                self.temp_path.display()
+            ));
+            toast(
+                "Rekaman belum disimpan",
+                &format!("Tetap di temp Review: {}", self.temp_path.display()),
+            );
+        }
+        let _ = remove_empty_review_files(&crate::paths::review_temp_dir());
+        spawn_mode("--hub");
+        self.finished = true;
+    }
+
+    fn edit_trim(&mut self) {
+        let path = self.current_path().display().to_string();
+        spawn_mode_args_list("--video-editor", &[&path]);
+        self.finished = true;
+    }
+
+    fn play(&mut self) {
+        let path = self.current_path().to_path_buf();
+        match play_video(&path) {
+            Ok(()) => self.play_error = None,
+            Err(error) => {
+                crate::logging::log(&format!("Review putar gagal {}: {error}", path.display()));
+                self.play_error = Some(format!(
+                    "Pemutar default Windows gagal membuka file (\"Server execution failed\" dapat terjadi di Windows 10 LTSC debloat dan tidak selalu berarti file rusak).\nSeret file ke browser Brave / VLC untuk memutarnya.\n{error}\nPath lengkap:\n{}",
+                    path.display()
+                ));
+            }
+        }
+    }
+}
+
+impl eframe::App for ReviewApp {
+    fn ui(&mut self, root_ui: &mut eframe::egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = root_ui.ctx().clone();
+        if ctx.input(|input| input.viewport().close_requested()) && !self.finished {
+            // X = Kembali ke Hub: temp dipertahankan, bukan dibuang.
+            self.back_to_hub();
+        }
+        eframe::egui::CentralPanel::default().show(root_ui, |ui| {
+            ui.heading("Review Rekaman");
+            ui.label(&self.summary);
+            ui.add_space(6.0);
+            if self.texture.is_none()
+                && let Some(thumb) = &self.thumbnail
+            {
+                let image = eframe::egui::ColorImage::from_rgba_unmultiplied(
+                    [thumb.width as usize, thumb.height as usize],
+                    &thumb.rgba,
+                );
+                self.texture = Some(ctx.load_texture(
+                    "luke-capture-review-thumbnail",
+                    image,
+                    eframe::egui::TextureOptions::LINEAR,
+                ));
+            }
+            if let (Some(texture), Some(thumb)) = (&self.texture, &self.thumbnail) {
+                ui.image((
+                    texture.id(),
+                    eframe::egui::vec2(thumb.width as f32, thumb.height as f32),
+                ));
+            } else {
+                ui.label("Thumbnail frame pertama tidak tersedia; validasi Source Reader di atas tetap berlaku.");
+            }
+            ui.add_space(6.0);
+            if let Some(saved) = &self.saved_path {
+                ui.label(format!("Tersimpan: {}", saved.display()));
+            } else {
+                ui.label(format!(
+                    "Belum disimpan permanen (temp Review): {}",
+                    self.temp_path.display()
+                ));
+            }
+            if !self.status.is_empty() {
+                ui.label(&self.status);
+            }
+            if let Some(error) = &self.play_error {
+                ui.colored_label(eframe::egui::Color32::RED, error);
+            }
+            ui.add_space(8.0);
+            let saved = self.saved_path.is_some();
+            ui.horizontal_wrapped(|ui| {
+                let button = |ui: &mut eframe::egui::Ui, label: &str, enabled: bool| {
+                    ui.add_enabled(
+                        enabled,
+                        eframe::egui::Button::new(label)
+                            .min_size(eframe::egui::vec2(148.0, 40.0)),
+                    )
+                    .on_hover_cursor(eframe::egui::CursorIcon::PointingHand)
+                    .clicked()
+                };
+                if button(ui, "Putar", true) {
+                    self.play();
+                }
+                if button(ui, "Edit / Trim Video", true) {
+                    self.edit_trim();
+                }
+                if button(ui, "Simpan", !saved) {
+                    self.save_primary();
+                }
+                if button(ui, "Simpan Sebagai...", true) {
+                    self.save_as();
+                }
+                if button(ui, "Salin Path", true) {
+                    let path = self.current_path().display().to_string();
+                    ctx.copy_text(path);
+                    self.status = "Path tersalin ke clipboard.".to_string();
+                }
+                if button(ui, "Buang", !saved) {
+                    self.discard();
+                }
+                if button(ui, "Kembali ke Hub", true) {
+                    self.back_to_hub();
+                }
+            });
+        });
+        if self.finished {
+            ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Close);
+        }
+    }
+}
+
+/// Fallback Review bila egui/OpenGL gagal: dialog Win32 dengan aksi
+/// yang sama (Putar, Edit/Trim, Simpan, Simpan Sebagai, Salin Path,
+/// Buang, Kembali ke Hub) dan ringkasan validasi Source Reader.
+fn review_fallback_dialog(
+    temp_path: &Path,
+    ask_save: bool,
+    telemetry: &crate::telemetry::Telemetry,
+    report: &Mp4FinalizeReport,
+) {
+    let validation = &report.validation;
+    let mut current = temp_path.to_path_buf();
+    let mut saved = false;
+    loop {
+        let body = format!(
+            "{}\n\nValidasi Source Reader: OK\nDurasi {:.1} detik, {}x{}, {:.1} MB, audio {}, encoder {}.",
+            if saved {
+                format!("Tersimpan:\n{}", current.display())
+            } else {
+                format!(
+                    "Belum disimpan permanen (temp Review):\n{}",
+                    current.display()
+                )
+            },
+            validation.duration_seconds(),
+            validation.video_width,
+            validation.video_height,
+            validation.file_bytes as f64 / 1_000_000.0,
+            if validation.has_audio {
+                "ada"
+            } else {
+                "tidak ada"
+            },
+            report.encoder_mode.name(),
+        );
+        match action_dialog(
+            "Review Rekaman",
+            &body,
+            &[
+                "Putar",
+                "Edit / Trim Video",
+                "Simpan",
+                "Simpan Sebagai...",
+                "Salin Path",
+                "Buang",
+                "Kembali ke Hub",
+            ],
+        ) {
+            Some(0) => play_video_or_help(&current),
+            Some(1) => {
+                spawn_mode_args_list("--video-editor", &[&current.display().to_string()]);
+                return;
+            }
+            Some(index @ (2 | 3)) => {
+                // Simpan (2) menghormati opsi selalu-tanya lokasi;
+                // Simpan Sebagai (3) selalu native Save As. Batal
+                // dialog = tetap di Review, bukan simpan default.
+                let ask = index == 3
+                    || matches!(
+                        super::review_save_decision(ask_save),
+                        super::ReviewSaveDecision::AskLocation
+                    );
+                let chosen = if ask {
+                    let default_name = current
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .to_string();
+                    let initial =
+                        last_save_dir_or(current.parent().unwrap_or_else(|| Path::new(".")));
+                    save_as_dialog(
+                        "Simpan Rekaman Sebagai",
+                        &initial,
+                        &default_name,
+                        "Video MP4 (*.mp4)",
+                        "*.mp4",
+                        "mp4",
+                    )
+                } else {
+                    let output_dir =
+                        crate::config::Config::load(&crate::config::default_config_path())
+                            .unwrap_or_default()
+                            .resolved_output_directory();
+                    let stem = current
+                        .file_stem()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .to_string();
+                    Some(crate::paths::unique_output_path(&output_dir, &stem, "mp4"))
+                };
+                if let Some(chosen) = chosen
+                    && chosen != current
                 {
-                    let old_sidecar = sidecar_path(current_path);
-                    match move_file_with_fallback(current_path, &chosen) {
+                    match move_file_with_fallback(&current, &chosen) {
                         Ok(()) => {
-                            if old_sidecar.exists()
-                                && let Err(error) =
-                                    move_file_with_fallback(&old_sidecar, &sidecar_path(&chosen))
-                            {
-                                crate::logging::log(&format!(
-                                    "Sidecar zoom gagal dipindah: {error}"
-                                ));
-                                write_sidecar(&chosen, telemetry);
-                            }
-                            *current_path = chosen;
-                            toast("Rekaman tersimpan", &current_path.display().to_string());
+                            write_sidecar(&chosen, telemetry);
+                            current = chosen;
+                            saved = true;
+                            toast("Rekaman tersimpan", &current.display().to_string());
                         }
                         Err(error) => {
-                            crate::logging::log(&format!("Simpan Sebagai gagal: {error}"));
-                            toast("Luke Capture", "Gagal menyimpan rekaman ke lokasi baru.");
+                            crate::logging::log(&format!("Review simpan gagal: {error}"));
+                            toast("Luke Capture", "Gagal menyimpan rekaman.");
                         }
                     }
                 }
-                // Cancel: keep current path, dialog shows again.
             }
-            Some(3) => {
-                spawn_mode_args_list("--video-editor", &[&current_path.display().to_string()]);
-                return;
-            }
-            Some(4) => {
-                let select = format!("/select,{}", current_path.display());
-                if let Err(error) = std::process::Command::new("explorer.exe")
-                    .arg(select)
-                    .spawn()
-                {
-                    crate::logging::log(&format!("Folder gagal dibuka: {error}"));
+            Some(4) => match copy_text_to_clipboard(&current.display().to_string()) {
+                Ok(()) => toast("Luke Capture", "Path tersalin ke clipboard."),
+                Err(error) => toast("Luke Capture", &error),
+            },
+            Some(5) => {
+                if saved {
+                    toast(
+                        "Luke Capture",
+                        "Rekaman sudah tersimpan permanen; Buang hanya untuk temp Review.",
+                    );
+                } else {
+                    match std::fs::remove_file(&current) {
+                        Ok(()) => toast("Luke Capture", "Rekaman dibuang"),
+                        Err(error) => {
+                            crate::logging::log(&format!("Review buang gagal: {error}"));
+                        }
+                    }
+                    let _ = remove_empty_review_files(&crate::paths::review_temp_dir());
+                    spawn_mode("--hub");
+                    return;
                 }
             }
-            Some(5) => {
+            _ => {
+                if !saved {
+                    toast(
+                        "Rekaman belum disimpan",
+                        &format!("Tetap di temp Review: {}", current.display()),
+                    );
+                }
+                let _ = remove_empty_review_files(&crate::paths::review_temp_dir());
                 spawn_mode("--hub");
                 return;
             }
-            _ => return,
         }
     }
 }
@@ -1003,7 +1410,8 @@ fn play_video(path: &Path) -> Result<(), String> {
         Ok(())
     } else {
         Err(format!(
-            "ShellExecute gagal membuka pemutar default (kode {code})"
+            "ShellExecute gagal membuka pemutar default (HRESULT/kode {code}, 0x{:08X})",
+            code as u32
         ))
     }
 }

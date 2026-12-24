@@ -164,12 +164,54 @@ impl VideoEditorApp {
             self.status = "Tambahkan ffmpeg.exe di folder Luke Capture atau PATH. Tanpa FFmpeg, lossless trim/GIF/WebM tidak diklaim tersedia.".to_string();
             return;
         };
+        // RC7 Tahap 2 (3.8): Export menghormati opsi "Selalu tanya
+        // lokasi penyimpanan" (default ON) seperti jalur simpan
+        // lain; batal dialog = export tidak jalan, bukan diam-diam
+        // menulis di samping file sumber (yang bisa di temp Review).
+        let (suffix, extension) = match kind {
+            "lossless" => ("trim-lossless", "mp4"),
+            "gif" => ("export", "gif"),
+            "webm" => ("export", "webm"),
+            "remux" => ("fragmented", "mp4"),
+            _ => ("edited", "mp4"),
+        };
+        let default_output = self.output_path(suffix, extension);
+        let output = if crate::app::windows::load_ui_prefs().ask_save_location {
+            let default_name = default_output
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_string();
+            let initial = crate::app::windows::last_save_dir_or(
+                default_output
+                    .parent()
+                    .unwrap_or_else(|| std::path::Path::new(".")),
+            );
+            let filter_label = format!("Video (*.{extension})");
+            let filter_pattern = format!("*.{extension}");
+            match crate::app::windows::save_as_dialog(
+                "Export Video Sebagai",
+                &initial,
+                &default_name,
+                &filter_label,
+                &filter_pattern,
+                extension,
+            ) {
+                Some(chosen) => chosen,
+                None => {
+                    self.status = "Export dibatalkan; tidak ada file yang ditulis.".to_string();
+                    return;
+                }
+            }
+        } else {
+            default_output
+        };
         let result = match kind {
             "lossless" => lossless_trim_args(
                 &ffmpeg,
                 &LosslessTrimRequest {
                     input: self.source.clone(),
-                    output: self.output_path("trim-lossless", "mp4"),
+                    output: output.clone(),
                     range: self.edit.trim_range(),
                     overwrite: true,
                 },
@@ -178,7 +220,7 @@ impl VideoEditorApp {
                 &ffmpeg,
                 &GifRequest {
                     input: self.source.clone(),
-                    output: self.output_path("export", "gif"),
+                    output: output.clone(),
                     range: self.edit.trim_range(),
                     fps: self.gif_fps,
                     width: self.gif_width,
@@ -189,7 +231,7 @@ impl VideoEditorApp {
                 &ffmpeg,
                 &WebmRequest {
                     input: self.source.clone(),
-                    output: self.output_path("export", "webm"),
+                    output: output.clone(),
                     segments: self.edit.kept_segments(),
                     crop: self.edit.encoder_crop(),
                     volume: self.edit.volume,
@@ -204,7 +246,7 @@ impl VideoEditorApp {
                 &ffmpeg,
                 &RemuxRequest {
                     input: self.source.clone(),
-                    output: self.output_path("fragmented", "mp4"),
+                    output: output.clone(),
                     kind: RemuxKind::FragmentedMp4,
                     overwrite: true,
                 },
@@ -213,7 +255,7 @@ impl VideoEditorApp {
                 &ffmpeg,
                 &ReencodeRequest::from_edit(
                     self.source.clone(),
-                    self.output_path("edited", "mp4"),
+                    output,
                     &self.edit,
                     self.reader.info.has_audio,
                 ),

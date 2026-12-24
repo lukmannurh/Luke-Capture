@@ -1730,6 +1730,31 @@ pub fn remove_empty_partial_files(directory: &Path) -> Vec<PathBuf> {
     removed
 }
 
+/// Bersihkan folder temp Review (RC7 Tahap 2): hanya berkas
+/// `*.partial.mp4`/`*.mp4` berukuran tepat 0 byte. Rekaman review
+/// berisi (menunggu Simpan/Buang pengguna) tidak pernah disentuh.
+/// Dipanggil saat startup Hub, awal rekaman, Cancel, dan sesudah
+/// Buang/Kembali dari Review.
+pub fn remove_empty_review_files(directory: &Path) -> Vec<PathBuf> {
+    let mut removed = Vec::new();
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return removed;
+    };
+    for entry in entries.filter_map(Result::ok) {
+        let path = entry.path();
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        let is_review_video = name.ends_with(".partial.mp4") || name.ends_with(".mp4");
+        if is_review_video && remove_file_if_empty(&path) {
+            removed.push(path);
+        }
+    }
+    removed.sort();
+    removed
+}
+
 /// Skenario `--encode-test`: video saja dan video+audio sintetis, keduanya
 /// lewat pipeline `IMFSinkWriter` yang sama dengan rekaman asli.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2109,6 +2134,37 @@ mod nv12_tests {
         assert!(!remove_file_if_empty(&dir.join("tidak-ada.mp4")));
         // Folder tidak ada: tidak panik, tidak menghapus apa pun.
         assert!(remove_empty_partial_files(&dir.join("tidak-ada")).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn review_temp_cleanup_removes_only_zero_byte_videos() {
+        // RC7 Tahap 2: folder temp Review dibersihkan agresif untuk
+        // 0 byte (partial maupun mp4), rekaman berisi menunggu
+        // keputusan pengguna tidak pernah disentuh.
+        let dir = std::env::temp_dir().join(format!(
+            "luke-capture-review-cleanup-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let empty_partial = dir.join("recording-a.partial.mp4");
+        let empty_review = dir.join("recording-b.mp4");
+        let full_review = dir.join("recording-c.mp4");
+        let full_partial = dir.join("recording-d.partial.mp4");
+        let empty_other = dir.join("sidecar.lcmeta.json");
+        std::fs::write(&empty_partial, b"").unwrap();
+        std::fs::write(&empty_review, b"").unwrap();
+        std::fs::write(&full_review, b"rekaman review").unwrap();
+        std::fs::write(&full_partial, b"parsial berisi").unwrap();
+        std::fs::write(&empty_other, b"").unwrap();
+
+        let removed = remove_empty_review_files(&dir);
+        assert_eq!(removed, vec![empty_partial.clone(), empty_review.clone()]);
+        assert!(full_review.exists(), "review berisi wajib dipertahankan");
+        assert!(full_partial.exists(), "parsial berisi wajib dipertahankan");
+        assert!(empty_other.exists(), "berkas non-video tidak disentuh");
+        assert!(remove_empty_review_files(&dir.join("tidak-ada")).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

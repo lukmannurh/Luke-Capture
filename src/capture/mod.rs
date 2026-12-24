@@ -136,12 +136,12 @@ impl RecordingPreset {
         }
     }
 
+    /// RC7 Tahap 2: FPS tidak terkunci per preset lagi (dulu Hemat/
+    /// Seimbang mentok 30 sehingga pilihan 60 diam-diam turun).
+    /// Pilihan yang ditawarkan disaring profil perangkat per layar;
+    /// preset hanya mengatur resolusi/bitrate.
     pub const fn allowed_fps(self) -> &'static [u32] {
-        match self {
-            Self::Hemat => &[24, 30],
-            Self::Seimbang => &[24, 30],
-            Self::Tajam => &[30, 60],
-        }
+        &[24, 30, 60, 90, 120]
     }
 
     fn normalized_fps(self, requested_fps: Option<u32>) -> u32 {

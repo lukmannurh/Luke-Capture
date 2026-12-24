@@ -238,6 +238,31 @@ impl ImageBuffer {
         Ok(out)
     }
 
+    /// Kecilkan nearest-neighbor agar lebar <= `max_width` (thumbnail
+    /// frame pertama layar Review). Tidak pernah memperbesar; aspek
+    /// dipertahankan, tinggi minimal 1.
+    pub fn downscale_max_width(&self, max_width: u32) -> Self {
+        if max_width == 0 || self.width <= max_width || self.width == 0 {
+            return self.clone();
+        }
+        let width = max_width;
+        let height = ((self.height as u64 * width as u64) / self.width as u64).max(1) as u32;
+        let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
+        for y in 0..height {
+            let source_y = (y as u64 * self.height as u64 / height as u64) as u32;
+            for x in 0..width {
+                let source_x = (x as u64 * self.width as u64 / width as u64) as u32;
+                let index = (source_y as usize * self.width as usize + source_x as usize) * 4;
+                rgba.extend_from_slice(&self.rgba[index..index + 4]);
+            }
+        }
+        Self {
+            width,
+            height,
+            rgba,
+        }
+    }
+
     pub fn load(path: &std::path::Path) -> Result<Self, ImageError> {
         let decoded = image::ImageReader::open(path)?.decode()?;
         let rgba = decoded.to_rgba8();
@@ -254,5 +279,16 @@ mod tests {
     fn bgra_becomes_rgba_opaque() {
         let image = ImageBuffer::from_bgra_top_down(1, 1, &[30, 20, 10, 0]).unwrap();
         assert_eq!(image.rgba, vec![10, 20, 30, 255]);
+    }
+
+    #[test]
+    fn thumbnail_downscale_keeps_aspect_and_never_upscales() {
+        let image = ImageBuffer::new(1920, 1080, vec![7u8; 1920 * 1080 * 4]).unwrap();
+        let thumb = image.downscale_max_width(480);
+        assert_eq!((thumb.width, thumb.height), (480, 270));
+        assert_eq!(thumb.rgba.len(), 480 * 270 * 4);
+        let small = ImageBuffer::new(320, 240, vec![1u8; 320 * 240 * 4]).unwrap();
+        let same = small.downscale_max_width(480);
+        assert_eq!((same.width, same.height), (320, 240));
     }
 }

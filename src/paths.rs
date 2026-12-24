@@ -174,6 +174,15 @@ pub fn filename_with_title(
     format!("{title}_{timestamp_stem}.{ext}")
 }
 
+/// Folder temp rekaman yang menunggu Review pasca-Stop (RC7 Tahap 2):
+/// rekaman TIDAK disimpan permanen ke folder hasil sebelum pengguna
+/// menekan Simpan/Simpan Sebagai di layar Review. Di bawah temp OS
+/// agar tidak mengotori folder hasil; berkas 0 byte di sini
+/// dibersihkan agresif, berkas berisi tidak pernah disentuh otomatis.
+pub fn review_temp_dir() -> PathBuf {
+    std::env::temp_dir().join("LukeCapture").join("review")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

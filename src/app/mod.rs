@@ -476,6 +476,29 @@ pub fn text<'a>(language: &str, key: &'a str) -> &'a str {
     crate::config::translate(language, text_key)
 }
 
+/// Keputusan jalur simpan akhir layar Review pasca-Stop (RC7
+/// Tahap 2, master 3.2 + 3.8). Rekaman berada di temp sampai
+/// pengguna memutuskan; tidak ada simpan permanen otomatis.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReviewSaveDecision {
+    /// Buka native Save As; batal = tetap di Review, bukan
+    /// diam-diam simpan ke lokasi default.
+    AskLocation,
+    /// Simpan langsung ke path default (opsi selalu-tanya OFF).
+    SaveToDefault,
+}
+
+/// Tombol "Simpan" di Review menghormati opsi "Selalu tanya lokasi
+/// penyimpanan" (default ON): ON -> native Save As, OFF -> langsung
+/// ke folder hasil. Tombol "Simpan Sebagai..." selalu AskLocation.
+pub fn review_save_decision(ask_save_location: bool) -> ReviewSaveDecision {
+    if ask_save_location {
+        ReviewSaveDecision::AskLocation
+    } else {
+        ReviewSaveDecision::SaveToDefault
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -726,5 +749,18 @@ mod tests {
         }
         assert_eq!(text("en", "capture_area"), "Capture Area");
         assert_eq!(text("id", "kunci-asing"), "kunci-asing");
+    }
+
+    #[test]
+    fn review_save_honours_ask_location_default_on() {
+        // Default ON: Simpan membuka native Save As.
+        assert_eq!(review_save_decision(true), ReviewSaveDecision::AskLocation);
+        // OFF eksplisit: Simpan langsung ke folder hasil.
+        assert_eq!(
+            review_save_decision(false),
+            ReviewSaveDecision::SaveToDefault
+        );
+        // Default preferensi memang ON.
+        assert!(UiPrefs::default().ask_save_location);
     }
 }
