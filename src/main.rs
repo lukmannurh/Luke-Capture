@@ -41,6 +41,8 @@ const KNOWN_MODES: &[&str] = &[
     "--encode-test",
     "--encode-test-video-only",
     "--encode-test-video-audio",
+    "--thumbnail-test",
+    "--trim-test",
 ];
 
 pub fn validate_cli(args: &[String]) -> Result<(), String> {
@@ -69,6 +71,12 @@ pub fn validate_cli(args: &[String]) -> Result<(), String> {
     // (mis. sisa temp pasca-Stop); tanpa path jangan tebak berkas.
     if mode == "--review" && args.get(1).is_none() {
         return Err("--review membutuhkan path berkas MP4".to_string());
+    }
+    if mode == "--thumbnail-test" && (args.get(1).is_none() || args.get(2).is_none()) {
+        return Err("--thumbnail-test membutuhkan <file.mp4> <out.png>".to_string());
+    }
+    if mode == "--trim-test" && args.get(1).is_none() {
+        return Err("--trim-test membutuhkan <file.mp4>".to_string());
     }
     if mode == "--hub"
         && let Some(extra) = args.get(1)

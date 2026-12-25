@@ -1,8 +1,15 @@
+//! SAFETY convention (RC8): blok `unsafe` di berkas ini hanya
+//! memanggil Win32 dengan handle milik proses ini / diterima dari
+//! OS selama pemanggilan; string UTF-16 selalu null-terminated dan
+//! hidup selama pemanggilan; handle GDI/COM dibuat dan dibebaskan
+//! berpasangan di jalur yang sama. Blok dengan invariant khusus
+//! membawa komentar SAFETY sendiri di tempatnya.
+
 use super::{
     CaptureFinish, CloseAction, CopiedFeedback, HOTKEY_FULLSCREEN, HOTKEY_PRINT_SCREEN,
-    HOTKEY_RECORD, HOTKEY_REGION, HOTKEY_ZOOM, UiPrefs, ZoomMarker, capture_finish,
-    centered_content_width, close_action, hotkey_problems, image_filter_index, parse_hotkey,
-    text as ui_text,
+    HOTKEY_RECORD, HOTKEY_REGION, HotkeyCaptureVerdict, UiPrefs, ZoomMarker, capture_finish,
+    centered_content_width, close_action, hotkey_capture_verdict, hotkey_problems,
+    image_filter_index, parse_hotkey, text as ui_text,
 };
 use crate::capture::windows::capture_with_fallback;
 use crate::config::{Config, ThemeMode, UpdateChannel, app_data_directory, default_config_path};
@@ -187,10 +194,12 @@ pub fn run(args: &[String]) -> Result<(), String> {
                     | "--encode-test"
                     | "--encode-test-video-only"
                     | "--encode-test-video-audio"
+                    | "--thumbnail-test"
+                    | "--trim-test"
             )
         ) {
             show_error_box(
-                "Luke Capture gagal",
+                tr("Luke Capture gagal", "Luke Capture failed"),
                 &format!(
                     "{error}\n\nDetail dicatat di %APPDATA%\\LukeCapture\\logs\\luke-capture.log"
                 ),
@@ -240,7 +249,7 @@ fn run_inner(args: &[String]) -> Result<(), String> {
         }),
         Some("--toast") => {
             // Detached toast so a closing Hub process can still notify.
-            toast(
+            toast_blocking(
                 args.get(1).map(String::as_str).unwrap_or("Luke Capture"),
                 args.get(2).map(String::as_str).unwrap_or(""),
             );
@@ -257,7 +266,7 @@ fn run_inner(args: &[String]) -> Result<(), String> {
             let monitors = list_monitors()?;
             let monitor = monitors
                 .get(index)
-                .ok_or_else(|| "Monitor tidak ditemukan".to_string())?;
+                .ok_or_else(|| tr("Monitor tidak ditemukan", "Monitor not found").to_string())?;
             capture_and_finish(monitor.rect)
         }
         Some("--window") => {
@@ -268,7 +277,7 @@ fn run_inner(args: &[String]) -> Result<(), String> {
             let windows = list_windows()?;
             let window = windows
                 .get(index)
-                .ok_or_else(|| "Jendela tidak ditemukan".to_string())?;
+                .ok_or_else(|| tr("Jendela tidak ditemukan", "Window not found").to_string())?;
             capture_and_finish(window.rect)
         }
         Some("--editor") => run_editor(args.get(1).map(PathBuf::from)),
@@ -297,6 +306,19 @@ fn run_inner(args: &[String]) -> Result<(), String> {
             }
         },
         Some("--video-editor") => run_video_editor(args.get(1).map(PathBuf::from)),
+        Some("--thumbnail-test") => super::record::run_thumbnail_test(
+            args.get(1)
+                .map(PathBuf::from)
+                .ok_or_else(|| "--thumbnail-test membutuhkan <file.mp4> <out.png>".to_string())?,
+            args.get(2)
+                .map(PathBuf::from)
+                .ok_or_else(|| "--thumbnail-test membutuhkan <file.mp4> <out.png>".to_string())?,
+        ),
+        Some("--trim-test") => super::record::run_trim_test(
+            args.get(1)
+                .map(PathBuf::from)
+                .ok_or_else(|| "--trim-test membutuhkan <file.mp4>".to_string())?,
+        ),
         Some("--review") => super::record::run_review_file(
             args.get(1)
                 .map(PathBuf::from)
@@ -715,12 +737,36 @@ struct HubApp {
     level_stop: Option<Arc<AtomicBool>>,
     mic_level: Arc<AtomicU32>,
     system_level: Arc<AtomicU32>,
+    /// Dropdown perangkat Pre-Record (RC8 1.2), dimuat sekali
+    /// saat layar rekam dibuka.
+    mic_devices: Vec<crate::audio::windows::AudioDeviceInfo>,
+    loopback_devices: Vec<crate::audio::windows::AudioDeviceInfo>,
+    devices_loaded: bool,
+    /// Error buka mikrofon dari thread level (akses ditolak dll).
+    mic_open_error: Arc<std::sync::Mutex<Option<String>>>,
+    mic_signal_seen: Arc<AtomicBool>,
+    level_started: Option<std::time::Instant>,
+    /// Indeks field hotkey yang sedang menangkap tombol (RC8 2.3).
+    hotkey_capture: Option<usize>,
+    /// Kombinasi huruf biasa menunggu konfirmasi eksplisit.
+    hotkey_pending_plain: Option<(usize, String)>,
+    /// Pembaruan tersedia menunggu pilihan Pasang Sekarang/Nanti.
+    pending_update: Arc<std::sync::Mutex<Option<PendingUpdate>>>,
     /// Shared with the updater thread; polled every repaint (500 ms).
     update_status: Arc<std::sync::Mutex<String>>,
     update_busy: Arc<AtomicBool>,
     /// Set after a verified update was applied: Hub must exit so the
     /// helper can replace the exe / run setup.
     update_exit: Arc<AtomicBool>,
+}
+
+/// Pembaruan yang sudah dicek dan menunggu keputusan pengguna
+/// (RC8 2.4): dialog ringkasan + Pasang Sekarang / Nanti, tidak
+/// lagi langsung mengunduh diam-diam pada cek manual.
+#[derive(Clone)]
+struct PendingUpdate {
+    release: crate::updater::Release,
+    summary: String,
 }
 
 /// Runs an update check on a background thread (never blocks the UI).
@@ -734,6 +780,7 @@ fn spawn_update_check(
     status: Arc<std::sync::Mutex<String>>,
     busy: Arc<AtomicBool>,
     exit: Arc<AtomicBool>,
+    pending: Arc<std::sync::Mutex<Option<PendingUpdate>>>,
 ) {
     if busy.swap(true, Ordering::Relaxed) {
         return;
@@ -764,56 +811,37 @@ fn spawn_update_check(
                 pick(lang, "kanal", "channel"),
                 channel.as_str()
             )),
-            Ok(crate::updater::UpdateCheck::Available(release)) if !apply => {
-                set_status(format!(
-                    "{}: {}. {}",
+            Ok(crate::updater::UpdateCheck::Available(release)) => {
+                // RC8 2.4: cek (otomatis maupun manual) TIDAK
+                // langsung memasang. Dialog ringkasan muncul;
+                // pengguna memilih Pasang Sekarang atau Nanti.
+                let summary = format!(
+                    "{} {} ({} {}). {}",
                     ui_text(lang, "update_available"),
                     release.tag,
-                    pick(
-                        lang,
-                        "Tekan Cek Pembaruan untuk memasang.",
-                        "Press Check for Updates to install.",
-                    )
-                ));
+                    pick(lang, "versi saat ini", "current version"),
+                    crate::updater::Version::current(),
+                    if release.prerelease {
+                        pick(
+                            lang,
+                            "Rilis pratinjau; unduhan diverifikasi SHA-256 sebelum dipasang.",
+                            "Pre-release; the download is SHA-256 verified before installing.",
+                        )
+                    } else {
+                        pick(
+                            lang,
+                            "Unduhan diverifikasi SHA-256 sebelum dipasang.",
+                            "The download is SHA-256 verified before installing.",
+                        )
+                    }
+                );
+                set_status(summary.clone());
                 crate::logging::log(&format!("update available {}", release.tag));
-            }
-            Ok(crate::updater::UpdateCheck::Available(release)) => {
-                set_status(format!(
-                    "{} {}...",
-                    pick(
-                        lang,
-                        "Mengunduh dan memverifikasi pembaruan",
-                        "Downloading and verifying update",
-                    ),
-                    release.tag
-                ));
-                match crate::updater::download_and_apply(&release) {
-                    Ok(kind) => {
-                        crate::logging::log(&format!(
-                            "update {} applied via {kind:?}; exiting",
-                            release.tag
-                        ));
-                        set_status(format!(
-                            "{} {} {}. {}",
-                            pick(lang, "Pembaruan", "Update"),
-                            release.tag,
-                            pick(lang, "siap dipasang", "is ready to install"),
-                            pick(
-                                lang,
-                                "Aplikasi akan ditutup dan dibuka lagi.",
-                                "The app will close and reopen.",
-                            )
-                        ));
-                        exit.store(true, Ordering::Relaxed);
-                    }
-                    Err(error) => {
-                        crate::logging::log(&format!("update apply failed: {error}"));
-                        set_status(format!(
-                            "{}: {error}",
-                            pick(lang, "Pembaruan gagal", "Update failed")
-                        ));
-                    }
+                if let Ok(mut slot) = pending.lock() {
+                    *slot = Some(PendingUpdate { release, summary });
                 }
+                let _ = apply;
+                let _ = &exit;
             }
             Err(error) => {
                 crate::logging::log(&format!("update check failed: {error}"));
@@ -860,18 +888,52 @@ impl HubApp {
         }
         let stop = Arc::new(AtomicBool::new(false));
         self.level_stop = Some(stop.clone());
+        self.level_started = Some(std::time::Instant::now());
+        self.mic_signal_seen.store(false, Ordering::Relaxed);
+        if let Ok(mut slot) = self.mic_open_error.lock() {
+            *slot = None;
+        }
         let mic_level = self.mic_level.clone();
         let system_level = self.system_level.clone();
+        let mic_open_error = self.mic_open_error.clone();
+        let mic_signal_seen = self.mic_signal_seen.clone();
+        let microphone_device_id = self.config.recording.microphone_device_id.clone();
+        let loopback_device_id = self.config.recording.loopback_device_id.clone();
         std::thread::spawn(move || {
-            let microphone = crate::audio::windows::WasapiCapture::microphone().ok();
-            let system = crate::audio::windows::WasapiCapture::system_loopback().ok();
+            // Perangkat TERPILIH, sama dengan yang akan direkam
+            // (RC8 1.2); error buka dilaporkan, tidak ditelan.
+            let microphone = match crate::audio::windows::WasapiCapture::microphone_device(
+                &microphone_device_id,
+            ) {
+                Ok(capture) => Some(capture),
+                Err(error) => {
+                    crate::logging::log(&format!("level meter: mikrofon gagal dibuka: {error}"));
+                    if let Ok(mut slot) = mic_open_error.lock() {
+                        *slot = Some(error);
+                    }
+                    None
+                }
+            };
+            let system = match crate::audio::windows::WasapiCapture::system_loopback_device(
+                &loopback_device_id,
+            ) {
+                Ok(capture) => Some(capture),
+                Err(error) => {
+                    crate::logging::log(&format!("level meter: loopback gagal dibuka: {error}"));
+                    None
+                }
+            };
             let mut mic_peak = 0.0f32;
             let mut system_peak = 0.0f32;
             while !stop.load(Ordering::Relaxed) {
                 if let Some(capture) = &microphone
                     && let Ok(samples) = capture.read_normalized()
                 {
-                    mic_peak = peak_of(&samples).max(mic_peak * 0.82);
+                    let peak = peak_of(&samples);
+                    if peak > 0.0 {
+                        mic_signal_seen.store(true, Ordering::Relaxed);
+                    }
+                    mic_peak = peak.max(mic_peak * 0.82);
                 } else {
                     mic_peak *= 0.82;
                 }
@@ -893,6 +955,22 @@ impl HubApp {
         if let Some(stop) = self.level_stop.take() {
             stop.store(true, Ordering::Relaxed);
         }
+        self.level_started = None;
+    }
+
+    /// Muat daftar perangkat sekali saat Pre-Record dibuka.
+    fn ensure_audio_devices(&mut self) {
+        if self.devices_loaded {
+            return;
+        }
+        self.devices_loaded = true;
+        self.mic_devices = crate::audio::windows::list_audio_devices(true);
+        self.loopback_devices = crate::audio::windows::list_audio_devices(false);
+        crate::logging::log(&format!(
+            "perangkat audio: {} mikrofon, {} loopback",
+            self.mic_devices.len(),
+            self.loopback_devices.len()
+        ));
     }
 
     /// Manual "Cek Pembaruan": persist settings first (channel/toggle),
@@ -906,6 +984,7 @@ impl HubApp {
             self.update_status.clone(),
             self.update_busy.clone(),
             self.update_exit.clone(),
+            self.pending_update.clone(),
         );
     }
 
@@ -939,19 +1018,19 @@ impl HubApp {
         self.status = match (config_result, prefs_result) {
             (Ok(()), Ok(())) => match unknown_warning {
                 Some(warning) => format!(
-                    "{}. {warning}",
+                    "✓ {}. {warning}",
                     pick(
                         &self.prefs.language,
-                        "Pengaturan tersimpan",
-                        "Settings saved"
+                        "Pengaturan berhasil disimpan",
+                        "Settings saved successfully"
                     )
                 ),
                 None => format!(
-                    "{}.",
+                    "✓ {}",
                     pick(
                         &self.prefs.language,
-                        "Pengaturan tersimpan",
-                        "Settings saved"
+                        "Pengaturan berhasil disimpan",
+                        "Settings saved successfully"
                     )
                 ),
             },
@@ -969,6 +1048,79 @@ impl HubApp {
             ),
         };
     }
+}
+
+/// Nama tombol egui -> nama hotkey config (RC8 2.3).
+fn egui_key_name(key: eframe::egui::Key) -> Option<String> {
+    use eframe::egui::Key;
+    let name = match key {
+        Key::A => "A",
+        Key::B => "B",
+        Key::C => "C",
+        Key::D => "D",
+        Key::E => "E",
+        Key::F => "F",
+        Key::G => "G",
+        Key::H => "H",
+        Key::I => "I",
+        Key::J => "J",
+        Key::K => "K",
+        Key::L => "L",
+        Key::M => "M",
+        Key::N => "N",
+        Key::O => "O",
+        Key::P => "P",
+        Key::Q => "Q",
+        Key::R => "R",
+        Key::S => "S",
+        Key::T => "T",
+        Key::U => "U",
+        Key::V => "V",
+        Key::W => "W",
+        Key::X => "X",
+        Key::Y => "Y",
+        Key::Z => "Z",
+        Key::Num0 => "0",
+        Key::Num1 => "1",
+        Key::Num2 => "2",
+        Key::Num3 => "3",
+        Key::Num4 => "4",
+        Key::Num5 => "5",
+        Key::Num6 => "6",
+        Key::Num7 => "7",
+        Key::Num8 => "8",
+        Key::Num9 => "9",
+        Key::F1 => "F1",
+        Key::F2 => "F2",
+        Key::F3 => "F3",
+        Key::F4 => "F4",
+        Key::F5 => "F5",
+        Key::F6 => "F6",
+        Key::F7 => "F7",
+        Key::F8 => "F8",
+        Key::F9 => "F9",
+        Key::F10 => "F10",
+        Key::F11 => "F11",
+        Key::F12 => "F12",
+        Key::PrintScreen => "PrintScreen",
+        Key::Pause => "Pause",
+        Key::Space => "Space",
+        Key::Enter => "Enter",
+        Key::Tab => "Tab",
+        Key::Backspace => "Backspace",
+        Key::Delete => "Delete",
+        Key::Insert => "Insert",
+        Key::Home => "Home",
+        Key::End => "End",
+        Key::PageUp => "PageUp",
+        Key::PageDown => "PageDown",
+        Key::ArrowLeft => "Left",
+        Key::ArrowRight => "Right",
+        Key::ArrowUp => "Up",
+        Key::ArrowDown => "Down",
+        _ => return None,
+    };
+    Some(name.to_string())
 }
 
 fn peak_of(samples: &[f32]) -> f32 {
@@ -1416,6 +1568,14 @@ fn volume_slider_row(
 ) {
     let colors = palette(dark);
     *percent = crate::audio::clamp_volume_percent(*percent);
+    // RC8 1.3: slider volume diberi label eksplisit agar tidak
+    // tertukar dengan meter level (VU) di atasnya.
+    ui.label(
+        eframe::egui::RichText::new(format!("{} {label}", pick(language, "Volume", "Volume")))
+            .size(12.0)
+            .strong()
+            .color(colors.secondary),
+    );
     ui.horizontal(|ui| {
         if hub_button_state(
             ui,
@@ -1446,8 +1606,8 @@ fn volume_slider_row(
             "Volume {label}: {}",
             pick(
                 language,
-                "seret 0-100%, boost sampai 150%",
-                "drag 0-100%, boost up to 150%",
+                "seret 0-100% (tanda 100% di bawah slider), boost sampai 150%",
+                "drag 0-100% (100% mark below the slider), boost up to 150%",
             )
         ));
         if hub_button_state(
@@ -1503,6 +1663,152 @@ fn volume_slider_row(
             *muted = !*muted;
         }
     });
+    // Tanda skala: 0% kiri, 100% pada posisi 2/3 (boost 150%
+    // di kanan tanda), 150% kanan.
+    ui.horizontal(|ui| {
+        ui.add_space(40.0);
+        let track = (ui.available_width() - 190.0).max(90.0);
+        let (rect, _) = ui.allocate_exact_size(
+            eframe::egui::vec2(track, 14.0),
+            eframe::egui::Sense::hover(),
+        );
+        let painter = ui.painter();
+        let tick_x = rect.left() + track * (100.0 / 150.0);
+        painter.line_segment(
+            [
+                eframe::egui::pos2(tick_x, rect.top()),
+                eframe::egui::pos2(tick_x, rect.top() + 5.0),
+            ],
+            eframe::egui::Stroke::new(2.0, colors.secondary),
+        );
+        for (text, x, align) in [
+            ("0%", rect.left(), eframe::egui::Align2::LEFT_TOP),
+            ("100%", tick_x, eframe::egui::Align2::CENTER_TOP),
+            ("150%", rect.right(), eframe::egui::Align2::RIGHT_TOP),
+        ] {
+            painter.text(
+                eframe::egui::pos2(x, rect.top() + 4.0),
+                align,
+                text,
+                eframe::egui::FontId::proportional(10.0),
+                colors.secondary,
+            );
+        }
+    });
+}
+
+/// Meter level (VU) tersegmentasi RC8 1.3: 16 segmen hijau ->
+/// kuning -> merah, berlabel "Level (VU)", jelas berbeda dari
+/// slider volume di bawahnya. Ini hanya penunjuk, tidak dapat
+/// diseret.
+fn vu_meter_row(ui: &mut eframe::egui::Ui, dark: bool, language: &str, label: &str, level: f32) {
+    let colors = palette(dark);
+    ui.label(
+        eframe::egui::RichText::new(format!(
+            "{} {label}",
+            pick(language, "Level (VU)", "Level (VU)")
+        ))
+        .size(12.0)
+        .strong()
+        .color(colors.secondary),
+    );
+    let width = (ui.available_width() - 8.0).max(80.0);
+    let (rect, _) = ui.allocate_exact_size(
+        eframe::egui::vec2(width, 14.0),
+        eframe::egui::Sense::hover(),
+    );
+    let painter = ui.painter();
+    let segments = 16;
+    let gap = 2.0;
+    let segment_width = (width - gap * (segments - 1) as f32) / segments as f32;
+    let lit = (level.clamp(0.0, 1.0) * segments as f32).ceil() as i32;
+    for index in 0..segments {
+        let x = rect.left() + index as f32 * (segment_width + gap);
+        let segment = eframe::egui::Rect::from_min_size(
+            eframe::egui::pos2(x, rect.top()),
+            eframe::egui::vec2(segment_width, 14.0),
+        );
+        let color = if index < lit {
+            if index >= 14 {
+                eframe::egui::Color32::from_rgb(0xDC, 0x26, 0x26)
+            } else if index >= 11 {
+                eframe::egui::Color32::from_rgb(0xF5, 0x9E, 0x0B)
+            } else {
+                eframe::egui::Color32::from_rgb(0x22, 0xC5, 0x5E)
+            }
+        } else {
+            colors.card
+        };
+        painter.rect_filled(segment, 2.0, color);
+    }
+}
+
+/// Dropdown perangkat audio (RC8 1.2). Mengembalikan true bila
+/// pilihan berubah (level meter harus dibuka ulang).
+fn audio_device_dropdown(
+    ui: &mut eframe::egui::Ui,
+    language: &str,
+    id_salt: &str,
+    devices: &[crate::audio::windows::AudioDeviceInfo],
+    selected_id: &mut String,
+) -> bool {
+    let default_label = pick(language, "Default Windows", "Windows default");
+    let selected_text = if selected_id.trim().is_empty() {
+        match devices.iter().find(|device| device.is_default) {
+            Some(device) => format!("{default_label} ({})", device.name),
+            None => default_label.to_string(),
+        }
+    } else {
+        devices
+            .iter()
+            .find(|device| &device.id == selected_id)
+            .map(|device| device.name.clone())
+            .unwrap_or_else(|| {
+                pick(
+                    language,
+                    "Perangkat terpilih tidak ditemukan",
+                    "Selected device not found",
+                )
+                .to_string()
+            })
+    };
+    let mut changed = false;
+    eframe::egui::ComboBox::from_id_salt(id_salt)
+        .selected_text(selected_text)
+        .width((ui.available_width() - 8.0).max(120.0))
+        .show_ui(ui, |ui| {
+            if ui
+                .selectable_label(selected_id.trim().is_empty(), default_label)
+                .clicked()
+                && !selected_id.trim().is_empty()
+            {
+                selected_id.clear();
+                changed = true;
+            }
+            for device in devices {
+                let label = if device.is_default {
+                    format!("{} ({})", device.name, pick(language, "default", "default"))
+                } else {
+                    device.name.clone()
+                };
+                if ui
+                    .selectable_label(selected_id == &device.id, label)
+                    .clicked()
+                    && selected_id != &device.id
+                {
+                    *selected_id = device.id.clone();
+                    changed = true;
+                }
+            }
+        })
+        .response
+        .on_hover_cursor(eframe::egui::CursorIcon::PointingHand)
+        .on_hover_text(pick(
+            language,
+            "Pilih perangkat fisik bila default direbut perangkat virtual",
+            "Pick the physical device if a virtual device stole the default",
+        ));
+    changed
 }
 
 /// Baris ringkas profil perangkat + tombol reset rekomendasi.
@@ -1891,6 +2197,7 @@ impl HubApp {
     fn record_view(&mut self, ui: &mut eframe::egui::Ui, dark: bool) {
         let colors = palette(dark);
         let lang = self.prefs.language.clone();
+        self.ensure_audio_devices();
         // Two compact columns; sticky footer is drawn by ui() below.
         ui.columns(2, |columns| {
             // Left: area, preset, FPS.
@@ -2039,17 +2346,53 @@ impl HubApp {
                 .on_hover_cursor(eframe::egui::CursorIcon::PointingHand);
                 badge(ui, dark, self.config.recording.microphone, &lang);
             });
-            let level = f32::from_bits(self.mic_level.load(Ordering::Relaxed));
-            ui.add(
-                eframe::egui::ProgressBar::new(level)
-                    .desired_width(ui.available_width() - 8.0)
-                    .desired_height(10.0),
-            )
-            .on_hover_text(pick(
+            let mic_devices = self.mic_devices.clone();
+            if audio_device_dropdown(
+                ui,
                 &lang,
-                "Level mikrofon saat ini",
-                "Current microphone level",
-            ));
+                "mic-device",
+                &mic_devices,
+                &mut self.config.recording.microphone_device_id,
+            ) {
+                self.stop_level_meter();
+                self.start_level_meter();
+            }
+            // Peringatan mikrofon kosong/akses ditolak (RC8 1.2).
+            let mic_error = self
+                .mic_open_error
+                .lock()
+                .ok()
+                .and_then(|slot| slot.clone());
+            if self.config.recording.microphone {
+                if let Some(error) = mic_error {
+                    ui.colored_label(
+                        colors.red,
+                        format!(
+                            "⚠ {}: {error}",
+                            pick(
+                                &lang,
+                                "Mikrofon tidak dapat dibuka (akses ditolak/perangkat tidak tersedia)",
+                                "Microphone cannot be opened (access denied/device unavailable)",
+                            )
+                        ),
+                    );
+                } else if !self.mic_signal_seen.load(Ordering::Relaxed)
+                    && self
+                        .level_started
+                        .is_some_and(|started| started.elapsed().as_secs() >= 2)
+                {
+                    ui.colored_label(
+                        eframe::egui::Color32::from_rgb(0xB4, 0x53, 0x09),
+                        pick(
+                            &lang,
+                            "⚠ Sinyal mikrofon kosong. Periksa pilihan perangkat di atas (mungkin perangkat virtual).",
+                            "⚠ Microphone signal is empty. Check the device choice above (possibly a virtual device).",
+                        ),
+                    );
+                }
+            }
+            let level = f32::from_bits(self.mic_level.load(Ordering::Relaxed));
+            vu_meter_row(ui, dark, &lang, pick(&lang, "mikrofon", "microphone"), level);
             volume_slider_row(
                 ui,
                 dark,
@@ -2066,17 +2409,25 @@ impl HubApp {
                 .on_hover_cursor(eframe::egui::CursorIcon::PointingHand);
                 badge(ui, dark, self.config.recording.system_audio, &lang);
             });
-            let level = f32::from_bits(self.system_level.load(Ordering::Relaxed));
-            ui.add(
-                eframe::egui::ProgressBar::new(level)
-                    .desired_width(ui.available_width() - 8.0)
-                    .desired_height(10.0),
-            )
-            .on_hover_text(pick(
+            let loopback_devices = self.loopback_devices.clone();
+            if audio_device_dropdown(
+                ui,
                 &lang,
-                "Level suara sistem saat ini",
-                "Current system audio level",
-            ));
+                "loopback-device",
+                &loopback_devices,
+                &mut self.config.recording.loopback_device_id,
+            ) {
+                self.stop_level_meter();
+                self.start_level_meter();
+            }
+            let level = f32::from_bits(self.system_level.load(Ordering::Relaxed));
+            vu_meter_row(
+                ui,
+                dark,
+                &lang,
+                pick(&lang, "suara sistem", "system audio"),
+                level,
+            );
             volume_slider_row(
                 ui,
                 dark,
@@ -2085,6 +2436,30 @@ impl HubApp {
                 &mut self.config.recording.system_volume_percent,
                 &mut self.config.recording.system_muted,
             );
+            ui.checkbox(
+                &mut self.config.recording.show_cursor,
+                pick(&lang, "Tampilkan kursor di rekaman", "Show cursor in recording"),
+            )
+            .on_hover_cursor(eframe::egui::CursorIcon::PointingHand)
+            .on_hover_text(pick(
+                &lang,
+                "Default ON: kursor mouse ikut terekam (WGC/DXGI/GDI)",
+                "Default ON: the mouse cursor is recorded (WGC/DXGI/GDI)",
+            ));
+            ui.checkbox(
+                &mut self.config.recording.save_metadata_sidecar,
+                pick(
+                    &lang,
+                    "Simpan .lcmeta.json di samping MP4",
+                    "Save .lcmeta.json beside the MP4",
+                ),
+            )
+            .on_hover_cursor(eframe::egui::CursorIcon::PointingHand)
+            .on_hover_text(pick(
+                &lang,
+                "OFF (default): metadata disimpan internal di %APPDATA%\\LukeCapture\\meta, folder hasil bersih",
+                "OFF (default): metadata is stored internally in %APPDATA%\\LukeCapture\\meta, output folder stays clean",
+            ));
             ui.add_space(4.0);
             ui.label(
                 eframe::egui::RichText::new(ui_text(&lang, "countdown"))
@@ -2125,15 +2500,8 @@ impl HubApp {
                 ui_text(&lang, "auto_save"),
             )
             .on_hover_cursor(eframe::egui::CursorIcon::PointingHand);
-            ui.label(
-                eframe::egui::RichText::new(pick(
-                    &lang,
-                    "Ctrl+Shift+Z saat rekam menandai momen zoom.",
-                    "Ctrl+Shift+Z while recording marks a zoom moment.",
-                ))
-                .size(12.0)
-                .color(colors.secondary),
-            );
+            // RC8 3.1: Zoom disembunyikan jujur (live zoom belum
+            // nyata); tidak ada lagi catatan/tombol penanda zoom.
         });
         ui.add_space(4.0);
         let profile = self.profile.clone();
@@ -2172,14 +2540,14 @@ impl HubApp {
                 )
                 .on_hover_text(pick(&lang, "Folder tujuan screenshot dan rekaman", "Destination folder for screenshots and recordings"));
                 ui.horizontal(|ui| {
-                    if hub_button(ui, dark, ui_text(&lang, "choose_folder"), pick(&lang, "Pilih folder hasil dengan dialog Windows", "Pick the output folder with the Windows dialog"), eframe::egui::vec2(160.0, 36.0), 0)
+                    if hub_button_state(ui, dark, Some(HubIcon::Folder), ui_text(&lang, "choose_folder"), pick(&lang, "Pilih folder hasil dengan dialog Windows", "Pick the output folder with the Windows dialog"), eframe::egui::vec2(160.0, 36.0), 0, true)
                         .clicked()
                         && let Some(folder) =
                             pick_folder_dialog(&self.config.resolved_output_directory())
                     {
                         self.config.output_directory = folder.display().to_string();
                     }
-                    if hub_button(ui, dark, pick(&lang, "Buka Folder Hasil", "Open Output Folder"), pick(&lang, "Buka folder hasil di Explorer", "Open the output folder in Explorer"), eframe::egui::vec2(160.0, 36.0), 0)
+                    if hub_button_state(ui, dark, Some(HubIcon::Folder), pick(&lang, "Buka Folder Hasil", "Open Output Folder"), pick(&lang, "Buka folder hasil di Explorer", "Open the output folder in Explorer"), eframe::egui::vec2(160.0, 36.0), 0, true)
                         .clicked()
                     {
                         open_captures_folder();
@@ -2266,21 +2634,169 @@ impl HubApp {
                         .strong()
                         .color(colors.text),
                 );
-                for (label, field) in [
-                    (ui_text(&lang, "capture_area"), &mut self.config.hotkeys.screenshot_region),
-                    (ui_text(&lang, "fullscreen"), &mut self.config.hotkeys.screenshot_fullscreen),
-                    (ui_text(&lang, "record_screen"), &mut self.config.hotkeys.toggle_recording),
-                ] {
+                // RC8 2.3: key-capture. Klik tombol lalu tekan
+                // kombinasi apa pun (Ctrl/Alt/Shift/Win + tombol)
+                // atau tombol khusus tunggal (F1-F12, PrintScreen,
+                // Pause, Numpad). Huruf/angka biasa tanpa modifier
+                // meminta konfirmasi eksplisit dulu.
+                let hotkey_labels = [
+                    ui_text(&lang, "capture_area"),
+                    ui_text(&lang, "fullscreen"),
+                    ui_text(&lang, "record_screen"),
+                ];
+                let mut captured: Option<(usize, String)> = None;
+                for (index, label) in hotkey_labels.iter().enumerate() {
+                    let current = match index {
+                        0 => self.config.hotkeys.screenshot_region.clone(),
+                        1 => self.config.hotkeys.screenshot_fullscreen.clone(),
+                        _ => self.config.hotkeys.toggle_recording.clone(),
+                    };
                     ui.horizontal(|ui| {
                         ui.add_sized(
                             eframe::egui::vec2(110.0, 32.0),
-                            eframe::egui::Label::new(label),
+                            eframe::egui::Label::new(*label),
                         );
-                        ui.add_sized(
-                            eframe::egui::vec2(180.0, 32.0),
-                            eframe::egui::TextEdit::singleline(field),
+                        let capturing = self.hotkey_capture == Some(index);
+                        let button_label = if capturing {
+                            pick(&lang, "Tekan tombol...", "Press a key...").to_string()
+                        } else {
+                            current.clone()
+                        };
+                        if hub_button_state(
+                            ui,
+                            dark,
+                            Some(HubIcon::Settings),
+                            &button_label,
+                            pick(
+                                &lang,
+                                "Klik lalu tekan kombinasi tombol baru (Esc batal)",
+                                "Click then press the new key combination (Esc cancels)",
+                            ),
+                            eframe::egui::vec2(200.0, 32.0),
+                            if capturing { 1 } else { 0 },
+                            true,
                         )
-                        .on_hover_text(pick(&lang, "Contoh: Ctrl+Shift+S, Alt+F9", "Example: Ctrl+Shift+S, Alt+F9"));
+                        .clicked()
+                        {
+                            self.hotkey_capture = if capturing { None } else { Some(index) };
+                            self.hotkey_pending_plain = None;
+                        }
+                    });
+                }
+                if let Some(index) = self.hotkey_capture {
+                    let pressed = ui.input(|input| {
+                        input.events.iter().find_map(|event| match event {
+                            eframe::egui::Event::Key {
+                                key,
+                                pressed: true,
+                                modifiers,
+                                ..
+                            } => Some((*key, *modifiers)),
+                            _ => None,
+                        })
+                    });
+                    if let Some((key, modifiers)) = pressed {
+                        if key == eframe::egui::Key::Escape {
+                            self.hotkey_capture = None;
+                        } else if let Some(name) = egui_key_name(key) {
+                            let mut parts: Vec<&str> = Vec::new();
+                            if modifiers.ctrl {
+                                parts.push("Ctrl");
+                            }
+                            if modifiers.alt {
+                                parts.push("Alt");
+                            }
+                            if modifiers.shift {
+                                parts.push("Shift");
+                            }
+                            if modifiers.mac_cmd {
+                                parts.push("Win");
+                            }
+                            parts.push(&name);
+                            let combo = parts.join("+");
+                            match hotkey_capture_verdict(&combo) {
+                                HotkeyCaptureVerdict::Accept => {
+                                    captured = Some((index, combo));
+                                    self.hotkey_capture = None;
+                                }
+                                HotkeyCaptureVerdict::NeedsPlainKeyConfirmation => {
+                                    self.hotkey_pending_plain = Some((index, combo));
+                                    self.hotkey_capture = None;
+                                }
+                                HotkeyCaptureVerdict::Reject => {
+                                    self.status = format!(
+                                        "{}: {combo}",
+                                        pick(
+                                            &lang,
+                                            "Tombol tidak didukung sebagai hotkey",
+                                            "Key not supported as a hotkey",
+                                        )
+                                    );
+                                    self.hotkey_capture = None;
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some((index, combo)) = captured {
+                    match index {
+                        0 => self.config.hotkeys.screenshot_region = combo,
+                        1 => self.config.hotkeys.screenshot_fullscreen = combo,
+                        _ => self.config.hotkeys.toggle_recording = combo,
+                    }
+                    self.status = pick(
+                        &lang,
+                        "Hotkey baru tercatat. Tekan Simpan Pengaturan; langsung aktif tanpa restart.",
+                        "New hotkey captured. Press Save Settings; it applies immediately without restart.",
+                    )
+                    .to_string();
+                }
+                if let Some((index, combo)) = self.hotkey_pending_plain.clone() {
+                    ui.colored_label(
+                        eframe::egui::Color32::from_rgb(0xB4, 0x53, 0x09),
+                        format!(
+                            "⚠ {}",
+                            pick(
+                                &lang,
+                                "Hotkey huruf/angka biasa tanpa Ctrl/Alt/Shift akan merebut tombol itu di semua aplikasi.",
+                                "A plain letter/digit hotkey without Ctrl/Alt/Shift will steal that key in every app.",
+                            )
+                        ),
+                    );
+                    ui.horizontal(|ui| {
+                        if hub_button_state(
+                            ui,
+                            dark,
+                            Some(HubIcon::Check),
+                            &format!("{} {combo}", pick(&lang, "Tetap pakai", "Use anyway")),
+                            pick(&lang, "Konfirmasi hotkey tombol biasa", "Confirm plain-key hotkey"),
+                            eframe::egui::vec2(200.0, 36.0),
+                            2,
+                            true,
+                        )
+                        .clicked()
+                        {
+                            match index {
+                                0 => self.config.hotkeys.screenshot_region = combo.clone(),
+                                1 => self.config.hotkeys.screenshot_fullscreen = combo.clone(),
+                                _ => self.config.hotkeys.toggle_recording = combo.clone(),
+                            }
+                            self.hotkey_pending_plain = None;
+                        }
+                        if hub_button_state(
+                            ui,
+                            dark,
+                            Some(HubIcon::Back),
+                            pick(&lang, "Batal", "Cancel"),
+                            pick(&lang, "Batalkan hotkey tombol biasa", "Cancel plain-key hotkey"),
+                            eframe::egui::vec2(120.0, 36.0),
+                            0,
+                            true,
+                        )
+                        .clicked()
+                        {
+                            self.hotkey_pending_plain = None;
+                        }
                     });
                 }
                 ui.checkbox(&mut self.config.hotkeys.print_screen, pick(&lang, "PrintScreen = Ambil Area", "PrintScreen = Capture Area"))
@@ -2338,6 +2854,9 @@ impl HubApp {
                         self.ask_save_record = self.prefs.ask_save_location;
                         let was_tray = load_ui_prefs().close_to_tray;
                         self.save_all();
+                        // RC8 2.3: tray memuat ulang hotkey dari
+                        // config tanpa restart aplikasi.
+                        signal_named_event(w!("Local\\LukeCapture.ReloadHotkeys"));
                         // Apply tray toggle immediately.
                         if self.prefs.close_to_tray && !was_tray {
                             spawn_mode("--tray");
@@ -2629,7 +3148,11 @@ fn run_hub(initial_view: HubView) -> Result<(), String> {
     let mut config = if let Some(message) = load.dialog_message() {
         let title: Vec<u16> = load.dialog_title().encode_utf16().chain([0]).collect();
         let body: Vec<u16> = format!(
-            "{message}\n\nPilih Yes = Reset ke Default sekarang.\nPilih No = lanjut tanpa mengubah berkas (perbaiki manual; Simpan Pengaturan ditolak sampai berkas valid)."
+            "{message}\n\n{}",
+            tr(
+                "Pilih Yes = Reset ke Default sekarang.\nPilih No = lanjut tanpa mengubah berkas (perbaiki manual; Simpan Pengaturan ditolak sampai berkas valid).",
+                "Choose Yes = Reset to Default now.\nChoose No = continue without changing the file (fix it manually; Save Settings is refused until the file is valid).",
+            )
         )
         .encode_utf16()
         .chain([0])
@@ -2754,8 +3277,14 @@ fn run_tray() -> Result<(), String> {
                 spawn_mode("--hub");
             }
             toast(
-                "Luke Capture sudah berjalan",
-                "Control Hub dibuka dari system tray.",
+                tr(
+                    "Luke Capture sudah berjalan",
+                    "Luke Capture is already running",
+                ),
+                tr(
+                    "Control Hub dibuka dari system tray.",
+                    "Control Hub opened from the system tray.",
+                ),
             );
             return Ok(());
         }
@@ -2799,6 +3328,25 @@ fn run_tray() -> Result<(), String> {
 
         add_tray_icon(hwnd)?;
         register_hotkeys(hwnd);
+        // RC8 2.3: Pengaturan memberi sinyal sesudah Simpan;
+        // tray membaca ulang config dan mendaftarkan ulang
+        // hotkey langsung, tanpa restart.
+        let reload_hwnd = hwnd.0 as isize;
+        std::thread::spawn(move || {
+            if let Ok(event) =
+                CreateEventW(None, false, false, w!("Local\\LukeCapture.ReloadHotkeys"))
+            {
+                loop {
+                    let _ = WaitForSingleObject(event, INFINITE);
+                    let _ = PostMessageW(
+                        Some(HWND(reload_hwnd as *mut c_void)),
+                        WM_APP + 77,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            }
+        });
         // Hub "Keluar" asks the tray to close everything via this event.
         let tray_hwnd = hwnd.0 as isize;
         std::thread::spawn(move || {
@@ -2838,6 +3386,20 @@ fn run_tray() -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn unregister_hotkeys(hwnd: HWND) {
+    // SAFETY: mencabut ID hotkey milik proses tray ini sendiri.
+    unsafe {
+        for id in [
+            HOTKEY_REGION,
+            HOTKEY_FULLSCREEN,
+            HOTKEY_RECORD,
+            HOTKEY_PRINT_SCREEN,
+        ] {
+            let _ = UnregisterHotKey(Some(hwnd), id);
+        }
+    }
 }
 
 fn register_hotkeys(hwnd: HWND) {
@@ -2880,13 +3442,8 @@ fn register_hotkeys(hwnd: HWND) {
                 failed.push(format!("{name} ({})", parsed.label));
             }
         }
-        // Fixed zoom marker; a user hotkey on Ctrl+Shift+Z is reported by
-        // hotkey_problems above and this registration then fails cleanly.
-        if RegisterHotKey(Some(hwnd), HOTKEY_ZOOM, MOD_CONTROL | MOD_SHIFT, 'Z' as u32).is_err()
-            && !failed.iter().any(|item| item.contains("Ctrl+Shift+Z"))
-        {
-            failed.push("Penanda zoom (Ctrl+Shift+Z)".to_string());
-        }
+        // RC8 3.1: Zoom disembunyikan; Ctrl+Shift+Z bebas dipakai
+        // pengguna sebagai hotkey sendiri.
         if hotkeys.print_screen
             && RegisterHotKey(
                 Some(hwnd),
@@ -2901,13 +3458,23 @@ fn register_hotkeys(hwnd: HWND) {
     }
     if !failed.is_empty() {
         let message = format!(
-            "Hotkey gagal didaftarkan (konflik aplikasi lain): {}",
+            "{}: {}",
+            tr(
+                "Hotkey gagal didaftarkan (konflik aplikasi lain)",
+                "Hotkey registration failed (conflict with another app)",
+            ),
             failed.join(", ")
         );
         crate::logging::log(&message);
         // K3: toast has its own window proc; destroying it can never
         // PostQuitMessage the tray loop.
-        toast("Luke Capture - Hotkey konflik", &message);
+        toast(
+            tr(
+                "Luke Capture - Hotkey konflik",
+                "Luke Capture - Hotkey conflict",
+            ),
+            &message,
+        );
     }
 }
 
@@ -2925,9 +3492,12 @@ fn tray_icon_data(hwnd: HWND) -> NOTIFYICONDATAW {
         data.hIcon = LoadIconW(Some(instance.into()), PCWSTR(1 as _))
             .unwrap_or_else(|_| LoadIconW(None, IDI_APPLICATION).unwrap_or_default());
     }
-    let tip: Vec<u16> = "Luke Capture - klik kiri Control Hub, klik kanan menu"
-        .encode_utf16()
-        .collect();
+    let tip: Vec<u16> = tr(
+        "Luke Capture - klik kiri Control Hub, klik kanan menu",
+        "Luke Capture - left-click Control Hub, right-click menu",
+    )
+    .encode_utf16()
+    .collect();
     data.szTip[..tip.len()].copy_from_slice(&tip);
     data
 }
@@ -2974,30 +3544,25 @@ unsafe extern "system" fn tray_window_proc(
                 }
                 LRESULT(0)
             }
+            // Reload hotkey dari Pengaturan (RC8 2.3).
+            x if x == WM_APP + 77 => {
+                if let Ok(config) = Config::load(&default_config_path()) {
+                    TRAY_STATE.with(|state| {
+                        if let Some(state) = state.borrow_mut().as_mut() {
+                            state.config = config;
+                        }
+                    });
+                }
+                unregister_hotkeys(hwnd);
+                register_hotkeys(hwnd);
+                crate::logging::log("tray: hotkey dimuat ulang dari config");
+                LRESULT(0)
+            }
             WM_HOTKEY => {
                 match wparam.0 as i32 {
                     HOTKEY_REGION | HOTKEY_PRINT_SCREEN => spawn_mode("--overlay"),
                     HOTKEY_FULLSCREEN => spawn_mode("--fullscreen"),
                     HOTKEY_RECORD => toggle_recording(),
-                    HOTKEY_ZOOM => {
-                        // Append (never overwrite): many markers per recording,
-                        // merged into .lcmeta.json by the record process.
-                        match append_zoom_marker() {
-                            Ok(()) => {
-                                std::thread::spawn(|| {
-                                    toast("Luke Capture", "Penanda zoom dicatat.")
-                                });
-                            }
-                            Err(error) => {
-                                crate::logging::log(&format!(
-                                    "Penanda zoom gagal dicatat: {error}"
-                                ));
-                                std::thread::spawn(|| {
-                                    toast("Luke Capture", "Penanda zoom gagal dicatat.")
-                                });
-                            }
-                        }
-                    }
                     _ => {}
                 }
                 LRESULT(0)
@@ -3165,16 +3730,28 @@ pub fn spawn_mode_args_list(mode: &str, arguments: &[&str]) {
             Ok(child)
         });
     if let Err(error) = result {
-        let message = format!("Mode {mode} gagal dibuka: {error}");
+        let message = format!(
+            "{} {mode}: {error}",
+            tr("Mode gagal dibuka", "Failed to open mode")
+        );
         crate::logging::log(&message);
-        show_error_box("Luke Capture gagal membuka fitur", &message);
+        show_error_box(
+            tr(
+                "Luke Capture gagal membuka fitur",
+                "Luke Capture failed to open a feature",
+            ),
+            &message,
+        );
     }
 }
 
 fn open_path(path: &std::path::Path) {
     let result = Command::new("explorer.exe").arg(path).spawn();
     if let Err(error) = result {
-        let message = format!("Folder/file gagal dibuka: {error}");
+        let message = format!(
+            "{}: {error}",
+            tr("Folder/file gagal dibuka", "Failed to open folder/file")
+        );
         crate::logging::log(&message);
         show_error_box("Luke Capture", &message);
     }
@@ -3186,7 +3763,13 @@ fn open_captures_folder() {
     if let Err(error) = std::fs::create_dir_all(&directory) {
         show_error_box(
             "Luke Capture",
-            &format!("Folder output gagal dibuat: {error}"),
+            &format!(
+                "{}: {error}",
+                tr(
+                    "Folder output gagal dibuat",
+                    "Failed to create output folder"
+                )
+            ),
         );
         return;
     }
@@ -3198,7 +3781,13 @@ fn open_settings() {
     if !path.exists() {
         let config = Config::default();
         if let Err(error) = config.save(&path) {
-            show_error_box("Luke Capture", &format!("Config gagal dibuat: {error}"));
+            show_error_box(
+                "Luke Capture",
+                &format!(
+                    "{}: {error}",
+                    tr("Config gagal dibuat", "Failed to create config")
+                ),
+            );
             return;
         }
     }
@@ -3255,7 +3844,17 @@ unsafe extern "system" fn toast_window_proc(
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
 }
 
+/// Notifikasi tray. RC8 2.4: sleep masa hidup balloon berjalan
+/// di thread sendiri, TIDAK memblokir UI/tray thread pemanggil.
 pub fn toast(title: &str, message: &str) {
+    let title = title.to_string();
+    let message = message.to_string();
+    std::thread::spawn(move || toast_blocking(&title, &message));
+}
+
+/// Varian blocking untuk mode --toast terpisah (proses tidak
+/// boleh keluar sebelum balloon tampil).
+pub fn toast_blocking(title: &str, message: &str) {
     unsafe {
         let instance = GetModuleHandleW(None).unwrap_or_default();
         let class_name = w!("LukeCaptureToastWindow");
@@ -3333,25 +3932,6 @@ pub fn capture_gdi_cursor(rect: Rect, include_cursor: bool) -> Result<ImageBuffe
             SRCCOPY | CAPTUREBLT,
         );
 
-        if include_cursor && copied.is_ok() {
-            let mut cursor = CURSORINFO {
-                cbSize: std::mem::size_of::<CURSORINFO>() as u32,
-                ..Default::default()
-            };
-            if GetCursorInfo(&mut cursor).is_ok() && cursor.flags.0 & 1 != 0 {
-                let _ = DrawIconEx(
-                    memory_dc,
-                    cursor.ptScreenPos.x - rect.x,
-                    cursor.ptScreenPos.y - rect.y,
-                    cursor.hCursor.into(),
-                    0,
-                    0,
-                    0,
-                    None,
-                    DI_NORMAL,
-                );
-            }
-        }
         let mut info = BITMAPINFO::default();
         info.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
         info.bmiHeader.biWidth = rect.width as i32;
@@ -3379,6 +3959,18 @@ pub fn capture_gdi_cursor(rect: Rect, include_cursor: bool) -> Result<ImageBuffe
         let _ = DeleteDC(memory_dc);
         ReleaseDC(None, screen_dc);
 
+        if include_cursor && copied.is_ok() && lines != 0 {
+            // RC8 2.2: gambar manual dengan hotspot dikurangkan
+            // (DrawIconEx lama menaruh sudut kiri-atas ikon di
+            // posisi klik, meleset sejauh hotspot).
+            crate::capture::windows::draw_cursor_into_pixels(
+                &mut bgra,
+                rect.width,
+                rect.height,
+                rect,
+                true,
+            );
+        }
         if copied.is_err() || lines == 0 {
             return Err("Screenshot GDI gagal. Coba tutup aplikasi fullscreen eksklusif atau gunakan mode monitor lain.".to_string());
         }
@@ -3587,8 +4179,8 @@ fn quick_action_bar(path: &Path, image: &ImageBuffer, temporary: bool) {
     loop {
         let body = match &saved_path {
             Some(saved) => format!(
-                "{}:\n{}",
-                tr("Screenshot tersimpan", "Screenshot saved"),
+                "✓ {}:\n{}",
+                tr("Tersimpan di", "Saved to"),
                 saved.display()
             ),
             None => tr(
@@ -3600,16 +4192,23 @@ fn quick_action_bar(path: &Path, image: &ImageBuffer, temporary: bool) {
         // Salin (indeks 0) ditangani di dalam dialog: hijau
         // "✓ Tersalin!" 1,8 detik + toast, dialog tetap terbuka
         // (master 3.3). Cabang Some(0) tidak pernah tercapai.
+        // RC8 2.4: sesudah tersimpan ada Buka Folder + Salin Path.
+        let mut buttons: Vec<&str> = vec![
+            tr("Salin", "Copy"),
+            tr("Simpan", "Save"),
+            "Edit",
+            tr("Sematkan", "Pin"),
+        ];
+        if saved_path.is_some() {
+            buttons.push(tr("Buka Folder", "Open Folder"));
+            buttons.push(tr("Salin Path", "Copy Path"));
+        }
+        buttons.push(tr("Menu Utama", "Main Menu"));
+        let main_menu_index = buttons.len() - 1;
         match action_dialog_with_copy(
             tr("Screenshot Selesai", "Screenshot Done"),
             &body,
-            &[
-                tr("Salin", "Copy"),
-                tr("Simpan", "Save"),
-                "Edit",
-                tr("Sematkan", "Pin"),
-                tr("Menu Utama", "Main Menu"),
-            ],
+            &buttons,
             0,
             ActionCopy::Image(image.clone()),
         ) {
@@ -3669,10 +4268,36 @@ fn quick_action_bar(path: &Path, image: &ImageBuffer, temporary: bool) {
                 return;
             }
             Some(3) => spawn_mode_args("--pin", &path.display().to_string()),
-            Some(4) => {
+            Some(index) if index == main_menu_index => {
                 spawn_mode("--hub");
                 bring_window_to_foreground(w!("Luke Capture"));
                 return;
+            }
+            Some(4) if saved_path.is_some() => {
+                if let Some(saved) = &saved_path {
+                    let select = format!("/select,{}", saved.display());
+                    if let Err(error) = Command::new("explorer.exe").arg(select).spawn() {
+                        crate::logging::log(&format!("Folder hasil gagal dibuka: {error}"));
+                        toast(
+                            "Luke Capture",
+                            tr("Gagal membuka folder.", "Failed to open the folder."),
+                        );
+                    }
+                }
+            }
+            Some(5) if saved_path.is_some() => {
+                if let Some(saved) = &saved_path {
+                    match copy_text_to_clipboard(&saved.display().to_string()) {
+                        Ok(()) => toast(
+                            "Luke Capture",
+                            tr(
+                                "✓ Path tersalin ke clipboard.",
+                                "✓ Path copied to clipboard.",
+                            ),
+                        ),
+                        Err(error) => toast("Luke Capture", &error),
+                    }
+                }
             }
             _ => {
                 // Esc/X: Hub back to the foreground, never a dead end.

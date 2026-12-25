@@ -2265,6 +2265,72 @@ pub fn format_bytes_id(bytes: u64) -> String {
 // Tests
 // ---------------------------------------------------------------------------
 
+/// Kebijakan sesi edit teks inline (RC8 2.1), murni dan teruji
+/// multi-frame tanpa egui:
+///
+/// - Fokus diminta tepat sekali di awal sesi, tidak pernah
+///   diulang tiap frame (request_focus berulang mereset kursor/
+///   seleksi dan membuat kotak tampak muncul-hilang).
+/// - Selama sesi aktif, shortcut huruf tunggal alat dan
+///   Ctrl+S/Z/Y/C editor diblokir; hanya Ctrl+Enter/Esc yang
+///   menyelesaikan sesi. Ketikan huruf adalah teks, bukan alat.
+/// - Klik di dalam kotak edit tidak pernah menutup sesi; hanya
+///   klik di luar kotak yang menyelesaikannya.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InlineTextPolicy {
+    focus_requested: bool,
+    had_focus: bool,
+}
+
+impl InlineTextPolicy {
+    pub fn new() -> Self {
+        Self {
+            focus_requested: false,
+            had_focus: false,
+        }
+    }
+
+    /// true tepat pada frame pertama sesi (minta fokus sekali).
+    pub fn should_request_focus(&mut self) -> bool {
+        if self.focus_requested {
+            false
+        } else {
+            self.focus_requested = true;
+            true
+        }
+    }
+
+    pub fn note_focus(&mut self, has_focus: bool) {
+        if has_focus {
+            self.had_focus = true;
+        }
+    }
+
+    /// Sesi selesai karena fokus hilang hanya bila fokus pernah
+    /// benar-benar dimiliki (frame pertama tidak menutup sesi).
+    pub fn should_finish_on_focus_loss(&self, lost_focus: bool) -> bool {
+        lost_focus && self.had_focus
+    }
+
+    /// Klik pointer pada posisi (x, y) terhadap kotak edit
+    /// (min_x, min_y, max_x, max_y): di dalam = tetap mengedit.
+    pub fn click_inside_edit_box(box_rect: (f32, f32, f32, f32), x: f32, y: f32) -> bool {
+        x >= box_rect.0 && x <= box_rect.2 && y >= box_rect.1 && y <= box_rect.3
+    }
+
+    /// Selama sesi inline aktif, semua shortcut editor selain
+    /// penyelesaian sesi diblokir.
+    pub fn editor_shortcut_blocked(inline_active: bool) -> bool {
+        inline_active
+    }
+}
+
+impl Default for InlineTextPolicy {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2841,5 +2907,29 @@ mod tests {
             (100..=155).contains(&value),
             "blur besar harus rata-rata ~127, dapat {value}"
         );
+    }
+
+    #[test]
+    fn inline_text_focus_retention_multi_frame_dan_blokir_shortcut() {
+        let mut policy = InlineTextPolicy::new();
+        // Fokus diminta tepat sekali, lalu ditahan antar-frame.
+        assert!(policy.should_request_focus());
+        for _ in 0..60 {
+            assert!(!policy.should_request_focus());
+        }
+        // Fokus hilang sebelum pernah fokus: sesi tidak ditutup.
+        assert!(!policy.should_finish_on_focus_loss(true));
+        policy.note_focus(true);
+        assert!(policy.should_finish_on_focus_loss(true));
+        assert!(!policy.should_finish_on_focus_loss(false));
+        // Klik di dalam kotak tidak menutup; di luar menutup.
+        let rect = (100.0, 50.0, 300.0, 90.0);
+        assert!(InlineTextPolicy::click_inside_edit_box(rect, 150.0, 70.0));
+        assert!(InlineTextPolicy::click_inside_edit_box(rect, 100.0, 50.0));
+        assert!(!InlineTextPolicy::click_inside_edit_box(rect, 320.0, 70.0));
+        assert!(!InlineTextPolicy::click_inside_edit_box(rect, 150.0, 120.0));
+        // Shortcut alat terblokir selama sesi aktif.
+        assert!(InlineTextPolicy::editor_shortcut_blocked(true));
+        assert!(!InlineTextPolicy::editor_shortcut_blocked(false));
     }
 }

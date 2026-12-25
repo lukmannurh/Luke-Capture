@@ -1,10 +1,10 @@
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
   <!-- T4 RC6: ProductVersion mengikuti versi rilis numerik
-       (Cargo 2.0.0-rc.7 -> 2.0.0.7) agar MajorUpgrade dan
+       (Cargo 2.0.0-rc.8 -> 2.0.0.8) agar MajorUpgrade dan
        Add/Remove Programs akurat. Perbarui bersama Cargo.toml.
        Installer ini TIDAK membuat entri Startup, Scheduled Task,
        atau Windows Service. -->
-  <Package Name="Luke Capture" Manufacturer="Lukman Nurhakim" Version="2.0.0.7" UpgradeCode="7F3D2E4A-9B61-4C2D-8E5A-1A2B3C4D5E70" Scope="perUser">
+  <Package Name="Luke Capture" Manufacturer="Lukman Nurhakim" Version="2.0.0.8" UpgradeCode="7F3D2E4A-9B61-4C2D-8E5A-1A2B3C4D5E70" Scope="perUser">
     <MajorUpgrade DowngradeErrorMessage="A newer version of Luke Capture is already installed." />
     <MediaTemplate EmbedCab="yes" />
     <StandardDirectory Id="LocalAppDataFolder">
@@ -49,7 +49,10 @@
          Karena itu dipakai custom action deferred khusus uninstall
          (bukan major upgrade: UPGRADINGPRODUCTCODE kosong), jalan
          sebagai pengguna (HKCU benar), Return=ignore karena nilai
-         boleh tidak ada. Dibuktikan CI "dummy Run -> uninstall MSI". -->
+         boleh tidak ada. Dibuktikan CI "dummy Run -> uninstall MSI".
+         RC8: Return="ignore" diverifikasi tetap ada dan disengaja:
+         reg.exe delete gagal (exit 1) bila nilai Run tidak ada,
+         dan kegagalan itu tidak boleh menggagalkan uninstall. -->
     <CustomAction Id="RemoveRunValueOnUninstall" Directory="INSTALLFOLDER" ExeCommand="[SystemFolder]reg.exe delete &quot;HKCU\Software\Microsoft\Windows\CurrentVersion\Run&quot; /v LukeCapture /f" Execute="deferred" Impersonate="yes" Return="ignore" />
     <InstallExecuteSequence>
       <Custom Action="RemoveRunValueOnUninstall" After="InstallInitialize" Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />

@@ -440,7 +440,7 @@ Kelemahan yang harus diakui:
 
 ## 16. Agenda M2 yang dicatat, belum dikerjakan
 
-- Pecah `src/windows_app.rs` ke submodul `app/`, `capture/`, `editor_image/`, dan modul terkait sebelum menambah fitur editor.
+- (Selesai) Kode Windows dipecah ke submodul `app/`, `capture/`, `editor_image/`, dan modul terkait.
 - Tambahkan ikon `.ico` untuk executable dan system tray.
 - Gunakan ikon vektor egui, bukan simbol atau emoji Unicode, agar aman di Windows 10 LTSC tanpa `default_fonts`.
 - Evaluasi ulang ukuran binary dan glyph font sistem setelah hasil uji fisik M1.
@@ -448,7 +448,7 @@ Kelemahan yang harus diakui:
 
 ## 17. Status implementasi v1.0.0-rc1
 
-- `src/windows_app.rs` sudah dipecah: `src/app/` (tray/overlay/record), `src/capture/` (kebijakan + WGC/DXGI/GDI), `src/editor_image/` (model + UI egui), `src/editor_video/` (model + Source Reader + UI), `src/audio/` (PCM/mix/resample + WASAPI), `src/encode/` (argumen FFmpeg + Media Foundation writer).
+- Kode Windows sudah dipecah: `src/app/` (tray/overlay/record), `src/capture/` (kebijakan + WGC/DXGI/GDI), `src/editor_image/` (model + UI egui), `src/editor_video/` (model + Source Reader + UI), `src/audio/` (PCM/mix/resample + WASAPI), `src/encode/` (argumen FFmpeg + Media Foundation writer).
 - Ikon `.ico` tertanam lewat `build.rs`/`embed-resource`; toolbar editor memakai ikon vektor painter egui.
 - Capture screenshot dan video memakai rantai WGC -> DXGI -> GDI dengan deteksi build OS.
 - Recorder: thread capture/audio/encoder terpisah, bounded channel 4 packet, drop frame terkontrol, timestamp monotonik aktif, NV12, Media Foundation H.264/AAC, WASAPI loopback/mikrofon, floating toolbar.
@@ -479,3 +479,26 @@ Kelemahan yang harus diakui:
 - T4/T5: MSI `ProductVersion` 2.0.0.6; `build.rs` mengenerate
   `VS_FIXEDFILEINFO` FileVersion/ProductVersion dan menyamakan
   `assemblyIdentity` manifest dari versi Cargo (2.0.0-rc.6 -> 2.0.0.6).
+
+
+## 19. Status implementasi v2.0.0-rc8
+
+- Source Reader video memakai `MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING`
+  dengan fallback NV12/YUY2 + konversi BT.601 sendiri; thumbnail Review
+  dan trim diverifikasi CI (`--thumbnail-test`, `--trim-test`).
+- Audio: resampler stateful 44,1->48 kHz, antrean sampel hasil mix,
+  timestamp dari sampel kumulatif, soft limiter, dropdown perangkat
+  mikrofon/loopback, peringatan sinyal kosong/akses ditolak.
+- Slider volume dan meter level (VU) terpisah berlabel; tanda 100%.
+- Kursor rekaman default ON (WGC `IsCursorCaptureEnabled`, gambar
+  manual hotspot-correct untuk DXGI/GDI).
+- Hotkey key-capture bebas, langsung aktif tanpa restart (event
+  reload ke tray); huruf biasa butuh konfirmasi.
+- Toolbar rekam minimalis 408x48 semi-transparan auto-dim, drag di
+  area non-tombol, `WDA_EXCLUDEFROMCAPTURE`; Zoom disembunyikan
+  sampai live zoom nyata ada.
+- `.lcmeta.json` default internal `%APPDATA%\LukeCapture\meta`.
+- Installer: pilihan bahasa Indonesia/English ditulis ke config
+  instalasi pertama; folder Pictures di-resolve aplikasi via
+  `SHGetKnownFolderPath(FOLDERID_Pictures)`, tanpa hardcode
+  `USERPROFILE`.

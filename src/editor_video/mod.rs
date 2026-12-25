@@ -524,6 +524,83 @@ impl fmt::Display for VideoEditError {
 
 impl std::error::Error for VideoEditError {}
 
+/// Format frame mentah yang dapat diminta dari Source Reader
+/// bila konversi RGB32 ditolak decoder (0xC00D36B4, RC8 1.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RawFrameFormat {
+    Rgb32,
+    Nv12,
+    Yuy2,
+}
+
+fn yuv_to_rgba(y: f32, u: f32, v: f32) -> [u8; 4] {
+    // BT.601 limited range (standar MF untuk H.264 layar).
+    let y = (y - 16.0) * 1.164;
+    let u = u - 128.0;
+    let v = v - 128.0;
+    let r = y + 1.596 * v;
+    let g = y - 0.813 * v - 0.391 * u;
+    let b = y + 2.018 * u;
+    [
+        r.clamp(0.0, 255.0).round() as u8,
+        g.clamp(0.0, 255.0).round() as u8,
+        b.clamp(0.0, 255.0).round() as u8,
+        255,
+    ]
+}
+
+/// Konversi frame NV12 (Y plane + UV interleaved setengah
+/// resolusi) menjadi RGBA rapat top-down. `stride` adalah pitch
+/// baris Y dalam byte (>= width); UV plane mulai sesudah
+/// `stride * height` byte. Mengembalikan None bila buffer kurang.
+pub fn nv12_to_rgba(bytes: &[u8], width: u32, height: u32, stride: usize) -> Option<Vec<u8>> {
+    let width = width as usize;
+    let height = height as usize;
+    if width == 0 || height == 0 || stride < width {
+        return None;
+    }
+    let uv_offset = stride.checked_mul(height)?;
+    let uv_rows = height.div_ceil(2);
+    if bytes.len() < uv_offset + stride * uv_rows {
+        return None;
+    }
+    let mut rgba = Vec::with_capacity(width * height * 4);
+    for row in 0..height {
+        for column in 0..width {
+            let y = bytes[row * stride + column] as f32;
+            let uv_index = uv_offset + (row / 2) * stride + (column / 2) * 2;
+            let u = bytes[uv_index] as f32;
+            let v = bytes[uv_index + 1] as f32;
+            rgba.extend_from_slice(&yuv_to_rgba(y, u, v));
+        }
+    }
+    Some(rgba)
+}
+
+/// Konversi frame YUY2 (packed Y0 U Y1 V) menjadi RGBA rapat
+/// top-down. `stride` pitch baris dalam byte (>= width * 2).
+pub fn yuy2_to_rgba(bytes: &[u8], width: u32, height: u32, stride: usize) -> Option<Vec<u8>> {
+    let width = width as usize;
+    let height = height as usize;
+    if width == 0 || height == 0 || stride < width * 2 {
+        return None;
+    }
+    if bytes.len() < stride * height {
+        return None;
+    }
+    let mut rgba = Vec::with_capacity(width * height * 4);
+    for row in 0..height {
+        for column in 0..width {
+            let pair = row * stride + (column / 2) * 4;
+            let y = bytes[pair + (column % 2) * 2] as f32;
+            let u = bytes[pair + 1] as f32;
+            let v = bytes[pair + 3] as f32;
+            rgba.extend_from_slice(&yuv_to_rgba(y, u, v));
+        }
+    }
+    Some(rgba)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -635,5 +712,23 @@ mod tests {
             timeline.set_zoom(1_000_000.0),
             TimelineState::MAX_PIXELS_PER_SECOND
         );
+    }
+
+    #[test]
+    fn nv12_dan_yuy2_ke_rgba_warna_dasar() {
+        // NV12 2x2 abu-abu netral Y=128,U=V=128 -> RGB ~130.
+        let nv12 = [128u8, 128, 128, 128, 128, 128];
+        let rgba = nv12_to_rgba(&nv12, 2, 2, 2).unwrap();
+        assert_eq!(rgba.len(), 16);
+        assert!(rgba.chunks_exact(4).all(|px| px[3] == 255));
+        assert!((rgba[0] as i32 - 130).abs() <= 2, "{rgba:?}");
+        // YUY2 merah BT.601: Y=81,U=90,V=240 -> R tinggi, G/B rendah.
+        let yuy2 = [81u8, 90, 81, 240];
+        let rgba = yuy2_to_rgba(&yuy2, 2, 1, 4).unwrap();
+        assert!(rgba[0] > 200 && rgba[1] < 60 && rgba[2] < 60, "{rgba:?}");
+        // Buffer kurang / stride salah -> None, bukan panic.
+        assert!(nv12_to_rgba(&[0u8; 3], 2, 2, 2).is_none());
+        assert!(yuy2_to_rgba(&[0u8; 3], 2, 1, 4).is_none());
+        assert!(nv12_to_rgba(&nv12, 2, 2, 1).is_none());
     }
 }

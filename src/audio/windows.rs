@@ -9,8 +9,8 @@
 //! status paket (sunyi/diskontinuitas) dilaporkan lewat `AudioRead`.
 
 use crate::audio::{
-    AudioFormat, AudioRead, PcmSampleFormat, classify_wasapi_format, decode_pcm_bytes_to_f32,
-    resample_linear_to_target,
+    AudioFormat, AudioRead, PcmSampleFormat, StatefulResampler, classify_wasapi_format,
+    decode_pcm_bytes_to_f32,
 };
 use crate::encode::format_hresult;
 use windows::Win32::Media::Audio::*;
@@ -51,38 +51,183 @@ pub struct WasapiCapture {
     format: AudioFormat,
     sample_format: PcmSampleFormat,
     block_align: u16,
+    /// Resampler stateful RC8: fase kontinu antar-paket WASAPI
+    /// (stateless lama = diskontinuitas berkala = kresek).
+    /// RefCell karena `read_normalized_status` meminjam &self dan
+    /// capture ini memang hanya dipakai satu thread.
+    resampler: std::cell::RefCell<StatefulResampler>,
     _not_send: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+/// Satu perangkat audio aktif untuk dropdown Pre-Record (RC8).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioDeviceInfo {
+    /// ID endpoint WASAPI stabil (disimpan di config.toml).
+    pub id: String,
+    /// Nama ramah, mis. "Microphone (Realtek(R) Audio)".
+    pub name: String,
+    pub is_default: bool,
+}
+
+fn init_com() -> Result<(), String> {
+    // SAFETY: inisialisasi COM thread ini; RPC_E_CHANGED_MODE
+    // berarti apartment sudah ada dan tetap dapat dipakai.
+    let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    if hr.is_err() && hr != windows::Win32::Foundation::RPC_E_CHANGED_MODE {
+        return Err(format!(
+            "CoInitializeEx audio gagal (HRESULT {})",
+            format_hresult(hr.0)
+        ));
+    }
+    Ok(())
+}
+
+fn device_enumerator() -> Result<IMMDeviceEnumerator, String> {
+    // SAFETY: CLSID enumerator MMDevice standar Windows.
+    unsafe {
+        CoCreateInstance(
+            &CLSID_MM_DEVICE_ENUMERATOR,
+            None::<&windows::core::IUnknown>,
+            CLSCTX_ALL,
+        )
+        .map_err(|error| wasapi_error("Enumerator audio gagal", error))
+    }
+}
+
+/// Nama ramah perangkat dari property store
+/// (PKEY_Device_FriendlyName); fallback ID bila tidak terbaca.
+fn device_friendly_name(device: &IMMDevice, fallback: &str) -> String {
+    // SAFETY: property store dibuka read-only; PROPVARIANT
+    // dibersihkan dengan PropVariantClear di semua jalur.
+    unsafe {
+        let Ok(store) = device.OpenPropertyStore(STGM_READ) else {
+            return fallback.to_string();
+        };
+        let key = windows::Win32::Foundation::PROPERTYKEY {
+            fmtid: GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0),
+            pid: 14,
+        };
+        let Ok(mut value) = store.GetValue(&key) else {
+            return fallback.to_string();
+        };
+        let variant = &value.Anonymous.Anonymous;
+        let name = if variant.vt == windows::Win32::System::Variant::VT_LPWSTR {
+            let pwstr = variant.Anonymous.pwszVal;
+            if pwstr.is_null() {
+                fallback.to_string()
+            } else {
+                pwstr.to_string().unwrap_or_else(|_| fallback.to_string())
+            }
+        } else {
+            fallback.to_string()
+        };
+        let _ = windows::Win32::System::Com::StructuredStorage::PropVariantClear(&mut value);
+        if name.trim().is_empty() {
+            fallback.to_string()
+        } else {
+            name
+        }
+    }
+}
+
+/// Daftar perangkat aktif satu arah (capture=mikrofon,
+/// render=loopback). Perangkat default ditandai. Kegagalan
+/// enumerasi menghasilkan daftar kosong + log, bukan panic:
+/// dropdown tetap menawarkan pilihan "Default Windows".
+pub fn list_audio_devices(capture: bool) -> Vec<AudioDeviceInfo> {
+    let flow = if capture { eCapture } else { eRender };
+    if let Err(error) = init_com() {
+        crate::logging::log(&format!("Enumerasi perangkat audio gagal: {error}"));
+        return Vec::new();
+    }
+    // SAFETY: semua antarmuka COM dimiliki lokal; PWSTR dari
+    // GetId dibebaskan dengan CoTaskMemFree sesudah disalin.
+    unsafe {
+        let Ok(enumerator) = device_enumerator() else {
+            return Vec::new();
+        };
+        let default_id = enumerator
+            .GetDefaultAudioEndpoint(flow, eConsole)
+            .ok()
+            .and_then(|device| device.GetId().ok())
+            .map(|pwstr| {
+                let text = pwstr.to_string().unwrap_or_default();
+                CoTaskMemFree(Some(pwstr.0 as *const _));
+                text
+            })
+            .unwrap_or_default();
+        let Ok(collection) = enumerator.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE) else {
+            return Vec::new();
+        };
+        let count = collection.GetCount().unwrap_or(0);
+        let mut devices = Vec::new();
+        for index in 0..count {
+            let Ok(device) = collection.Item(index) else {
+                continue;
+            };
+            let Ok(pwstr) = device.GetId() else {
+                continue;
+            };
+            let id = pwstr.to_string().unwrap_or_default();
+            CoTaskMemFree(Some(pwstr.0 as *const _));
+            if id.is_empty() {
+                continue;
+            }
+            let name = device_friendly_name(&device, &id);
+            devices.push(AudioDeviceInfo {
+                is_default: id == default_id,
+                id,
+                name,
+            });
+        }
+        devices
+    }
 }
 
 impl WasapiCapture {
     pub fn system_loopback() -> Result<Self, String> {
-        Self::open(eRender, AUDCLNT_STREAMFLAGS_LOOPBACK)
+        Self::open(eRender, AUDCLNT_STREAMFLAGS_LOOPBACK, "")
     }
 
     pub fn microphone() -> Result<Self, String> {
-        Self::open(eCapture, 0)
+        Self::open(eCapture, 0, "")
     }
 
-    fn open(flow: EDataFlow, flags: u32) -> Result<Self, String> {
+    /// Loopback dari perangkat render terpilih (ID kosong =
+    /// default Windows). Perangkat virtual yang merebut default
+    /// dapat dihindari pengguna lewat dropdown Pre-Record.
+    pub fn system_loopback_device(device_id: &str) -> Result<Self, String> {
+        Self::open(eRender, AUDCLNT_STREAMFLAGS_LOOPBACK, device_id)
+    }
+
+    /// Mikrofon terpilih (ID kosong = default Windows).
+    pub fn microphone_device(device_id: &str) -> Result<Self, String> {
+        Self::open(eCapture, 0, device_id)
+    }
+
+    fn open(flow: EDataFlow, flags: u32, device_id: &str) -> Result<Self, String> {
+        // SAFETY: antarmuka COM dimiliki lokal; format mix
+        // dibebaskan MixFormat; buffer paket selalu di-release.
         unsafe {
-            // Thread audio menginisialisasi COM sendiri; RPC_E_CHANGED_MODE
-            // berarti apartment sudah ada dan tetap dapat dipakai.
-            let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
-            if hr.is_err() && hr != windows::Win32::Foundation::RPC_E_CHANGED_MODE {
-                return Err(format!(
-                    "CoInitializeEx audio gagal (HRESULT {})",
-                    format_hresult(hr.0)
-                ));
-            }
-            let enumerator: IMMDeviceEnumerator = CoCreateInstance(
-                &CLSID_MM_DEVICE_ENUMERATOR,
-                None::<&windows::core::IUnknown>,
-                CLSCTX_ALL,
-            )
-            .map_err(|error| wasapi_error("Enumerator audio gagal", error))?;
-            let device = enumerator
-                .GetDefaultAudioEndpoint(flow, eConsole)
-                .map_err(|error| wasapi_error("Perangkat audio default tidak tersedia", error))?;
+            init_com()?;
+            let enumerator = device_enumerator()?;
+            let device = if device_id.trim().is_empty() {
+                enumerator
+                    .GetDefaultAudioEndpoint(flow, eConsole)
+                    .map_err(|error| {
+                        wasapi_error("Perangkat audio default tidak tersedia", error)
+                    })?
+            } else {
+                let wide: Vec<u16> = device_id.encode_utf16().chain([0]).collect();
+                enumerator
+                    .GetDevice(windows::core::PCWSTR(wide.as_ptr()))
+                    .map_err(|error| {
+                        wasapi_error(
+                            "Perangkat audio terpilih tidak ditemukan (mungkin dicabut)",
+                            error,
+                        )
+                    })?
+            };
             let client: IAudioClient = device
                 .Activate(CLSCTX_ALL, None)
                 .map_err(|error| wasapi_error("Audio client gagal", error))?;
@@ -178,6 +323,7 @@ impl WasapiCapture {
                 format,
                 sample_format,
                 block_align,
+                resampler: std::cell::RefCell::new(StatefulResampler::new(format)),
                 _not_send: std::marker::PhantomData,
             })
         }
@@ -263,8 +409,10 @@ impl WasapiCapture {
                         .to_string()
                 })?;
                 release.map_err(|error| wasapi_error("Buffer audio gagal dilepas", error))?;
-                read.samples
-                    .extend(resample_linear_to_target(&samples, self.format));
+                // Stateful: fase resampling kontinu antar-paket,
+                // tidak ada lompatan di batas paket (RC8 kresek).
+                let resampled = self.resampler.borrow_mut().process(&samples);
+                read.samples.extend(resampled);
             }
             Ok(read)
         }

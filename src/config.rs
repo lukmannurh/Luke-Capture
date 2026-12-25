@@ -155,6 +155,28 @@ pub struct RecordingConfig {
     pub system_volume_percent: u32,
     pub microphone_muted: bool,
     pub system_muted: bool,
+    /// ID perangkat mikrofon WASAPI terpilih (kosong = default
+    /// Windows). RC8: perangkat virtual (mis. Iriun Webcam) sering
+    /// merebut default, jadi pengguna dapat memilih mic asli.
+    #[serde(default)]
+    pub microphone_device_id: String,
+    /// ID perangkat render untuk loopback suara sistem (kosong =
+    /// default Windows).
+    #[serde(default)]
+    pub loopback_device_id: String,
+    /// Tampilkan kursor mouse di hasil rekaman. Default ON (RC8);
+    /// terpisah dari `include_cursor` screenshot.
+    #[serde(default = "default_true")]
+    pub show_cursor: bool,
+    /// Tulis sidecar `.lcmeta.json` di samping MP4 hasil.
+    /// Default OFF (RC8): metadata internal disimpan di
+    /// `%APPDATA%\LukeCapture\meta\`, folder hasil bersih.
+    #[serde(default)]
+    pub save_metadata_sidecar: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for Config {
@@ -208,6 +230,10 @@ impl Default for RecordingConfig {
             system_volume_percent: 100,
             microphone_muted: false,
             system_muted: false,
+            microphone_device_id: String::new(),
+            loopback_device_id: String::new(),
+            show_cursor: true,
+            save_metadata_sidecar: false,
         }
     }
 }
@@ -273,6 +299,10 @@ const KNOWN_RECORDING_KEYS: &[&str] = &[
     "system_volume_percent",
     "microphone_muted",
     "system_muted",
+    "microphone_device_id",
+    "loopback_device_id",
+    "show_cursor",
+    "save_metadata_sidecar",
 ];
 
 /// Daftar kunci asing dalam teks config.toml (mis. `kunci_asing`,
@@ -1681,6 +1711,35 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn recording_rc8_defaults_cursor_on_sidecar_off_device_kosong() {
+        let config = Config::default();
+        assert!(config.recording.show_cursor, "kursor rekaman default ON");
+        assert!(
+            !config.recording.save_metadata_sidecar,
+            ".lcmeta.json default OFF di folder hasil"
+        );
+        assert!(config.recording.microphone_device_id.is_empty());
+        assert!(config.recording.loopback_device_id.is_empty());
+        // Config lama tanpa field RC8 tetap terbaca dengan default sama.
+        let parsed: Config = toml::from_str("[recording]\nfps = 30\n").unwrap();
+        assert!(parsed.recording.show_cursor);
+        assert!(!parsed.recording.save_metadata_sidecar);
+        // Pilihan pengguna dipertahankan round-trip.
+        let parsed: Config = toml::from_str(
+            "[recording]\nshow_cursor = false\nsave_metadata_sidecar = true\nmicrophone_device_id = \"mic-1\"\nloopback_device_id = \"spk-1\"\n",
+        )
+        .unwrap();
+        assert!(!parsed.recording.show_cursor);
+        assert!(parsed.recording.save_metadata_sidecar);
+        assert_eq!(parsed.recording.microphone_device_id, "mic-1");
+        assert_eq!(parsed.recording.loopback_device_id, "spk-1");
+        assert!(unknown_keys_warning(
+            "[recording]\nshow_cursor = true\nsave_metadata_sidecar = false\nmicrophone_device_id = \"\"\nloopback_device_id = \"\"\n"
+        )
+        .is_none());
     }
 
     #[test]

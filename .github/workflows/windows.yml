@@ -476,8 +476,10 @@ jobs:
           $freshConfig = Join-Path $freshDir 'config.toml'
           if (-not (Test-Path $freshConfig)) { throw 'Instalasi baru tidak menulis config.toml awal' }
           $freshText = Get-Content $freshConfig -Raw
-          if ($freshText -notmatch 'Pictures\\\\Luke Capture') { throw "config.toml awal bukan Pictures\Luke Capture: $freshText" }
-          Write-Host "Fresh install config.toml OK: $freshText"
+          if ($freshText -notmatch 'language\s*=\s*"(id|en)"') { throw "config.toml awal tanpa language installer: $freshText" }
+          if ($freshText -match 'output_directory') { throw "config.toml awal masih hardcode output_directory: $freshText" }
+          if ($freshText -match 'USERPROFILE') { throw "config.toml awal masih hardcode USERPROFILE: $freshText" }
+          Write-Host "Fresh install config.toml OK (language saja, tanpa hardcode Pictures): $freshText"
           New-Item -ItemType Directory -Force (Join-Path $freshDir 'Captures') | Out-Null
           'media pengguna' | Out-File -Encoding ascii (Join-Path $freshDir 'Captures\media-uji.mp4')
           $freshUninstaller = Get-ChildItem $freshDir -Filter 'unins*.exe' | Select-Object -First 1

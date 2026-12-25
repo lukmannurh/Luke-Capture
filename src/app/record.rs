@@ -1,12 +1,20 @@
+//! SAFETY convention (RC8): blok `unsafe` di berkas ini hanya
+//! memanggil Win32 (event, timer, toolbar GDI) dengan handle
+//! milik proses ini; state bersama lewat Arc atomik; objek GDI
+//! paint dibuat dan dihapus dalam paint yang sama.
+
 use super::windows::{
-    ActionCopy, HubIcon, action_dialog, action_dialog_with_copy, append_zoom_marker, apply_design,
-    capture_gdi_cursor, centered_column, clear_zoom_markers, copy_text_to_clipboard, dpi_scale,
-    hub_button, hub_button_state, last_save_dir_or, list_monitors, load_ui_prefs,
-    move_file_with_fallback, read_zoom_markers, run_countdown, save_as_dialog, scaled, segoe_font,
-    spawn_mode, spawn_mode_args_list, toast, tr, ui_language, unix_ms_now, virtual_screen_rect,
+    ActionCopy, HubIcon, action_dialog, action_dialog_with_copy, apply_design, capture_gdi_cursor,
+    centered_column, clear_zoom_markers, copy_text_to_clipboard, dpi_scale, hub_button_state,
+    last_save_dir_or, list_monitors, load_ui_prefs, move_file_with_fallback, read_zoom_markers,
+    run_countdown, save_as_dialog, scaled, segoe_font, spawn_mode, spawn_mode_args_list, toast, tr,
+    ui_language, unix_ms_now, virtual_screen_rect,
 };
 use crate::audio::windows::WasapiCapture;
-use crate::audio::{SourceSettings, f32_slice_to_i16, mix_system_and_microphone};
+use crate::audio::{
+    SourceSettings, StereoSampleQueue, canonical_audio_timestamp_hns, f32_slice_to_i16,
+    mix_system_and_microphone,
+};
 use crate::capture::windows::{VideoCaptureSession, windows_build_number};
 use crate::capture::{FramePacer, RecordingPreset, supports_exclude_from_capture};
 use crate::config::{Config, default_config_path};
@@ -53,6 +61,9 @@ struct RecordState {
     mic_peak: AtomicU32,
     system_peak: AtomicU32,
     init_error: Mutex<Option<String>>,
+    /// Peringatan mikrofon kosong/akses ditolak (RC8 1.2),
+    /// ditampilkan di Review sesudah Stop.
+    mic_warning: Mutex<Option<String>>,
 }
 
 impl RecordState {
@@ -287,7 +298,10 @@ fn run_record_inner(args: &[String]) -> Result<(), String> {
 
     let capture_state = state.clone();
     let capture_sender = sender.clone();
-    let include_cursor = config.include_cursor;
+    // RC8 2.2: kursor rekaman memakai toggle rekaman sendiri
+    // (default ON), bukan lagi include_cursor screenshot yang
+    // default-nya OFF (penyebab kursor hilang di rekaman).
+    let include_cursor = config.recording.show_cursor;
     let capture = std::thread::spawn(move || -> Result<(), String> {
         let (session, _backend) =
             match VideoCaptureSession::open(rect, include_cursor, capture_gdi_cursor) {
@@ -472,20 +486,61 @@ fn run_record_inner(args: &[String]) -> Result<(), String> {
             ""
         },
     ));
+    let loopback_device_id = config.recording.loopback_device_id.clone();
+    let microphone_device_id = config.recording.microphone_device_id.clone();
     let audio = std::thread::spawn(move || {
-        // WASAPI opens during the countdown too.
-        let system = WasapiCapture::system_loopback().ok();
-        let microphone = WasapiCapture::microphone().ok();
+        // WASAPI opens during the countdown too. Perangkat
+        // terpilih dari dropdown Pre-Record (RC8 1.2); kegagalan
+        // buka TIDAK lagi ditelan .ok() tanpa jejak: mikrofon
+        // yang gagal dibuka menjadi peringatan jelas di Review.
+        let system = match WasapiCapture::system_loopback_device(&loopback_device_id) {
+            Ok(capture) => Some(capture),
+            Err(error) => {
+                crate::logging::log(&format!("record: loopback sistem gagal dibuka: {error}"));
+                None
+            }
+        };
+        let microphone = match WasapiCapture::microphone_device(&microphone_device_id) {
+            Ok(capture) => Some(capture),
+            Err(error) => {
+                crate::logging::log(&format!("record: mikrofon gagal dibuka: {error}"));
+                if audio_state.microphone.load(Ordering::Relaxed)
+                    && let Ok(mut slot) = audio_state.mic_warning.lock()
+                {
+                    *slot = Some(format!(
+                        "{}: {error}",
+                        tr(
+                            "Mikrofon tidak dapat dibuka (akses ditolak atau perangkat tidak tersedia); rekaman tidak berisi suara mikrofon",
+                            "The microphone could not be opened (access denied or device unavailable); the recording has no microphone audio",
+                        )
+                    ));
+                }
+                None
+            }
+        };
         if !audio_state.wait_for_gate() {
             return;
         }
         let mut paused_total = Duration::ZERO;
         let mut pause_started: Option<Instant> = None;
         let mut frames_written: u64 = 0;
+        // RC8 1.2: sampel hasil mix yang belum terkirim disimpan
+        // untuk iterasi berikutnya, tidak dipotong/dibuang.
+        let mut sample_queue = StereoSampleQueue::new();
+        let mut mic_signal_seen = false;
+        let mut mic_silent_since: Option<Instant> = None;
         while !audio_state.stop.load(Ordering::Relaxed) {
             if audio_state.paused.load(Ordering::Relaxed) {
                 if pause_started.is_none() {
                     pause_started = Some(Instant::now());
+                }
+                // Kuras paket WASAPI selama jeda agar audio lama
+                // tidak meledak masuk sesudah Resume.
+                if let Some(capture) = &system {
+                    let _ = capture.read_normalized();
+                }
+                if let Some(capture) = &microphone {
+                    let _ = capture.read_normalized();
                 }
                 std::thread::sleep(Duration::from_millis(50));
                 continue;
@@ -523,25 +578,52 @@ fn run_record_inner(args: &[String]) -> Result<(), String> {
                     .to_bits(),
                 Ordering::Relaxed,
             );
+            // Deteksi mikrofon kosong: aktif tetapi sinyal nol
+            // terus >2 detik (perangkat virtual/salah pilih).
+            if audio_state.microphone.load(Ordering::Relaxed) && microphone.is_some() {
+                if peak_of(&mic_samples) > 0.0 {
+                    mic_signal_seen = true;
+                    mic_silent_since = None;
+                } else if !mic_signal_seen {
+                    let since = *mic_silent_since.get_or_insert_with(Instant::now);
+                    if since.elapsed() > Duration::from_secs(2)
+                        && let Ok(mut slot) = audio_state.mic_warning.lock()
+                        && slot.is_none()
+                    {
+                        *slot = Some(
+                            tr(
+                                "Mikrofon aktif tetapi sinyalnya kosong selama rekaman (mungkin perangkat virtual/salah pilih); periksa pilihan mikrofon di layar sebelum rekam",
+                                "The microphone was on but its signal stayed empty during recording (possibly a virtual/wrong device); check the microphone choice on the pre-record screen",
+                            )
+                            .to_string(),
+                        );
+                    }
+                }
+            }
+            // Mix SEMUA sampel yang tiba lalu antrekan; iterasi
+            // ini mengambil tepat sebanyak frame yang dibutuhkan
+            // timeline, sisanya tetap untuk iterasi berikut
+            // (memotong kelebihan = kresek + drift, RC8 1.2).
+            let mixed = mix_system_and_microphone(
+                Some(&system_samples),
+                Some(&mic_samples),
+                system_settings,
+                microphone_settings,
+            );
+            sample_queue.push(&mixed);
             let active = audio_state.active_elapsed(paused_total);
             let target_frames = (active.as_secs_f64() * 48_000.0) as u64;
             if target_frames > frames_written {
                 let needed = (target_frames - frames_written).min(4_800) as usize;
-                let mixed = mix_system_and_microphone(
-                    Some(&system_samples),
-                    Some(&mic_samples),
-                    system_settings,
-                    microphone_settings,
-                );
-                let mut stereo = vec![0.0f32; needed * 2];
-                let available = mixed.len().min(stereo.len());
-                stereo[..available].copy_from_slice(&mixed[..available]);
+                let stereo = sample_queue.take_frames(needed);
                 let pcm16 = f32_slice_to_i16(&stereo);
                 let mut pcm = Vec::with_capacity(pcm16.len() * 2);
                 for sample in pcm16 {
                     pcm.extend_from_slice(&sample.to_le_bytes());
                 }
-                let timestamp = frames_written as i64 * 10_000_000 / 48_000;
+                // Timestamp dari sampel kumulatif persis, bukan
+                // jam dinding (RC8 1.2).
+                let timestamp = canonical_audio_timestamp_hns(frames_written);
                 if audio_sender
                     .try_send(Packet::Audio {
                         pcm,
@@ -550,6 +632,10 @@ fn run_record_inner(args: &[String]) -> Result<(), String> {
                     .is_ok()
                 {
                     frames_written += needed as u64;
+                } else {
+                    // Kanal encoder penuh: kembalikan sampel ke
+                    // antrean, jangan hilangkan dari timeline.
+                    sample_queue.push_front(&stereo);
                 }
             }
             std::thread::sleep(Duration::from_millis(20));
@@ -591,7 +677,10 @@ fn run_record_inner(args: &[String]) -> Result<(), String> {
         // RC7 Tahap 2: Cancel juga membersihkan sisa 0 byte folder
         // temp Review (berkas berisi tidak disentuh).
         let _ = remove_empty_review_files(&crate::paths::review_temp_dir());
-        toast("Luke Capture", "Rekaman dibatalkan.");
+        toast(
+            "Luke Capture",
+            tr("Rekaman dibatalkan.", "Recording cancelled."),
+        );
         spawn_mode("--hub");
         return Ok(());
     }
@@ -680,7 +769,7 @@ fn run_record_inner(args: &[String]) -> Result<(), String> {
         }
         let _ = remove_empty_review_files(&crate::paths::review_temp_dir());
         clear_zoom_markers();
-        toast("Luke Capture", "Rekaman dibuang");
+        toast("Luke Capture", tr("Rekaman dibuang", "Recording discarded"));
         spawn_mode("--hub");
         return Ok(());
     }
@@ -787,6 +876,7 @@ fn run_record_inner(args: &[String]) -> Result<(), String> {
         ));
     }
     let _ = remove_empty_review_files(&crate::paths::review_temp_dir());
+    let mic_warning = state.mic_warning.lock().ok().and_then(|slot| slot.clone());
     review_recording(
         review_path,
         final_path,
@@ -794,6 +884,8 @@ fn run_record_inner(args: &[String]) -> Result<(), String> {
         ask_save,
         &telemetry,
         &report,
+        mic_warning,
+        true,
     );
     Ok(())
 }
@@ -861,12 +953,30 @@ fn peak_of(samples: &[f32]) -> f32 {
         .clamp(0.0, 1.0)
 }
 
+/// Lokasi .lcmeta.json menurut kebijakan RC8 3.2: default
+/// folder internal %APPDATA%\LukeCapture\meta, hanya di
+/// samping MP4 bila pengguna mengaktifkan save_metadata_sidecar.
 fn sidecar_path(video_path: &Path) -> PathBuf {
-    video_path.with_extension("lcmeta.json")
+    let beside = Config::load(&default_config_path())
+        .map(|config| config.recording.save_metadata_sidecar)
+        .unwrap_or(false);
+    crate::paths::metadata_sidecar_path(video_path, beside)
+}
+
+/// Semua lokasi sidecar yang mungkin (internal + samping MP4)
+/// untuk dibersihkan/dipindah tanpa meninggalkan sisa.
+fn sidecar_candidates(video_path: &Path) -> [PathBuf; 2] {
+    [
+        crate::paths::metadata_sidecar_path(video_path, false),
+        crate::paths::metadata_sidecar_path(video_path, true),
+    ]
 }
 
 fn write_sidecar(video_path: &Path, telemetry: &crate::telemetry::Telemetry) {
     let path = sidecar_path(video_path);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
     if let Err(error) = std::fs::write(&path, telemetry.to_json()) {
         crate::logging::log(&format!(
             "Sidecar zoom {} gagal ditulis: {error}",
@@ -930,6 +1040,81 @@ fn record_validation_failure_dialog(partial: &Path, error: &Mp4ValidationError) 
     }
 }
 
+/// Uji CI RC8 1.1: thumbnail Review dari MP4 harus tidak
+/// kosong. Menulis PNG dan mencetak format frame terpilih;
+/// gagal (exit non-zero) bila Source Reader menolak semua
+/// format (0xC00D36B4) atau frame kosong/hitam total.
+pub fn run_thumbnail_test(mp4: PathBuf, png: PathBuf) -> Result<(), String> {
+    let reader = crate::editor_video::windows_reader::SourceReader::open(&mp4)?;
+    let frame = reader
+        .frame_at(Duration::ZERO)
+        .or_else(|_| reader.frame_at(Duration::from_millis(100)))?;
+    if frame.width == 0 || frame.height == 0 || frame.rgba.is_empty() {
+        return Err(format!(
+            "thumbnail kosong untuk {} ({}x{})",
+            mp4.display(),
+            frame.width,
+            frame.height
+        ));
+    }
+    let non_black = frame
+        .rgba
+        .chunks_exact(4)
+        .filter(|pixel| pixel[0] > 8 || pixel[1] > 8 || pixel[2] > 8)
+        .count();
+    if non_black == 0 {
+        return Err(format!(
+            "thumbnail hitam total untuk {} (format {:?})",
+            mp4.display(),
+            reader.frame_format()
+        ));
+    }
+    frame
+        .save(&png, crate::config::ImageFormat::Png)
+        .map_err(|error| error.to_string())?;
+    println!(
+        "thumbnail ok {}x{} format={:?} non_black={} -> {}",
+        frame.width,
+        frame.height,
+        reader.frame_format(),
+        non_black,
+        png.display()
+    );
+    Ok(())
+}
+
+/// Uji CI RC8 1.1: jalur trim editor video membuka MP4 lewat
+/// Source Reader yang sama, menyetel trim, dan membaca frame di
+/// dalam rentang trim tanpa 0xC00D36B4.
+pub fn run_trim_test(mp4: PathBuf) -> Result<(), String> {
+    let reader = crate::editor_video::windows_reader::SourceReader::open(&mp4)?;
+    let duration = reader.info.duration;
+    if duration < Duration::from_millis(500) {
+        return Err(format!(
+            "durasi terlalu pendek untuk uji trim: {duration:?} ({})",
+            mp4.display()
+        ));
+    }
+    let mut edit =
+        crate::editor_video::VideoEdit::new(duration, reader.info.width, reader.info.height)
+            .map_err(|error| error.to_string())?;
+    let start = duration / 4;
+    let end = duration * 3 / 4;
+    edit.set_trim(start, end)
+        .map_err(|error| error.to_string())?;
+    let frame = reader.frame_at(start + Duration::from_millis(50))?;
+    if frame.rgba.is_empty() {
+        return Err("frame di dalam rentang trim kosong".to_string());
+    }
+    println!(
+        "trim ok duration={duration:?} trim={start:?}..{end:?} frame={}x{} format={:?}",
+        frame.width,
+        frame.height,
+        reader.frame_format()
+    );
+    Ok(())
+}
+
 /// Buka ulang Layar Review untuk berkas MP4 yang sudah ada
 /// (`--review <file.mp4>`, RC7 Tahap 5): validasi Source Reader
 /// dijalankan ulang dari berkasnya, jadi ringkasan/thumbnail sama
@@ -971,6 +1156,9 @@ pub fn run_review_file(path: PathBuf) -> Result<(), String> {
         load_ui_prefs().ask_save_location,
         &telemetry,
         &report,
+        None,
+        // --review: statistik frame sintetis 0 tidak ditampilkan.
+        false,
     );
     Ok(())
 }
@@ -980,6 +1168,7 @@ pub fn run_review_file(path: PathBuf) -> Result<(), String> {
 /// Putar / Edit-Trim / Simpan / Simpan Sebagai / Salin Path /
 /// Buang / Kembali ke Hub. Bila jendela egui gagal dibuka (driver
 /// GL lama), fallback dialog Win32 dengan aksi yang sama persis.
+#[allow(clippy::too_many_arguments)]
 fn review_recording(
     temp_path: PathBuf,
     default_path: PathBuf,
@@ -987,6 +1176,8 @@ fn review_recording(
     ask_save: bool,
     telemetry: &crate::telemetry::Telemetry,
     report: &Mp4FinalizeReport,
+    mic_warning: Option<String>,
+    show_frame_stats: bool,
 ) {
     let validation = &report.validation;
     let summary = format!(
@@ -1009,12 +1200,46 @@ fn review_recording(
             tr("tidak ada", "none").to_string()
         },
         report.encoder_mode.name(),
-        tr("Frame video", "Video frames"),
-        report.video_frames_written,
-        tr("duplikat dibuang", "duplicates dropped"),
-        report.dropped_duplicate_video_frames,
-        report.silence_frames_written,
+        // --review tidak punya statistik frame nyata; baris
+        // sintetis "Frame video 0" disembunyikan (RC8 1.1).
+        if show_frame_stats {
+            tr("Frame video", "Video frames")
+        } else {
+            ""
+        },
+        if show_frame_stats {
+            report.video_frames_written
+        } else {
+            0
+        },
+        if show_frame_stats {
+            tr("duplikat dibuang", "duplicates dropped")
+        } else {
+            ""
+        },
+        if show_frame_stats {
+            report.dropped_duplicate_video_frames
+        } else {
+            0
+        },
+        if show_frame_stats {
+            report.silence_frames_written
+        } else {
+            0
+        },
     );
+    let summary = if show_frame_stats {
+        summary
+    } else {
+        summary.lines().next().unwrap_or_default().to_string()
+            + "\n"
+            + summary
+                .lines()
+                .nth(1)
+                .unwrap_or_default()
+                .trim_end_matches([' ', ',', '.'])
+            + "."
+    };
     // Thumbnail frame pertama dari Source Reader yang sama dengan
     // validasi; kegagalan thumbnail tidak menggagalkan Review.
     let thumbnail = crate::editor_video::windows_reader::SourceReader::open(&temp_path)
@@ -1042,6 +1267,7 @@ fn review_recording(
         thumbnail,
         texture: None,
         saved_path: None,
+        mic_warning: mic_warning.clone(),
         status: String::new(),
         play_error: None,
         finished: false,
@@ -1072,7 +1298,13 @@ fn review_recording(
         ));
         // App sudah berpindah ke run_native; bangun ulang state
         // fallback dari path temp yang sama.
-        review_fallback_dialog(&temp_path, ask_save, telemetry, report);
+        review_fallback_dialog(
+            &temp_path,
+            ask_save,
+            telemetry,
+            report,
+            mic_warning.as_deref(),
+        );
     }
 }
 
@@ -1086,6 +1318,7 @@ struct ReviewApp {
     thumbnail: Option<crate::image_buffer::ImageBuffer>,
     texture: Option<eframe::egui::TextureHandle>,
     saved_path: Option<PathBuf>,
+    mic_warning: Option<String>,
     status: String,
     play_error: Option<String>,
     finished: bool,
@@ -1109,14 +1342,17 @@ impl ReviewApp {
             .to_string();
             return;
         }
-        let old_sidecar = sidecar_path(&source);
         match move_file_with_fallback(&source, &chosen) {
             Ok(()) => {
-                let sidecar_moved = old_sidecar.exists()
-                    && move_file_with_fallback(&old_sidecar, &sidecar_path(&chosen)).is_ok();
-                if !sidecar_moved {
-                    write_sidecar(&chosen, &self.telemetry);
+                // Sidecar lama (internal/samping) dibersihkan;
+                // yang baru ditulis ke lokasi kebijakan RC8
+                // (default internal, bukan folder hasil).
+                for candidate in sidecar_candidates(&source) {
+                    if candidate.exists() {
+                        let _ = std::fs::remove_file(&candidate);
+                    }
                 }
+                write_sidecar(&chosen, &self.telemetry);
                 self.saved_path = Some(chosen.clone());
                 self.status = format!("{}: {}", tr("Tersimpan", "Saved"), chosen.display());
                 toast(
@@ -1206,6 +1442,11 @@ impl ReviewApp {
             )
             .to_string();
             return;
+        }
+        for candidate in sidecar_candidates(&self.temp_path) {
+            if candidate.exists() {
+                let _ = std::fs::remove_file(&candidate);
+            }
         }
         match std::fs::remove_file(&self.temp_path) {
             Ok(()) => toast("Luke Capture", tr("Rekaman dibuang", "Recording discarded")),
@@ -1309,6 +1550,12 @@ impl eframe::App for ReviewApp {
             centered_column(ui, 760.0, |ui| {
                 ui.heading(tr("Review Rekaman", "Recording Review"));
                 ui.label(&self.summary);
+                if let Some(warning) = &self.mic_warning {
+                    ui.colored_label(
+                        eframe::egui::Color32::from_rgb(0xB4, 0x53, 0x09),
+                        format!("⚠ {warning}"),
+                    );
+                }
                 ui.add_space(6.0);
                 if self.texture.is_none()
                     && let Some(thumb) = &self.thumbnail
@@ -1366,10 +1613,10 @@ impl eframe::App for ReviewApp {
                 // tersalin (master 3.3).
                 ui.horizontal_wrapped(|ui| {
                     let size = eframe::egui::vec2(168.0, 42.0);
-                    if hub_button(ui, dark, tr("Putar", "Play"), tr("Putar rekaman", "Play the recording"), size, 0).clicked() {
+                    if hub_button_state(ui, dark, Some(HubIcon::Play), tr("Putar", "Play"), tr("Putar rekaman", "Play the recording"), size, 0, true).clicked() {
                         self.play();
                     }
-                    if hub_button(ui, dark, "Edit / Trim Video", tr("Buka editor video", "Open the video editor"), size, 0)
+                    if hub_button_state(ui, dark, Some(HubIcon::Edit), "Edit / Trim Video", tr("Buka editor video", "Open the video editor"), size, 0, true)
                         .clicked()
                     {
                         self.edit_trim();
@@ -1377,7 +1624,7 @@ impl eframe::App for ReviewApp {
                     if hub_button_state(
                         ui,
                         dark,
-                        None,
+                        Some(HubIcon::Check),
                         tr("Simpan", "Save"),
                         tr("Simpan rekaman permanen", "Save the recording permanently"),
                         size,
@@ -1388,13 +1635,15 @@ impl eframe::App for ReviewApp {
                     {
                         self.save_primary();
                     }
-                    if hub_button(
+                    if hub_button_state(
                         ui,
                         dark,
+                        Some(HubIcon::Folder),
                         tr("Simpan Sebagai...", "Save As..."),
                         tr("Pilih lokasi simpan", "Choose where to save"),
                         size,
                         0,
+                        true,
                     )
                     .clicked()
                     {
@@ -1429,7 +1678,7 @@ impl eframe::App for ReviewApp {
                     if hub_button_state(
                         ui,
                         dark,
-                        None,
+                        Some(HubIcon::Quit),
                         tr("Buang", "Discard"),
                         tr("Buang rekaman temp", "Discard the temp recording"),
                         size,
@@ -1440,7 +1689,7 @@ impl eframe::App for ReviewApp {
                     {
                         self.discard();
                     }
-                    if hub_button(ui, dark, tr("Kembali ke Hub", "Back to Hub"), tr("Kembali ke Menu Utama", "Back to Main Menu"), size, 0)
+                    if hub_button_state(ui, dark, Some(HubIcon::Back), tr("Kembali ke Hub", "Back to Hub"), tr("Kembali ke Menu Utama", "Back to Main Menu"), size, 0, true)
                         .clicked()
                     {
                         self.back_to_hub();
@@ -1462,13 +1711,17 @@ fn review_fallback_dialog(
     ask_save: bool,
     telemetry: &crate::telemetry::Telemetry,
     report: &Mp4FinalizeReport,
+    mic_warning: Option<&str>,
 ) {
     let validation = &report.validation;
     let mut current = temp_path.to_path_buf();
     let mut saved = false;
     loop {
         let body = format!(
-            "{}\n\n{}: OK\n{} {:.1} {}, {}x{}, {:.1} MB, audio {}, encoder {}.",
+            "{}{}\n\n{}: OK\n{} {:.1} {}, {}x{}, {:.1} MB, audio {}, encoder {}.",
+            mic_warning
+                .map(|warning| format!("⚠ {warning}\n\n"))
+                .unwrap_or_default(),
             if saved {
                 format!("{}:\n{}", tr("Tersimpan", "Saved"), current.display())
             } else {
@@ -1888,8 +2141,10 @@ static TOOLBAR_PRESSED: AtomicI32 = AtomicI32::new(-1);
 /// Sampel laju drop untuk badge: (waktu sampel, total drop, terlihat).
 static DROP_BADGE: Mutex<Option<(Instant, u64, bool)>> = Mutex::new(None);
 
-const TOOLBAR_WIDTH: i32 = 880;
-const TOOLBAR_HEIGHT: i32 = 56;
+/// RC8 3.1: toolbar minimalis pill 408x48 (sebelumnya 880x56),
+/// semi-transparan, auto-dim, tanpa tombol Zoom.
+const TOOLBAR_WIDTH: i32 = 408;
+const TOOLBAR_HEIGHT: i32 = 48;
 
 #[derive(Clone, Copy, PartialEq)]
 enum ToolbarButton {
@@ -1898,22 +2153,20 @@ enum ToolbarButton {
     Discard,
     Microphone,
     SystemAudio,
-    Zoom,
 }
 
-/// (button, x, width) in logical pixels. Gap antar tombol 10 px
-/// (>= 8 px rc6 T6) dan area timer berakhir jauh sebelum tombol
-/// pertama, sehingga teks tidak pernah menempel/terpotong:
-/// [drag] | [REC 00:00:01] | [Jeda] | [Berhenti] | [Buang] |
-/// [Mikrofon AKTIF] | [Suara AKTIF] | [Zoom]
-const TOOLBAR_BUTTONS: [(ToolbarButton, i32, i32); 6] = [
-    (ToolbarButton::Pause, 212, 100),
-    (ToolbarButton::Stop, 322, 104),
-    (ToolbarButton::Discard, 436, 76),
-    (ToolbarButton::Microphone, 522, 132),
-    (ToolbarButton::SystemAudio, 664, 116),
-    (ToolbarButton::Zoom, 790, 78),
+/// (button, x, width) piksel logis, pill 408x48:
+/// [REC 00:00:01] | [Jeda] [Stop] [Buang] [Mic] [Suara]
+/// Ikon + label kecil; area non-tombol dapat diseret.
+const TOOLBAR_BUTTONS: [(ToolbarButton, i32, i32); 5] = [
+    (ToolbarButton::Pause, 122, 52),
+    (ToolbarButton::Stop, 178, 52),
+    (ToolbarButton::Discard, 234, 52),
+    (ToolbarButton::Microphone, 290, 52),
+    (ToolbarButton::SystemAudio, 346, 52),
 ];
+/// Terakhir kursor berada di atas toolbar (auto-dim RC8 3.1).
+static TOOLBAR_LAST_HOVER_MS: AtomicU64 = AtomicU64::new(0);
 
 fn run_toolbar(state: Arc<RecordState>) {
     let _ = TOOLBAR_STATE.set(state.clone());
@@ -1940,7 +2193,7 @@ fn run_toolbar(state: Arc<RecordState>) {
             .map(|monitor| monitor.work_rect)
             .unwrap_or(Rect::new(0, 0, 1280, 720));
         let Ok(hwnd) = CreateWindowExW(
-            WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
             class_name,
             w!("Luke Capture - Merekam"),
             WS_POPUP | WS_VISIBLE,
@@ -1958,6 +2211,10 @@ fn run_toolbar(state: Arc<RecordState>) {
         let radius = height;
         let region = CreateRoundRectRgn(0, 0, width + 1, height + 1, radius, radius);
         let _ = SetWindowRgn(hwnd, Some(region), true);
+        // Semi-transparan; auto-dim sesudah 3 detik tanpa hover
+        // diatur di WM_TIMER (RC8 3.1).
+        TOOLBAR_LAST_HOVER_MS.store(unix_ms_now(), Ordering::Relaxed);
+        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 235, LWA_ALPHA);
         // Toolbar is excluded from captures so it never appears in the
         // recording. CI screenshot inspection opts out explicitly via
         // env var (never set in normal use) to photograph the toolbar.
@@ -1981,7 +2238,7 @@ fn run_toolbar(state: Arc<RecordState>) {
 }
 
 fn toolbar_button_index_at(x: i32, y: i32, scale: f32) -> Option<usize> {
-    if y < scaled(8, scale) || y > scaled(TOOLBAR_HEIGHT - 8, scale) {
+    if y < scaled(4, scale) || y > scaled(TOOLBAR_HEIGHT - 4, scale) {
         return None;
     }
     TOOLBAR_BUTTONS
@@ -2007,6 +2264,7 @@ unsafe extern "system" fn toolbar_proc(
     unsafe {
         match message {
             WM_MOUSEMOVE => {
+                TOOLBAR_LAST_HOVER_MS.store(unix_ms_now(), Ordering::Relaxed);
                 let scale = dpi_scale();
                 let x = (lparam.0 & 0xffff) as i16 as i32;
                 let y = ((lparam.0 >> 16) & 0xffff) as i16 as i32;
@@ -2048,8 +2306,8 @@ unsafe extern "system" fn toolbar_proc(
                 let scale = dpi_scale();
                 let x = (lparam.0 & 0xffff) as i16 as i32;
                 let y = ((lparam.0 >> 16) & 0xffff) as i16 as i32;
-                if x < scaled(28, scale) {
-                    // Drag handle: let Windows move the pill.
+                if toolbar_button_at(x, y, scale).is_none() {
+                    // Seret dari area non-tombol mana pun (RC8 3.1).
                     let _ = ReleaseCapture();
                     let _ = SendMessageW(
                         hwnd,
@@ -2086,27 +2344,18 @@ unsafe extern "system" fn toolbar_proc(
                             let value = !state.system_audio.load(Ordering::Relaxed);
                             state.system_audio.store(value, Ordering::Relaxed);
                         }
-                        ToolbarButton::Zoom => match append_zoom_marker() {
-                            Ok(()) => {
-                                std::thread::spawn(|| {
-                                    toast("Luke Capture", "Penanda zoom dicatat.")
-                                });
-                            }
-                            Err(error) => {
-                                crate::logging::log(&format!(
-                                    "Penanda zoom gagal dicatat: {error}"
-                                ));
-                                std::thread::spawn(|| {
-                                    toast("Luke Capture", "Penanda zoom gagal dicatat.")
-                                });
-                            }
-                        },
                     }
                     let _ = InvalidateRect(Some(hwnd), None, true);
                 }
                 LRESULT(0)
             }
             WM_TIMER => {
+                // Auto-dim: 235 saat hover/baru muncul, 150
+                // sesudah 3 detik tanpa kursor di atas toolbar.
+                let idle_ms =
+                    unix_ms_now().saturating_sub(TOOLBAR_LAST_HOVER_MS.load(Ordering::Relaxed));
+                let alpha: u8 = if idle_ms > 3_000 { 150 } else { 235 };
+                let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA);
                 let _ = InvalidateRect(Some(hwnd), None, true);
                 LRESULT(0)
             }
@@ -2143,17 +2392,17 @@ fn paint_toolbar(hwnd: HWND) {
         let _ = FillRect(hdc, &full, bg);
         let _ = DeleteObject(bg.into());
         let _ = SetBkMode(hdc, TRANSPARENT);
-        let font = segoe_font(14, 600, scale, false);
-        let timer_font = segoe_font(16, 600, scale, true);
-        let small_font = segoe_font(12, 400, scale, false);
+        let font = segoe_font(11, 600, scale, false);
+        let timer_font = segoe_font(15, 600, scale, true);
+        let small_font = segoe_font(10, 400, scale, false);
         let old_font = SelectObject(hdc, font.into());
 
         // Drag handle dots.
         let dot_brush = CreateSolidBrush(COLORREF(0x00E1_D5CB));
         for row in 0..3 {
             for column in 0..2 {
-                let cx = s(12) + column * s(7);
-                let cy = s(18) + row * s(9);
+                let cx = s(7) + column * s(6);
+                let cy = s(15) + row * s(8);
                 let dot = RECT {
                     left: cx,
                     top: cy,
@@ -2172,7 +2421,7 @@ fn paint_toolbar(hwnd: HWND) {
             let old_brush = SelectObject(hdc, rec_brush.into());
             let pen = CreatePen(PS_SOLID, 1, COLORREF(0x0026_26DC));
             let old_pen = SelectObject(hdc, pen.into());
-            let _ = Ellipse(hdc, s(36), s(20), s(52), s(36));
+            let _ = Ellipse(hdc, s(24), s(10), s(36), s(22));
             SelectObject(hdc, old_brush);
             SelectObject(hdc, old_pen);
             let _ = DeleteObject(rec_brush.into());
@@ -2182,7 +2431,8 @@ fn paint_toolbar(hwnd: HWND) {
         let rec_label: Vec<u16> = if paused { tr("JEDA", "PAUSED") } else { "REC" }
             .encode_utf16()
             .collect();
-        let _ = TextOutW(hdc, s(58), s(18), &rec_label);
+        SelectObject(hdc, small_font.into());
+        let _ = TextOutW(hdc, s(24), s(26), &rec_label);
 
         // Tabular monospace timer.
         SelectObject(hdc, timer_font.into());
@@ -2190,7 +2440,7 @@ fn paint_toolbar(hwnd: HWND) {
         let elapsed = state.active_elapsed(Duration::ZERO).as_secs();
         let timer = format_record_timer(elapsed);
         let timer_wide: Vec<u16> = timer.encode_utf16().collect();
-        let _ = TextOutW(hdc, s(104), s(16), &timer_wide);
+        let _ = TextOutW(hdc, s(44), s(8), &timer_wide);
 
         // Buttons.
         SelectObject(hdc, font.into());
@@ -2200,9 +2450,9 @@ fn paint_toolbar(hwnd: HWND) {
             let (button, button_x, button_width) = (*button, *button_x, *button_width);
             let rect = RECT {
                 left: s(button_x),
-                top: s(8),
+                top: s(4),
                 right: s(button_x + button_width),
-                bottom: s(TOOLBAR_HEIGHT - 8),
+                bottom: s(TOOLBAR_HEIGHT - 4),
             };
             let (label, active): (String, Option<bool>) = match button {
                 ToolbarButton::Pause => (
@@ -2214,7 +2464,7 @@ fn paint_toolbar(hwnd: HWND) {
                     .to_string(),
                     None,
                 ),
-                ToolbarButton::Stop => (tr("Berhenti", "Stop").to_string(), None),
+                ToolbarButton::Stop => ("Stop".to_string(), None),
                 ToolbarButton::Discard => (tr("Buang", "Discard").to_string(), None),
                 ToolbarButton::Microphone => (
                     format!("Mic {}", if mic_on { "ON" } else { "OFF" }),
@@ -2228,7 +2478,6 @@ fn paint_toolbar(hwnd: HWND) {
                     ),
                     Some(system_on),
                 ),
-                ToolbarButton::Zoom => ("Zoom".to_string(), None),
             };
             let is_hover = hover == index as i32;
             let is_pressed = pressed == index as i32;
@@ -2268,11 +2517,113 @@ fn paint_toolbar(hwnd: HWND) {
                 None => COLORREF(0x00F6_F4F3),
             };
             let _ = SetTextColor(hdc, text_color);
+            // Ikon sederhana di atas label kecil.
+            let icon_cx = (rect.left + rect.right) / 2;
+            let icon_cy = rect.top + s(13);
+            let icon_brush = CreateSolidBrush(text_color);
+            let old_icon_brush = SelectObject(hdc, icon_brush.into());
+            let icon_pen = CreatePen(PS_SOLID, s(2).max(1), text_color);
+            let old_icon_pen = SelectObject(hdc, icon_pen.into());
+            match button {
+                ToolbarButton::Pause => {
+                    if paused {
+                        let points = [
+                            POINT {
+                                x: icon_cx - s(5),
+                                y: icon_cy - s(7),
+                            },
+                            POINT {
+                                x: icon_cx - s(5),
+                                y: icon_cy + s(7),
+                            },
+                            POINT {
+                                x: icon_cx + s(7),
+                                y: icon_cy,
+                            },
+                        ];
+                        let _ = Polygon(hdc, &points);
+                    } else {
+                        let _ = Rectangle(
+                            hdc,
+                            icon_cx - s(7),
+                            icon_cy - s(7),
+                            icon_cx - s(2),
+                            icon_cy + s(7),
+                        );
+                        let _ = Rectangle(
+                            hdc,
+                            icon_cx + s(2),
+                            icon_cy - s(7),
+                            icon_cx + s(7),
+                            icon_cy + s(7),
+                        );
+                    }
+                }
+                ToolbarButton::Stop => {
+                    let _ = Rectangle(
+                        hdc,
+                        icon_cx - s(6),
+                        icon_cy - s(6),
+                        icon_cx + s(6),
+                        icon_cy + s(6),
+                    );
+                }
+                ToolbarButton::Discard => {
+                    let _ = MoveToEx(hdc, icon_cx - s(6), icon_cy - s(6), None);
+                    let _ = LineTo(hdc, icon_cx + s(6), icon_cy + s(6));
+                    let _ = MoveToEx(hdc, icon_cx + s(6), icon_cy - s(6), None);
+                    let _ = LineTo(hdc, icon_cx - s(6), icon_cy + s(6));
+                }
+                ToolbarButton::Microphone => {
+                    let _ = Ellipse(
+                        hdc,
+                        icon_cx - s(4),
+                        icon_cy - s(8),
+                        icon_cx + s(4),
+                        icon_cy + s(3),
+                    );
+                    let _ = MoveToEx(hdc, icon_cx, icon_cy + s(3), None);
+                    let _ = LineTo(hdc, icon_cx, icon_cy + s(8));
+                }
+                ToolbarButton::SystemAudio => {
+                    let points = [
+                        POINT {
+                            x: icon_cx - s(7),
+                            y: icon_cy - s(3),
+                        },
+                        POINT {
+                            x: icon_cx - s(3),
+                            y: icon_cy - s(3),
+                        },
+                        POINT {
+                            x: icon_cx + s(3),
+                            y: icon_cy - s(8),
+                        },
+                        POINT {
+                            x: icon_cx + s(3),
+                            y: icon_cy + s(8),
+                        },
+                        POINT {
+                            x: icon_cx - s(3),
+                            y: icon_cy + s(3),
+                        },
+                        POINT {
+                            x: icon_cx - s(7),
+                            y: icon_cy + s(3),
+                        },
+                    ];
+                    let _ = Polygon(hdc, &points);
+                }
+            }
+            SelectObject(hdc, old_icon_brush);
+            SelectObject(hdc, old_icon_pen);
+            let _ = DeleteObject(icon_brush.into());
+            let _ = DeleteObject(icon_pen.into());
             let wide: Vec<u16> = label.encode_utf16().collect();
             let mut extent = SIZE::default();
             let _ = GetTextExtentPoint32W(hdc, &wide, &mut extent);
             let text_x = rect.left + (rect.right - rect.left - extent.cx) / 2;
-            let text_y = rect.top + (rect.bottom - rect.top - extent.cy) / 2 - s(4);
+            let text_y = rect.bottom - s(16);
             let _ = TextOutW(hdc, text_x, text_y, &wide);
             // Level bar under Mic/Suara.
             let level = match button {
@@ -2284,10 +2635,10 @@ fn paint_toolbar(hwnd: HWND) {
             };
             if level >= 0.0 {
                 let bar = RECT {
-                    left: rect.left + s(10),
-                    top: rect.bottom - s(9),
-                    right: rect.right - s(10),
-                    bottom: rect.bottom - s(5),
+                    left: rect.left + s(8),
+                    top: rect.bottom - s(4),
+                    right: rect.right - s(8),
+                    bottom: rect.bottom - s(2),
                 };
                 let track = CreateSolidBrush(COLORREF(0x003D_3630));
                 let _ = FillRect(hdc, &bar, track);
@@ -2333,7 +2684,7 @@ fn paint_toolbar(hwnd: HWND) {
         if badge_visible {
             let text = format!("drop {dropped}");
             let wide: Vec<u16> = text.encode_utf16().collect();
-            let _ = TextOutW(hdc, s(104), s(38), &wide);
+            let _ = TextOutW(hdc, s(44), s(30), &wide);
         }
         SelectObject(hdc, old_font);
         let _ = DeleteObject(font.into());

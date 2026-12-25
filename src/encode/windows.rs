@@ -1,3 +1,9 @@
+//! SAFETY convention (RC8): blok `unsafe` di berkas ini hanya
+//! memanggil Media Foundation dengan antarmuka COM yang dimiliki
+//! lokal; buffer sample dikunci, disalin, lalu dibuka kuncinya
+//! sebelum dipakai; tidak ada pointer yang hidup melewati
+//! pemanggilan.
+
 //! Pipeline rekam MP4 Media Foundation (`IMFSinkWriter`) untuk rc5.
 //!
 //! Jaminan yang ditegakkan di sini, bukan diserahkan ke pemanggil:

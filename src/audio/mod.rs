@@ -132,6 +132,27 @@ pub fn clamp_sample(sample: f32) -> f32 {
     }
 }
 
+/// Soft limiter (soft-knee) RC8: di bawah ambang 0,8 sinyal lewat
+/// apa adanya; di atasnya dikompresi halus menuju 1,0 tanpa
+/// hard-clip. Hard-clip pada boost 150% / mix mic+sistem adalah
+/// sumber bunyi pecah/kresek pada sinyal keras: gelombang sinus
+/// terpotong rata menghasilkan harmonik kasar, soft-knee tidak.
+/// Monotonik, ganjil (simetris), dan tidak pernah melewati 1,0.
+pub fn soft_limit(sample: f32) -> f32 {
+    if !sample.is_finite() {
+        return 0.0;
+    }
+    const KNEE: f32 = 0.8;
+    let magnitude = sample.abs();
+    if magnitude <= KNEE {
+        sample
+    } else {
+        let excess = magnitude - KNEE;
+        let compressed = KNEE + (1.0 - KNEE) * (excess / (excess + (1.0 - KNEE)));
+        compressed.copysign(sample)
+    }
+}
+
 pub fn i16_to_f32(sample: i16) -> f32 {
     sample as f32 / 32_768.0
 }
@@ -152,7 +173,7 @@ pub fn apply_gain(input: &[f32], settings: SourceSettings) -> Vec<f32> {
     let gain = settings.effective_gain();
     input
         .iter()
-        .map(|sample| clamp_sample(*sample * gain))
+        .map(|sample| soft_limit(*sample * gain))
         .collect()
 }
 
@@ -192,7 +213,7 @@ pub fn mix_interleaved(
             .and_then(|samples| samples.get(index))
             .copied()
             .unwrap_or(0.0);
-        *sample = clamp_sample(system_sample * system_gain + microphone_sample * microphone_gain);
+        *sample = soft_limit(system_sample * system_gain + microphone_sample * microphone_gain);
     }
     output
 }
@@ -249,6 +270,163 @@ pub fn resample_linear_to_target(input: &[f32], format: AudioFormat) -> Vec<f32>
         }
     }
     output
+}
+
+/// Resampler stateful RC8: fase pecahan dan sampel terakhir
+/// dibawa antar-paket WASAPI. Resampler stateless lama mereset
+/// fase di setiap batas paket dan membulatkan jumlah frame keluar
+/// per paket, sehingga gelombang 44,1 kHz -> 48 kHz mengalami
+/// lompatan fase/diskontinuitas berkala = bunyi "kresek-kresek".
+/// Di sini posisi sumber kontinu: frame keluar ke-n selalu membaca
+/// posisi `n * rate / 48000` dari awal stream, berapa pun ukuran
+/// paket masuknya.
+#[derive(Debug, Clone)]
+pub struct StatefulResampler {
+    format: AudioFormat,
+    /// Frame sumber yang sudah diterima (termasuk yang tertahan).
+    received_frames: u64,
+    /// Frame target yang sudah dikeluarkan.
+    emitted_frames: u64,
+    /// Frame sumber terakhir paket sebelumnya (untuk interpolasi
+    /// yang menyeberangi batas paket), per channel sumber.
+    last_frame: Vec<f32>,
+    /// Sisa frame sumber yang belum terpakai penuh oleh posisi
+    /// baca (maksimal beberapa frame), interleaved.
+    pending: Vec<f32>,
+    /// Indeks frame sumber absolut dari `pending[0]`.
+    pending_start: u64,
+}
+
+impl StatefulResampler {
+    pub fn new(format: AudioFormat) -> Self {
+        Self {
+            format,
+            received_frames: 0,
+            emitted_frames: 0,
+            last_frame: Vec::new(),
+            pending: Vec::new(),
+            pending_start: 0,
+        }
+    }
+
+    pub fn format(&self) -> AudioFormat {
+        self.format
+    }
+
+    /// Resample satu paket interleaved ke 48 kHz stereo. Paket
+    /// kosong menghasilkan keluaran kosong tanpa mengubah fase.
+    pub fn process(&mut self, input: &[f32]) -> Vec<f32> {
+        if !self.format.is_valid() {
+            return Vec::new();
+        }
+        let channels = self.format.channels as usize;
+        let input_frames = input.len() / channels;
+        if input_frames == 0 {
+            return Vec::new();
+        }
+        if self.pending.is_empty() {
+            self.pending_start = self.received_frames;
+        }
+        self.pending
+            .extend_from_slice(&input[..input_frames * channels]);
+        self.received_frames += input_frames as u64;
+        // Frame keluar yang posisinya masih di dalam data yang
+        // sudah diterima (butuh frame sumber berikutnya untuk
+        // interpolasi, kecuali frame terakhir stream).
+        let rate = self.format.sample_rate as f64;
+        let mut output = Vec::new();
+        loop {
+            let source_position = self.emitted_frames as f64 * rate / TARGET_SAMPLE_RATE as f64;
+            let first = source_position.floor() as u64;
+            // Perlu frame `first` dan `first + 1`; bila `first + 1`
+            // belum diterima, tunggu paket berikutnya (kecuali
+            // posisi tepat di frame terakhir yang sudah ada).
+            if first + 1 >= self.received_frames && source_position > first as f64 {
+                break;
+            }
+            if first >= self.received_frames {
+                break;
+            }
+            let fraction = (source_position - first as f64) as f32;
+            for channel in 0..TARGET_CHANNELS as usize {
+                let source_channel = if channels == 1 { 0 } else { channel };
+                let a = self.sample_at(first, source_channel);
+                let b = self.sample_at((first + 1).min(self.received_frames - 1), source_channel);
+                output.push(clamp_sample(a + (b - a) * fraction));
+            }
+            self.emitted_frames += 1;
+        }
+        // Buang frame pending yang sudah tidak akan dibaca lagi,
+        // simpan frame terakhir sebagai jangkar batas paket.
+        let next_position = self.emitted_frames as f64 * rate / TARGET_SAMPLE_RATE as f64;
+        let keep_from = (next_position.floor() as u64).min(self.received_frames);
+        if keep_from > self.pending_start {
+            let drop_frames = (keep_from - self.pending_start) as usize;
+            let drop_samples = (drop_frames * channels).min(self.pending.len());
+            if drop_samples >= channels {
+                self.last_frame = self.pending[drop_samples - channels..drop_samples].to_vec();
+            }
+            self.pending.drain(..drop_samples);
+            self.pending_start = keep_from;
+        }
+        output
+    }
+
+    fn sample_at(&self, frame: u64, channel: usize) -> f32 {
+        let channels = self.format.channels as usize;
+        if frame < self.pending_start {
+            return self.last_frame.get(channel).copied().unwrap_or(0.0);
+        }
+        let index = (frame - self.pending_start) as usize * channels + channel;
+        self.pending.get(index).copied().unwrap_or(0.0)
+    }
+}
+
+/// Antrean sampel stereo 48 kHz RC8 untuk thread audio rekaman:
+/// sampel hasil mix yang belum terkirim TIDAK dibuang di akhir
+/// iterasi 20 ms (bug lama: kelebihan sampel dipotong, kekurangan
+/// diisi nol, timeline bergeser = kresek + drift). Pemanggil
+/// mendorong mix baru lalu mengambil tepat sejumlah frame yang
+/// dibutuhkan timeline; sisa tetap di antrean untuk iterasi
+/// berikutnya. Kekurangan nyata (device sunyi) diisi silence.
+#[derive(Debug, Default)]
+pub struct StereoSampleQueue {
+    samples: std::collections::VecDeque<f32>,
+}
+
+impl StereoSampleQueue {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push(&mut self, interleaved_stereo: &[f32]) {
+        self.samples.extend(interleaved_stereo.iter().copied());
+    }
+
+    /// Kembalikan sampel ke depan antrean (pengiriman ke
+    /// encoder gagal sesaat; timeline tidak boleh kehilangan
+    /// sampel).
+    pub fn push_front(&mut self, samples: &[f32]) {
+        for sample in samples.iter().rev() {
+            self.samples.push_front(*sample);
+        }
+    }
+
+    pub fn queued_frames(&self) -> usize {
+        self.samples.len() / TARGET_CHANNELS as usize
+    }
+
+    /// Ambil tepat `frames` frame stereo; bila antrean kurang,
+    /// sisanya silence (durasi timeline tetap persis).
+    pub fn take_frames(&mut self, frames: usize) -> Vec<f32> {
+        let wanted = frames * TARGET_CHANNELS as usize;
+        let mut output = vec![0.0; wanted];
+        let available = wanted.min(self.samples.len());
+        for slot in output.iter_mut().take(available) {
+            *slot = self.samples.pop_front().unwrap_or(0.0);
+        }
+        output
+    }
 }
 
 pub fn silence_frames(frames: usize) -> Vec<f32> {
@@ -531,9 +709,11 @@ mod tests {
             SourceSettings::from_volume_percent(150, false),
         );
         assert_eq!(boosted, vec![0.6, -0.6]);
-        // Boost tidak pernah melewati full-scale (clamp sample).
+        // Boost tidak pernah melewati full-scale: soft limiter
+        // mengompresi 0,9*1,5=1,35 menjadi di bawah 1,0 tanpa
+        // hard-clip (RC8, anti kresek).
         let clipped = apply_gain(&[0.9], SourceSettings::from_volume_percent(150, false));
-        assert_eq!(clipped, vec![1.0]);
+        assert!(clipped[0] > 0.9 && clipped[0] < 1.0, "{clipped:?}");
         // Mute menang atas slider berapa pun; 0% juga senyap.
         let muted = mix_system_and_microphone(
             Some(&[0.5, 0.5]),
@@ -678,5 +858,82 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[test]
+    fn soft_limiter_tidak_hard_clip_dan_monotonik() {
+        assert_eq!(soft_limit(0.0), 0.0);
+        assert_eq!(soft_limit(0.5), 0.5);
+        assert_eq!(soft_limit(-0.8), -0.8);
+        assert!(soft_limit(1.5) < 1.0 && soft_limit(1.5) > 0.9);
+        assert!(soft_limit(-1.5) > -1.0 && soft_limit(-1.5) < -0.9);
+        assert_eq!(soft_limit(f32::NAN), 0.0);
+        let mut previous = -1.0f32;
+        for step in 0..=200 {
+            let value = soft_limit(-2.0 + step as f32 * 0.02);
+            assert!(value >= previous && value.abs() <= 1.0);
+            previous = value;
+        }
+    }
+
+    #[test]
+    fn resampler_stateful_sinus_440hz_44100_ke_48000_tanpa_diskontinuitas() {
+        // Sinus 440 Hz stereo 44,1 kHz float, dikirim dalam paket
+        // WASAPI tidak rata (441, 512, 128, 1024 frame bergantian).
+        // Keluaran stateful harus kontinu: selisih antar-sampel
+        // berurutan tidak boleh melonjak jauh di atas kemiringan
+        // sinus 440 Hz pada 48 kHz (maks ~2*pi*440/48000 = 0,058).
+        let mut resampler = StatefulResampler::new(AudioFormat::new(44_100, 2));
+        let total_source_frames = 44_100usize; // 1 detik
+        let packet_sizes = [441usize, 512, 128, 1024, 333];
+        let mut produced: Vec<f32> = Vec::new();
+        let mut cursor = 0usize;
+        let mut packet_index = 0usize;
+        while cursor < total_source_frames {
+            let size =
+                packet_sizes[packet_index % packet_sizes.len()].min(total_source_frames - cursor);
+            packet_index += 1;
+            let mut packet = Vec::with_capacity(size * 2);
+            for frame in cursor..cursor + size {
+                let value =
+                    (2.0 * std::f32::consts::PI * 440.0 * frame as f32 / 44_100.0).sin() * 0.9;
+                packet.push(value);
+                packet.push(value);
+            }
+            produced.extend(resampler.process(&packet));
+            cursor += size;
+        }
+        let frames = produced.len() / 2;
+        // 1 detik 44,1k -> ~48.000 frame (kurang 1 frame jangkar).
+        assert!((47_990..=48_000).contains(&frames), "frame keluar {frames}");
+        let mut max_step = 0.0f32;
+        for pair in produced.chunks_exact(2).collect::<Vec<_>>().windows(2) {
+            max_step = max_step.max((pair[1][0] - pair[0][0]).abs());
+        }
+        assert!(
+            max_step < 0.075,
+            "diskontinuitas resampler: langkah maks {max_step}"
+        );
+        // Mix 150% sinus keras lewat soft limiter: tidak ada
+        // sampel mentok 1,0 berurutan (hard-clip) dan tidak kresek.
+        let mixed = mix_system_and_microphone(
+            Some(&produced),
+            Some(&produced),
+            SourceSettings::from_volume_percent(150, false),
+            SourceSettings::from_volume_percent(150, false),
+        );
+        assert!(mixed.iter().all(|sample| sample.abs() < 1.0));
+        assert!(mixed.iter().all(|sample| sample.is_finite()));
+    }
+
+    #[test]
+    fn antrean_sampel_tidak_membuang_kelebihan() {
+        let mut queue = StereoSampleQueue::new();
+        queue.push(&[0.1, 0.1, 0.2, 0.2, 0.3, 0.3]);
+        assert_eq!(queue.queued_frames(), 3);
+        assert_eq!(queue.take_frames(2), vec![0.1, 0.1, 0.2, 0.2]);
+        // Sisa 1 frame tetap ada, kekurangan diisi silence persis.
+        assert_eq!(queue.take_frames(3), vec![0.3, 0.3, 0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(queue.queued_frames(), 0);
     }
 }

@@ -13,12 +13,19 @@ use windows::Win32::Graphics::Direct3D::{
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::*;
-use windows::Win32::Graphics::Gdi::{HMONITOR, MONITOR_DEFAULTTONEAREST, MonitorFromRect};
+use windows::Win32::Graphics::Gdi::{
+    BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC,
+    DeleteObject, GetDIBits, GetObjectW, HBITMAP, HMONITOR, MONITOR_DEFAULTTONEAREST,
+    MonitorFromRect,
+};
 use windows::Win32::System::Registry::*;
 use windows::Win32::System::WinRT::Direct3D11::{
     CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
 };
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
+use windows::Win32::UI::WindowsAndMessaging::{
+    CURSOR_SHOWING, CURSORINFO, GetCursorInfo, GetIconInfo, HICON, ICONINFO,
+};
 use windows::core::{Interface, factory};
 
 /// Error jalur Windows selalu memuat tahap + HRESULT (hardening rc6),
@@ -48,6 +55,247 @@ pub fn windows_build_number() -> u32 {
             text.trim_matches('\0').trim().parse().unwrap_or(0)
         } else {
             0
+        }
+    }
+}
+
+/// Gambar kursor sistem ke buffer piksel 4 byte (BGRA atau
+/// RGBA) pada posisi layar `rect` (RC8 2.2). DXGI Desktop
+/// Duplication tidak pernah menyertakan kursor dan GDI BitBlt
+/// juga tidak; WGC memakai IsCursorCaptureEnabled bawaan.
+/// Hotspot dikurangkan agar ujung panah tepat di posisi klik.
+/// Kegagalan apa pun = kursor dilewati, frame tetap valid.
+pub fn draw_cursor_into_pixels(
+    buffer: &mut [u8],
+    width: u32,
+    height: u32,
+    rect: Rect,
+    bgra_order: bool,
+) {
+    // SAFETY: CURSORINFO/ICONINFO diisi Windows; bitmap dari
+    // GetIconInfo dimiliki pemanggil dan selalu di-DeleteObject;
+    // GetDIBits menulis ke Vec yang ukurannya dihitung dari
+    // dimensi bitmap; semua indeks piksel diperiksa batasnya.
+    unsafe {
+        let mut info = CURSORINFO {
+            cbSize: std::mem::size_of::<CURSORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetCursorInfo(&mut info).is_err()
+            || info.flags.0 & CURSOR_SHOWING.0 == 0
+            || info.hCursor.is_invalid()
+        {
+            return;
+        }
+        let mut icon = ICONINFO::default();
+        if GetIconInfo(HICON(info.hCursor.0), &mut icon).is_err() {
+            return;
+        }
+        let origin_x = info.ptScreenPos.x - icon.xHotspot as i32 - rect.x;
+        let origin_y = info.ptScreenPos.y - icon.yHotspot as i32 - rect.y;
+        let dc = CreateCompatibleDC(None);
+        if dc.is_invalid() {
+            cleanup_icon_bitmaps(&icon);
+            return;
+        }
+        let color = read_bitmap_32(dc, icon.hbmColor);
+        let mask = read_bitmap_1bpp(dc, icon.hbmMask);
+        let _ = DeleteDC(dc);
+        cleanup_icon_bitmaps(&icon);
+        let (cursor_w, cursor_h, color_pixels) = match &color {
+            Some((w, h, pixels)) => (*w, *h, Some(pixels.as_slice())),
+            None => match &mask {
+                // Monokrom: mask setinggi 2x (AND di atas, XOR di bawah).
+                Some((w, h, _)) => (*w, h / 2, None),
+                None => return,
+            },
+        };
+        if cursor_w == 0 || cursor_h == 0 {
+            return;
+        }
+        let has_alpha = color_pixels
+            .map(|pixels| pixels.chunks_exact(4).any(|pixel| pixel[3] != 0))
+            .unwrap_or(false);
+        for y in 0..cursor_h {
+            for x in 0..cursor_w {
+                let target_x = origin_x + x as i32;
+                let target_y = origin_y + y as i32;
+                if target_x < 0
+                    || target_y < 0
+                    || target_x >= width as i32
+                    || target_y >= height as i32
+                {
+                    continue;
+                }
+                let (r, g, b, a) = if let Some(pixels) = color_pixels {
+                    let index = ((y * cursor_w + x) * 4) as usize;
+                    let Some(pixel) = pixels.get(index..index + 4) else {
+                        continue;
+                    };
+                    let alpha = if has_alpha {
+                        pixel[3]
+                    } else if mask_bit(&mask, x, y) {
+                        0
+                    } else {
+                        255
+                    };
+                    (pixel[2], pixel[1], pixel[0], alpha)
+                } else {
+                    let and_bit = mask_bit(&mask, x, y);
+                    let xor_bit = mask_bit(&mask, x, y + cursor_h);
+                    match (and_bit, xor_bit) {
+                        (true, false) => continue,
+                        (false, _) => (0, 0, 0, 255),
+                        (true, true) => (255, 255, 255, 255),
+                    }
+                };
+                if a == 0 {
+                    continue;
+                }
+                let index = ((target_y as u32 * width + target_x as u32) * 4) as usize;
+                let Some(target) = buffer.get_mut(index..index + 4) else {
+                    continue;
+                };
+                let (first, third) = if bgra_order { (b, r) } else { (r, b) };
+                let alpha = u32::from(a);
+                target[0] = blend_channel(first, target[0], alpha);
+                target[1] = blend_channel(g, target[1], alpha);
+                target[2] = blend_channel(third, target[2], alpha);
+                target[3] = 255;
+            }
+        }
+    }
+}
+
+fn blend_channel(source: u8, target: u8, alpha: u32) -> u8 {
+    ((u32::from(source) * alpha + u32::from(target) * (255 - alpha)) / 255) as u8
+}
+
+fn mask_bit(mask: &Option<(u32, u32, Vec<u8>)>, x: u32, y: u32) -> bool {
+    let Some((width, height, bits)) = mask else {
+        return false;
+    };
+    if x >= *width || y >= *height {
+        return false;
+    }
+    let stride = (((*width + 31) / 32) * 4) as usize;
+    let byte = bits.get(y as usize * stride + (x / 8) as usize).copied();
+    byte.map(|value| value & (0x80 >> (x % 8)) != 0)
+        .unwrap_or(false)
+}
+
+unsafe fn cleanup_icon_bitmaps(icon: &ICONINFO) {
+    // SAFETY: dipanggil tepat sekali untuk bitmap hasil
+    // GetIconInfo yang belum dibebaskan.
+    unsafe {
+        if !icon.hbmColor.is_invalid() {
+            let _ = DeleteObject(icon.hbmColor.into());
+        }
+        if !icon.hbmMask.is_invalid() {
+            let _ = DeleteObject(icon.hbmMask.into());
+        }
+    }
+}
+
+unsafe fn bitmap_dimensions(bitmap: HBITMAP) -> Option<(u32, u32)> {
+    // SAFETY: GetObjectW menulis BITMAP ke buffer seukuran
+    // struct; handle berasal dari GetIconInfo.
+    unsafe {
+        if bitmap.is_invalid() {
+            return None;
+        }
+        let mut object = BITMAP::default();
+        let written = GetObjectW(
+            bitmap.into(),
+            std::mem::size_of::<BITMAP>() as i32,
+            Some(&mut object as *mut BITMAP as *mut _),
+        );
+        if written == 0 || object.bmWidth <= 0 || object.bmHeight == 0 {
+            return None;
+        }
+        Some((object.bmWidth as u32, object.bmHeight.unsigned_abs()))
+    }
+}
+
+unsafe fn read_bitmap_32(
+    dc: windows::Win32::Graphics::Gdi::HDC,
+    bitmap: HBITMAP,
+) -> Option<(u32, u32, Vec<u8>)> {
+    // SAFETY: GetDIBits top-down 32bpp ke Vec w*h*4; dimensi
+    // dari GetObjectW dan dibatasi agar tidak meledak.
+    unsafe {
+        let (width, height) = bitmap_dimensions(bitmap)?;
+        if width > 512 || height > 512 {
+            return None;
+        }
+        let mut info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width as i32,
+                biHeight: -(height as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut pixels = vec![0u8; (width * height * 4) as usize];
+        let lines = GetDIBits(
+            dc,
+            bitmap,
+            0,
+            height,
+            Some(pixels.as_mut_ptr() as *mut _),
+            &mut info,
+            DIB_RGB_COLORS,
+        );
+        if lines == 0 {
+            None
+        } else {
+            Some((width, height, pixels))
+        }
+    }
+}
+
+unsafe fn read_bitmap_1bpp(
+    dc: windows::Win32::Graphics::Gdi::HDC,
+    bitmap: HBITMAP,
+) -> Option<(u32, u32, Vec<u8>)> {
+    // SAFETY: GetDIBits top-down 1bpp ke Vec ber-stride DWORD;
+    // dimensi dari GetObjectW dan dibatasi.
+    unsafe {
+        let (width, height) = bitmap_dimensions(bitmap)?;
+        if width > 512 || height > 1024 {
+            return None;
+        }
+        let mut info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width as i32,
+                biHeight: -(height as i32),
+                biPlanes: 1,
+                biBitCount: 1,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let stride = (((width + 31) / 32) * 4) as usize;
+        let mut bits = vec![0u8; stride * height as usize];
+        let lines = GetDIBits(
+            dc,
+            bitmap,
+            0,
+            height,
+            Some(bits.as_mut_ptr() as *mut _),
+            &mut info,
+            DIB_RGB_COLORS,
+        );
+        if lines == 0 {
+            None
+        } else {
+            Some((width, height, bits))
         }
     }
 }
@@ -505,6 +753,7 @@ pub enum VideoCaptureSession {
         rect: Rect,
         output_rect: Rect,
         staging: RefCell<Option<ID3D11Texture2D>>,
+        include_cursor: bool,
     },
     Gdi {
         rect: Rect,
@@ -523,7 +772,7 @@ impl VideoCaptureSession {
         for backend in backend_chain(windows_build_number()) {
             let result = match backend {
                 CaptureBackend::WindowsGraphicsCapture => Self::open_wgc(rect, include_cursor),
-                CaptureBackend::DxgiDesktopDuplication => Self::open_dxgi(rect),
+                CaptureBackend::DxgiDesktopDuplication => Self::open_dxgi(rect, include_cursor),
                 CaptureBackend::GdiBitBlt => Ok(Self::Gdi {
                     rect,
                     include_cursor,
@@ -614,7 +863,7 @@ impl VideoCaptureSession {
         }
     }
 
-    fn open_dxgi(rect: Rect) -> Result<Self, String> {
+    fn open_dxgi(rect: Rect, include_cursor: bool) -> Result<Self, String> {
         unsafe {
             let factory: IDXGIFactory1 =
                 CreateDXGIFactory1().map_err(|error| win_error("DXGI factory gagal", error))?;
@@ -652,6 +901,7 @@ impl VideoCaptureSession {
                         rect,
                         output_rect,
                         staging: RefCell::new(None),
+                        include_cursor,
                     });
                 }
             }
@@ -686,7 +936,7 @@ impl VideoCaptureSession {
         self.next_frame_sink(FrameSink::Bgra(out))
     }
 
-    fn next_frame_sink(&self, sink: FrameSink<'_>) -> Result<Option<BgraFrameInfo>, String> {
+    fn next_frame_sink(&self, mut sink: FrameSink<'_>) -> Result<Option<BgraFrameInfo>, String> {
         unsafe {
             match self {
                 Self::Wgc {
@@ -734,6 +984,7 @@ impl VideoCaptureSession {
                     rect,
                     output_rect,
                     staging,
+                    include_cursor,
                 } => {
                     let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
                     let mut resource = None;
@@ -753,18 +1004,21 @@ impl VideoCaptureSession {
                             ));
                         }
                     }
-                    if info.AccumulatedFrames == 0 {
+                    if info.AccumulatedFrames == 0 && !include_cursor {
                         // Hanya pointer yang bergerak / tidak ada present
                         // baru: perlakukan sebagai idle.
                         let _ = duplication.ReleaseFrame();
                         return Ok(None);
                     }
+                    // RC8 2.2: update pointer-saja tetap menghasilkan
+                    // frame bila kursor ditampilkan, lalu kursor
+                    // digambar manual (duplikasi tidak menyertakannya).
                     let result = (|| {
                         let resource = resource.ok_or_else(|| "Resource kosong".to_string())?;
                         let texture: ID3D11Texture2D = resource
                             .cast()
                             .map_err(|error| win_error("Resource DXGI bukan tekstur", error))?;
-                        sink.write(
+                        let frame_info = sink.write(
                             device,
                             context,
                             &texture,
@@ -775,7 +1029,11 @@ impl VideoCaptureSession {
                                 rect.height,
                             ),
                             staging,
-                        )
+                        )?;
+                        if *include_cursor {
+                            sink.draw_cursor(*rect);
+                        }
+                        Ok(frame_info)
                     })();
                     let _ = duplication.ReleaseFrame();
                     result.map(Some)
@@ -822,8 +1080,22 @@ enum FrameSink<'a> {
 }
 
 impl FrameSink<'_> {
+    fn draw_cursor(&mut self, rect: Rect) {
+        match self {
+            FrameSink::Rgba(out) => {
+                if let Some(image) = out.as_mut() {
+                    let (width, height) = (image.width, image.height);
+                    draw_cursor_into_pixels(&mut image.rgba, width, height, rect, false);
+                }
+            }
+            FrameSink::Bgra(out) => {
+                draw_cursor_into_pixels(out, rect.width, rect.height, rect, true);
+            }
+        }
+    }
+
     fn write(
-        self,
+        &mut self,
         device: &ID3D11Device,
         context: &ID3D11DeviceContext,
         texture: &ID3D11Texture2D,

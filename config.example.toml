@@ -50,3 +50,11 @@ microphone_volume_percent = 100
 system_volume_percent = 100
 microphone_muted = false
 system_muted = false
+# RC8: kursor ikut terekam (default true).
+show_cursor = true
+# RC8: ID perangkat mikrofon/loopback terpilih; kosong = default Windows.
+microphone_device_id = ""
+loopback_device_id = ""
+# RC8: false (default) = .lcmeta.json internal di
+# %APPDATA%\LukeCapture\meta; true = di samping MP4.
+save_metadata_sidecar = false

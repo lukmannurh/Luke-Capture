@@ -59,3 +59,19 @@ Metrik nyata RC6 (ukuran exe, SHA-256, RAM/CPU idle, hasil
 `ProductVersion`, `VS_FIXEDFILEINFO`) diisi dari run CI
 `windows-latest` rilis RC6 — MENUNGGU CI, belum diklaim di sini.
 Target pembanding: RC5 4,74 MiB.
+
+
+## v2.0.0-rc7
+
+- Exe: 5.164.544 byte / 4,93 MiB (naik 0,10 MiB dari RC6).
+- CI: 143 unit test lulus, clippy bersih; upgrade in-place
+  RC6->RC7 config utuh 1 entri uninstall; dummy Run key hilang
+  saat uninstall Inno dan MSI; MSI ProductVersion 2.0.0.7.
+- Thumbnail Review gagal di runner CI RC7 (diperbaiki RC8).
+
+## v2.0.0-rc8
+
+Angka nyata RC8 (ukuran exe, SHA-256, jumlah test, hasil
+thumbnail/trim CI, upgrade RC7->RC8) diisi dari run CI
+`windows-latest` rilis RC8. Pembanding: RC7 4,93 MiB.
+Uji fisik Windows 10 LTSC / i3 Gen 2: MENUNGGU.

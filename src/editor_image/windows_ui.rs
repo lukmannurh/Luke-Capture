@@ -206,6 +206,9 @@ pub struct ImageEditorApp {
     copied: crate::app::CopiedFeedback,
     frame_now_ms: u64,
     inline_text: Option<InlineTextEdit>,
+    /// Rect kotak edit inline frame terakhir (RC8 2.1): klik di
+    /// dalamnya tidak boleh diteruskan ke kanvas.
+    inline_rect: Option<egui::Rect>,
     text_snapshot_taken: bool,
     pub cleanup: Option<crate::handoff::HandoffCleanup>,
     copy_callback: fn(&ImageBuffer) -> Result<(), String>,
@@ -275,6 +278,7 @@ impl ImageEditorApp {
             copied: crate::app::CopiedFeedback::new(),
             frame_now_ms: 0,
             inline_text: None,
+            inline_rect: None,
             text_snapshot_taken: false,
             cleanup,
             copy_callback,
@@ -810,6 +814,7 @@ impl ImageEditorApp {
         let Some(edit) = self.inline_text.take() else {
             return;
         };
+        self.inline_rect = None;
         if edit.draft.trim().is_empty() {
             if self.document.selected_text().is_some() && self.document.delete_selected() {
                 self.set_status(self.t("Teks kosong dihapus", "Empty text removed"), false);
@@ -855,6 +860,7 @@ impl ImageEditorApp {
         let mut lost_focus = false;
         let mut has_focus = false;
         let mut needs_focus = false;
+        let mut edit_rect: Option<egui::Rect> = None;
         if let Some(edit) = &mut self.inline_text {
             needs_focus = edit.needs_focus;
         }
@@ -887,11 +893,13 @@ impl ImageEditorApp {
                     if needs_focus {
                         response.request_focus();
                     }
+                    edit_rect = Some(response.rect);
                     changed = response.changed();
                     has_focus = response.has_focus();
                     lost_focus = response.lost_focus();
                 }
             });
+        self.inline_rect = edit_rect;
         if let Some(edit) = &mut self.inline_text {
             if needs_focus {
                 edit.needs_focus = false;
@@ -938,6 +946,13 @@ impl ImageEditorApp {
         {
             self.finish_inline_text();
             self.mark_dirty(ctx);
+            return;
+        }
+        // RC8 2.1: selama mengetik inline, SEMUA shortcut editor
+        // lain diblokir (huruf alat V/C/A/T..., Ctrl+S/Z/Y/C,
+        // Delete). Sebelumnya Ctrl+Z saat mengetik memicu undo
+        // editor yang menutup sesi inline (kotak hilang).
+        if super::InlineTextPolicy::editor_shortcut_blocked(self.inline_text.is_some()) {
             return;
         }
         let typing = ctx.egui_wants_keyboard_input();
@@ -2811,6 +2826,24 @@ impl ImageEditorApp {
             )
         });
         let typing = ctx.egui_wants_keyboard_input();
+        // RC8 2.1 (root cause kotak muncul-hilang): klik DI DALAM
+        // kotak edit inline tidak boleh mencapai canvas_press,
+        // yang menyelesaikan sesi dan menyerahkan fokus. Kanvas
+        // memakai pointer global + response seluas kanvas,
+        // sehingga klik pada TextEdit foreground pun bocor ke
+        // sini sebelum overlay digambar.
+        let pointer_in_inline = |pos: egui::Pos2| {
+            self.inline_text.is_some()
+                && self.inline_rect.is_some_and(|rect| {
+                    super::InlineTextPolicy::click_inside_edit_box(
+                        (pos.x, pos.y),
+                        (rect.min.x, rect.min.y, rect.max.x, rect.max.y),
+                    )
+                })
+        };
+        if hover.is_some_and(pointer_in_inline) || interact.is_some_and(pointer_in_inline) {
+            return;
+        }
 
         if let Some(pos) = hover
             && canvas_rect.contains(pos)

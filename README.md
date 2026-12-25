@@ -1,8 +1,8 @@
 # Luke Capture
 
-## [⬇ Download Luke Capture untuk Windows 10/11 (Installer — Direkomendasikan)](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc7/LukeCapture-v2.0.0-rc7-windows-x64-setup.exe)
+## [⬇ Download Luke Capture untuk Windows 10/11 (Installer — Direkomendasikan)](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc8/LukeCapture-v2.0.0-rc8-windows-x64-setup.exe)
 
-[Versi Portable langsung jalan tanpa install (.exe)](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc7/LukeCapture-v2.0.0-rc7-windows-x64.exe) · [Semua Format Download](https://github.com/lukmannurh/Luke-Capture/releases/tag/v2.0.0-rc7)
+[Versi Portable langsung jalan tanpa install (.exe)](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc8/LukeCapture-v2.0.0-rc8-windows-x64.exe) · [Semua Format Download](https://github.com/lukmannurh/Luke-Capture/releases/tag/v2.0.0-rc8)
 
 ### Cara Install & Pakai (Untuk Pemula)
 1. Klik tombol Download di atas, lalu buka file setup.
@@ -38,7 +38,7 @@ Lokal/offline. Tanpa telemetri. Tanpa Electron/Tauri/WebView2. Tanpa auto-downlo
 3. Klik kanan ikon tray untuk screenshot, rekam, editor, Recent Captures, atau keluar.
 4. Salin `config.example.toml` menjadi `config.toml` di folder yang sama untuk mengubah folder output, format, hotkey PrintScreen, preset rekam, audio, countdown, dan kursor.
 
-Mode CLI: `--tray`, `--overlay`, `--fullscreen`, `--monitor N`, `--window N`, `--editor file`, `--record`, `--video-editor file.mp4`, `--list-monitors`, `--list-windows`, `--version`, `--self-check`, `--check-update [stable|pre-release]` (hanya memeriksa pembaruan, tidak memasang).
+Mode CLI: `--hub` (tambah `--settings` untuk langsung ke Pengaturan, mis. `--hub --settings`; `--settings` sendiri tidak berdiri sendiri), `--tray`, `--overlay`, `--fullscreen`, `--monitor N`, `--window N`, `--editor file`, `--record`, `--video-editor file.mp4`, `--list-monitors`, `--list-windows`, `--version`, `--self-check`, `--check-update [stable|pre-release]` (hanya memeriksa pembaruan, tidak memasang).
 
 ## Pembaruan dan penyimpanan
 
@@ -73,14 +73,14 @@ Tanpa FFmpeg, aplikasi tidak mengklaim lossless trim.
 
 MIT. Lihat `LICENSE`.
 
-## Unduh v2.0.0-rc7
+## Unduh v2.0.0-rc8
 
-- [Standalone portable langsung jalan (.exe)](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc7/LukeCapture-v2.0.0-rc7-windows-x64.exe)
-- [Installer Windows per-user tanpa UAC (setup.exe)](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc7/LukeCapture-v2.0.0-rc7-windows-x64-setup.exe)
-- [Portable lengkap (.zip)](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc7/LukeCapture-v2.0.0-rc7-windows-x64.zip)
-- [Portable hemat (.7z)](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc7/LukeCapture-v2.0.0-rc7-windows-x64.7z)
-- [Portable CLI (.tar.gz)](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc7/LukeCapture-v2.0.0-rc7-windows-x64.tar.gz)
-- [Checksum SHA256SUMS](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc7/SHA256SUMS-v2.0.0-rc7.txt)
+- [Standalone portable langsung jalan (.exe)](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc8/LukeCapture-v2.0.0-rc8-windows-x64.exe)
+- [Installer Windows per-user tanpa UAC (setup.exe)](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc8/LukeCapture-v2.0.0-rc8-windows-x64-setup.exe)
+- [Portable lengkap (.zip)](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc8/LukeCapture-v2.0.0-rc8-windows-x64.zip)
+- [Portable hemat (.7z)](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc8/LukeCapture-v2.0.0-rc8-windows-x64.7z)
+- [Portable CLI (.tar.gz)](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc8/LukeCapture-v2.0.0-rc8-windows-x64.tar.gz)
+- [Checksum SHA256SUMS](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc8/SHA256SUMS-v2.0.0-rc8.txt)
 
 ### Code-signing (jujur)
 

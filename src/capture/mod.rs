@@ -228,10 +228,21 @@ pub fn fit_even_dimensions(
         .min(1.0);
     let width = (source_width as f64 * scale).floor() as u32;
     let height = (source_height as f64 * scale).floor() as u32;
-    (
-        even_down_at_least_two(width.min(max_width)),
-        even_down_at_least_two(height.min(max_height)),
-    )
+    let mut width = even_down_at_least_two(width.min(max_width));
+    let mut height = even_down_at_least_two(height.min(max_height));
+    // RC8: layar 1366x768 pada preset Hemat menghasilkan
+    // 1280x718 karena pembulatan genap ke bawah, padahal labelnya
+    // "720p". Bila hasil hanya meleset <= 2 px dari kotak preset
+    // dan sumber memang >= kotak itu, snap tepat ke dimensi
+    // preset (1280x720): distorsi aspek < 0,3%, tidak terlihat,
+    // dan encoder mendapat dimensi standar.
+    if source_width >= max_width && max_width.saturating_sub(width) <= 2 {
+        width = even_down_at_least_two(max_width);
+    }
+    if source_height >= max_height && max_height.saturating_sub(height) <= 2 {
+        height = even_down_at_least_two(max_height);
+    }
+    (width, height)
 }
 
 /// Screen-content bitrate estimate. Hemat favours small files, Tajam keeps
@@ -506,7 +517,10 @@ mod tests {
     #[test]
     fn presets_fit_aspect_and_even_dimensions() {
         let hemat = RecordingPreset::Hemat.resolve(1_919, 1_079, Some(24));
-        assert_eq!((hemat.width, hemat.height, hemat.fps), (1_280, 718, 24));
+        assert_eq!((hemat.width, hemat.height, hemat.fps), (1_280, 720, 24));
+        // RC8: laptop 1366x768 preset Hemat tepat 1280x720.
+        let laptop = RecordingPreset::Hemat.resolve(1_366, 768, Some(30));
+        assert_eq!((laptop.width, laptop.height), (1_280, 720));
 
         let portrait = RecordingPreset::Seimbang.resolve(1_080, 1_920, None);
         assert_eq!((portrait.width, portrait.height), (606, 1_080));

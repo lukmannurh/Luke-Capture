@@ -1,11 +1,11 @@
 #ifndef AppVersion
-  #define AppVersion "2.0.0-rc7"
+  #define AppVersion "2.0.0-rc8"
 #endif
 ; Versi numerik x.x.x.x untuk VersionInfoVersion (AppVersion boleh
 ; mengandung suffix -rcN). build-release-assets.ps1 menghitungnya:
-; 2.0.0-rc7 -> 2.0.0.7.
+; 2.0.0-rc8 -> 2.0.0.8.
 #ifndef AppVersionNumeric
-  #define AppVersionNumeric "2.0.0.7"
+  #define AppVersionNumeric "2.0.0.8"
 #endif
 #ifndef SourceDir
   #define SourceDir "..\dist"
@@ -70,6 +70,11 @@ UninstallDisplayIcon={app}\{#AppExeName}
 UninstallDisplayName={#AppName}
 
 [Languages]
+; RC8 3.3: pilihan bahasa Indonesia/English ada di halaman
+; khusus wizard (bahasa antarmuka aplikasi), ditulis ke
+; config.toml pada instalasi pertama. Indonesian.isl tidak
+; dibundel Inno Setup resmi, jadi tidak dirujuk di sini agar
+; ISCC tidak gagal di mesin tanpa berkas itu.
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 ; RC6 anti-background: installer TIDAK membuat entri Startup/Run,
@@ -129,6 +134,7 @@ FinishedLabel=Luke Capture terpasang. Buka dari Start Menu atau ikon Luke Captur
 ; halaman ini dilewati pada upgrade.
 [Code]
 var
+  LanguagePage: TInputOptionWizardPage;
   MediaPage: TInputOptionWizardPage;
   { Ditangkap di InitializeSetup SEBELUM installer menulis entri
     uninstall-nya sendiri; memeriksa registry di ssPostInstall
@@ -151,19 +157,31 @@ end;
 
 procedure InitializeWizard;
 begin
-  MediaPage := CreateInputOptionPage(wpSelectDir,
-    'Folder media',
-    'Di mana hasil screenshot dan rekaman disimpan secara default?',
-    'Pilihan ini hanya menulis output_directory awal di config.toml dan dapat diubah kapan pun di Pengaturan.',
+  { RC8 3.3: bahasa antarmuka dipilih di installer dan ditulis
+    ke config.toml instalasi pertama (language = "id"/"en"). }
+  LanguagePage := CreateInputOptionPage(wpWelcome,
+    'Bahasa / Language',
+    'Pilih bahasa Luke Capture / Choose the Luke Capture language',
+    'Pilihan disimpan di config.toml dan dapat diubah kapan pun di Pengaturan. / Saved to config.toml; change it anytime in Settings.',
     True, False);
-  MediaPage.Add('Pictures\Luke Capture (default, mengikuti folder Pictures Windows)');
-  MediaPage.Add('Folder instalasi\Captures (hanya bila dapat ditulis tanpa Admin)');
+  LanguagePage.Add('Indonesia');
+  LanguagePage.Add('English');
+  LanguagePage.SelectedValueIndex := 0;
+  MediaPage := CreateInputOptionPage(wpSelectDir,
+    'Folder media / Media folder',
+    'Di mana hasil screenshot dan rekaman disimpan secara default? / Where are screenshots and recordings saved by default?',
+    'Pilihan ini hanya menulis output_directory awal di config.toml dan dapat diubah kapan pun di Pengaturan. / This only writes the initial output_directory in config.toml.',
+    True, False);
+  MediaPage.Add('Pictures\Luke Capture (default, mengikuti folder Pictures Windows / follows the Windows Pictures folder)');
+  MediaPage.Add('Folder instalasi\Captures (hanya bila dapat ditulis tanpa Admin / only if writable without Admin)');
   MediaPage.SelectedValueIndex := 0;
 end;
 
 function ShouldSkipPage(PageID: Integer): Boolean;
 begin
-  Result := (MediaPage <> nil) and (PageID = MediaPage.ID) and WasUpgradeInstall;
+  Result := WasUpgradeInstall and
+    (((MediaPage <> nil) and (PageID = MediaPage.ID)) or
+     ((LanguagePage <> nil) and (PageID = LanguagePage.ID)));
 end;
 
 function NextButtonClick(CurPageID: Integer): Boolean;
@@ -193,6 +211,8 @@ var
   ConfigPath: String;
   MediaDir: String;
   EscapedDir: String;
+  LanguageCode: String;
+  ConfigText: String;
 begin
   if CurStep <> ssPostInstall then
     Exit;
@@ -208,19 +228,29 @@ begin
      (CompareText(RemoveBackslashUnlessRoot(PreviousInstallLocation),
         RemoveBackslashUnlessRoot(ExpandConstant('{app}'))) = 0) then
     Exit;
-  if (not WizardSilent) and (MediaPage <> nil) and (MediaPage.SelectedValueIndex = 1) then
-    MediaDir := ExpandConstant('{app}\Captures')
+  { Bahasa pilihan installer (silent = Indonesia, default
+    aplikasi). Ditulis hanya pada instalasi pertama ini. }
+  if (not WizardSilent) and (LanguagePage <> nil) and
+     (LanguagePage.SelectedValueIndex = 1) then
+    LanguageCode := 'en'
   else
-    { Konstanta userpictures tidak ter-expand di runner CI (exception
-      senyap sebelum config ditulis, terbukti log Tahap 4);
-      USERPROFILE\Pictures adalah lokasi FOLDERID_Pictures
-      default, dan aplikasi sendiri tetap me-resolve Known
-      Folder untuk folder hasil defaultnya. }
-    MediaDir := GetEnv('USERPROFILE') + '\Pictures\Luke Capture';
-  Log('LukeCapture media config: menulis ' + ConfigPath + ' -> ' + MediaDir);
-  ForceDirectories(MediaDir);
-  EscapedDir := MediaDir;
-  StringChangeEx(EscapedDir, '\', '\\', True);
-  SaveStringToFile(ConfigPath,
-    'output_directory = "' + EscapedDir + '"' + #13#10, False);
+    LanguageCode := 'id';
+  ConfigText := 'language = "' + LanguageCode + '"' + #13#10;
+  if (not WizardSilent) and (MediaPage <> nil) and (MediaPage.SelectedValueIndex = 1) then
+  begin
+    MediaDir := ExpandConstant('{app}\Captures');
+    ForceDirectories(MediaDir);
+    EscapedDir := MediaDir;
+    StringChangeEx(EscapedDir, '\', '\\', True);
+    ConfigText := ConfigText + 'output_directory = "' + EscapedDir + '"' + #13#10;
+  end
+  else
+    { RC8 3.3: pilihan default TIDAK menulis output_directory
+      hardcode USERPROFILE\Pictures. Aplikasi me-resolve
+      FOLDERID_Pictures sendiri via SHGetKnownFolderPath,
+      mengikuti pengalihan Known Folder/OneDrive. }
+    Log('LukeCapture media config: output default diserahkan ke FOLDERID_Pictures aplikasi');
+  Log('LukeCapture media config: menulis ' + ConfigPath +
+    ' language=' + LanguageCode);
+  SaveStringToFile(ConfigPath, ConfigText, False);
 end;

@@ -330,10 +330,15 @@ pub struct ParsedHotkey {
     pub label: String,
 }
 
-/// Parses `Ctrl+Shift+S`, `Alt+F9`, `PrintScreen`, ... Returns `None` for
-/// anything unrecognised so Settings can reject it instead of silently
-/// registering nothing (T3). A bare letter/digit without a modifier is
-/// rejected: it would swallow normal typing system-wide.
+/// Parses `Ctrl+Shift+S`, `Alt+F9`, `PrintScreen`, `F9`, `Pause`,
+/// `Numpad1`, ... Returns `None` for anything unrecognised so
+/// Settings can reject it instead of silently registering nothing
+/// (T3). RC8: tombol khusus tunggal (F1-F12, PrintScreen, Pause,
+/// Numpad) sah tanpa modifier. Huruf/angka tunggal biasa juga
+/// ter-parse (pengguna dapat mengonfirmasinya di Pengaturan
+/// sesudah peringatan membajak ketikan; lihat
+/// [`hotkey_capture_verdict`]), tetapi tidak pernah menjadi
+/// default.
 pub fn parse_hotkey(text: &str) -> Option<ParsedHotkey> {
     let mut ctrl = false;
     let mut shift = false;
@@ -359,10 +364,6 @@ pub fn parse_hotkey(text: &str) -> Option<ParsedHotkey> {
         }
     }
     let (vk, key_label) = key?;
-    let is_print_screen = vk == 0x2C; // VK_SNAPSHOT
-    if !ctrl && !shift && !alt && !win && !is_print_screen {
-        return None;
-    }
     let mut label = String::new();
     if ctrl {
         label.push_str("Ctrl+");
@@ -418,18 +419,91 @@ fn parse_hotkey_key(part: &str) -> Option<(u32, String)> {
         "UP" => (0x26, "Up"),
         "RIGHT" => (0x27, "Right"),
         "DOWN" => (0x28, "Down"),
+        "PAUSE" => (0x13, "Pause"),
+        "NUMPAD0" => (0x60, "Numpad0"),
+        "NUMPAD1" => (0x61, "Numpad1"),
+        "NUMPAD2" => (0x62, "Numpad2"),
+        "NUMPAD3" => (0x63, "Numpad3"),
+        "NUMPAD4" => (0x64, "Numpad4"),
+        "NUMPAD5" => (0x65, "Numpad5"),
+        "NUMPAD6" => (0x66, "Numpad6"),
+        "NUMPAD7" => (0x67, "Numpad7"),
+        "NUMPAD8" => (0x68, "Numpad8"),
+        "NUMPAD9" => (0x69, "Numpad9"),
+        "NUMPADMULTIPLY" => (0x6A, "NumpadMultiply"),
+        "NUMPADADD" => (0x6B, "NumpadAdd"),
+        "NUMPADSUBTRACT" => (0x6D, "NumpadSubtract"),
+        "NUMPADDECIMAL" => (0x6E, "NumpadDecimal"),
+        "NUMPADDIVIDE" => (0x6F, "NumpadDivide"),
         _ => return None,
     };
     Some((vk, label.to_string()))
 }
 
-/// Human-readable problems for a set of named hotkeys: unparseable entries
-/// and duplicates (including the fixed Ctrl+Shift+Z zoom marker).
-/// Empty result = safe to save/register.
+/// Tombol khusus yang aman berdiri sendiri tanpa modifier:
+/// F1-F12, PrintScreen, Pause, dan tombol Numpad. Huruf/angka
+/// biasa, Space, Tab, Enter, dan panah TIDAK termasuk: mereka
+/// membajak ketikan/navigasi di aplikasi lain.
+pub fn is_special_single_key(vk: u32) -> bool {
+    // VK_F1..VK_F12, VK_SNAPSHOT, VK_PAUSE, VK_NUMPAD0..VK_DIVIDE
+    (0x70..=0x7B).contains(&vk) || vk == 0x2C || vk == 0x13 || (0x60..=0x6F).contains(&vk)
+}
+
+/// Putusan key-capture Pengaturan (RC8) untuk satu kombinasi yang
+/// baru ditekan pengguna.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HotkeyCaptureVerdict {
+    /// Kombinasi modifier apa pun, atau tombol khusus tunggal:
+    /// langsung dapat dipakai.
+    Accepted(String),
+    /// Huruf/angka/tombol ketik tunggal tanpa modifier: hanya
+    /// dipakai bila pengguna mengonfirmasi peringatan.
+    NeedsPlainKeyConfirmation(String),
+    /// Tidak dikenal / belum ada tombol utama.
+    Rejected,
+}
+
+/// Nilai hasil key-capture: `key_label` adalah label tombol utama
+/// (mis. "S", "F9", "PrintScreen", "Numpad1").
+pub fn hotkey_capture_verdict(
+    ctrl: bool,
+    alt: bool,
+    shift: bool,
+    win: bool,
+    key_label: &str,
+) -> HotkeyCaptureVerdict {
+    let mut text = String::new();
+    if ctrl {
+        text.push_str("Ctrl+");
+    }
+    if alt {
+        text.push_str("Alt+");
+    }
+    if shift {
+        text.push_str("Shift+");
+    }
+    if win {
+        text.push_str("Win+");
+    }
+    text.push_str(key_label);
+    let Some(parsed) = parse_hotkey(&text) else {
+        return HotkeyCaptureVerdict::Rejected;
+    };
+    if ctrl || alt || shift || win || is_special_single_key(parsed.vk) {
+        HotkeyCaptureVerdict::Accepted(parsed.label)
+    } else {
+        HotkeyCaptureVerdict::NeedsPlainKeyConfirmation(parsed.label)
+    }
+}
+
+/// Human-readable problems for a set of named hotkeys: unparseable
+/// entries and duplicates. Empty result = safe to save/register.
+/// RC8: penanda zoom Ctrl+Shift+Z tidak lagi didaftarkan (tombol
+/// Zoom disembunyikan sampai live zoom nyata ada), jadi kombinasi
+/// itu bebas dipakai pengguna.
 pub fn hotkey_problems(named: &[(&str, &str)]) -> Vec<String> {
     let mut problems = Vec::new();
-    let mut seen: Vec<(String, String)> =
-        vec![("Penanda zoom".to_string(), "Ctrl+Shift+Z".to_string())];
+    let mut seen: Vec<(String, String)> = Vec::new();
     for (name, text) in named {
         match parse_hotkey(text) {
             None => problems.push(format!("{name}: \"{text}\" tidak dikenal")),
@@ -815,7 +889,12 @@ mod tests {
         assert_eq!(parse_hotkey("alt+f9").unwrap().label, "Alt+F9");
         assert_eq!(parse_hotkey("PrintScreen").unwrap().vk, 0x2C);
         // Bare typing keys and junk are rejected.
-        assert!(parse_hotkey("S").is_none());
+        // RC8: huruf tunggal ter-parse (konfirmasi di UI), tombol
+        // khusus tunggal sah tanpa modifier.
+        assert_eq!(parse_hotkey("S").unwrap().label, "S");
+        assert_eq!(parse_hotkey("F9").unwrap().vk, 0x78);
+        assert_eq!(parse_hotkey("Pause").unwrap().vk, 0x13);
+        assert_eq!(parse_hotkey("Numpad1").unwrap().vk, 0x61);
         assert!(parse_hotkey("Ctrl+").is_none());
         assert!(parse_hotkey("Ctrl+Banana").is_none());
         assert!(parse_hotkey("Ctrl+S+F").is_none());
@@ -827,8 +906,40 @@ mod tests {
         assert!(ok.is_empty(), "{ok:?}");
         let dup = hotkey_problems(&[("Area", "Ctrl+Shift+S"), ("Rekam", "shift+ctrl+s")]);
         assert_eq!(dup.len(), 1);
-        let zoom = hotkey_problems(&[("Area", "Ctrl+Shift+Z")]);
-        assert_eq!(zoom.len(), 1, "bentrok penanda zoom harus terdeteksi");
+        // RC8: Ctrl+Shift+Z bebas (penanda zoom tidak didaftarkan).
+        assert!(hotkey_problems(&[("Area", "Ctrl+Shift+Z")]).is_empty());
+        assert_eq!(
+            hotkey_capture_verdict(true, false, true, false, "S"),
+            HotkeyCaptureVerdict::Accepted("Ctrl+Shift+S".to_string())
+        );
+        assert_eq!(
+            hotkey_capture_verdict(false, false, false, false, "F9"),
+            HotkeyCaptureVerdict::Accepted("F9".to_string())
+        );
+        assert_eq!(
+            hotkey_capture_verdict(false, false, false, false, "PrintScreen"),
+            HotkeyCaptureVerdict::Accepted("PrintScreen".to_string())
+        );
+        assert_eq!(
+            hotkey_capture_verdict(false, false, false, false, "Numpad1"),
+            HotkeyCaptureVerdict::Accepted("Numpad1".to_string())
+        );
+        assert_eq!(
+            hotkey_capture_verdict(false, false, false, true, "R"),
+            HotkeyCaptureVerdict::Accepted("Win+R".to_string())
+        );
+        assert_eq!(
+            hotkey_capture_verdict(false, false, false, false, "R"),
+            HotkeyCaptureVerdict::NeedsPlainKeyConfirmation("R".to_string())
+        );
+        assert_eq!(
+            hotkey_capture_verdict(false, false, false, false, "5"),
+            HotkeyCaptureVerdict::NeedsPlainKeyConfirmation("5".to_string())
+        );
+        assert_eq!(
+            hotkey_capture_verdict(true, false, false, false, "Banana"),
+            HotkeyCaptureVerdict::Rejected
+        );
         let junk = hotkey_problems(&[("Area", "Ctrl+Banana")]);
         assert_eq!(junk.len(), 1);
     }

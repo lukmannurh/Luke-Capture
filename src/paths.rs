@@ -183,6 +183,33 @@ pub fn review_temp_dir() -> PathBuf {
     std::env::temp_dir().join("LukeCapture").join("review")
 }
 
+/// Folder metadata internal RC8: `%APPDATA%\LukeCapture\meta\`
+/// (fallback temp bila APPDATA tidak ada). Sidecar `.lcmeta.json`
+/// tidak lagi mengotori folder hasil pengguna secara default.
+pub fn internal_meta_dir() -> PathBuf {
+    match std::env::var_os("APPDATA") {
+        Some(appdata) if !appdata.is_empty() => {
+            PathBuf::from(appdata).join("LukeCapture").join("meta")
+        }
+        _ => std::env::temp_dir().join("LukeCapture").join("meta"),
+    }
+}
+
+/// Path sidecar metadata untuk satu video (RC8): di samping MP4
+/// hanya bila pengguna mengaktifkan `save_metadata_sidecar`;
+/// default di folder meta internal dengan nama berkas yang sama.
+/// Mengembalikan `None` bila nama berkas video tidak dikenal.
+pub fn metadata_sidecar_path(video_path: &Path, save_beside_video: bool) -> Option<PathBuf> {
+    let file_name = video_path.file_name()?.to_string_lossy().into_owned();
+    let stem = file_name.strip_suffix(".mp4").unwrap_or(&file_name);
+    let sidecar_name = format!("{stem}.lcmeta.json");
+    if save_beside_video {
+        Some(video_path.with_file_name(sidecar_name))
+    } else {
+        Some(internal_meta_dir().join(sidecar_name))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -220,6 +247,24 @@ mod tests {
         let wide = save_as_filter_wide();
         assert_eq!(&wide[wide.len() - 2..], &[0, 0], "null ganda di akhir");
         assert_eq!(wide.iter().filter(|&&unit| unit == 0).count(), 7);
+    }
+
+    #[test]
+    fn metadata_sidecar_default_tidak_di_folder_hasil() {
+        let video = Path::new("C:/Users/Lukman/Pictures/Luke Capture/recording-1.mp4");
+        let internal = metadata_sidecar_path(video, false).unwrap();
+        assert!(
+            !internal.starts_with(video.parent().unwrap()),
+            "default .lcmeta.json tidak boleh di folder hasil: {}",
+            internal.display()
+        );
+        assert!(internal.ends_with("recording-1.lcmeta.json"));
+        assert!(internal.to_string_lossy().contains("meta"));
+        let beside = metadata_sidecar_path(video, true).unwrap();
+        assert_eq!(
+            beside,
+            Path::new("C:/Users/Lukman/Pictures/Luke Capture/recording-1.lcmeta.json")
+        );
     }
 
     #[test]

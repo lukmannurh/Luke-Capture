@@ -6,7 +6,7 @@ on:
       tag:
         description: Release tag
         required: true
-        default: v2.0.0-rc7
+        default: v2.0.0-rc8
       expected_exe_sha256:
         description: Expected LukeCapture.exe SHA-256 (optional)
         required: false
@@ -80,13 +80,13 @@ jobs:
           $rows = $assets | ForEach-Object {
             $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
             $use = switch -Wildcard ($_.Name) {
-              '*.7z' { 'Portable, ukuran paling kecil' }
-              '*.tar.gz' { 'Portable CLI/otomasi' }
-              '*-setup.exe' { 'Instalasi rapi + Start Menu + uninstaller' }
-              '*.msi' { 'Instalasi MSI per-user' }
-              '*.zip' { 'Portable standar + panduan/checklist' }
-              'SHA256SUMS-*' { 'Verifikasi integritas (dipakai updater)' }
-              '*.exe' { 'Paling cepat dicoba tanpa ekstrak' }
+              '*.7z' { 'Portable, ukuran paling kecil'; break }
+              '*.tar.gz' { 'Portable CLI/otomasi'; break }
+              '*-setup.exe' { 'Instalasi rapi + Start Menu + uninstaller'; break }
+              '*.msi' { 'Instalasi MSI per-user'; break }
+              '*.zip' { 'Portable standar + panduan/checklist'; break }
+              'SHA256SUMS-*' { 'Verifikasi integritas (dipakai updater)'; break }
+              '*.exe' { 'Paling cepat dicoba tanpa ekstrak'; break }
               default { 'Unduhan rilis' }
             }
             "| $($_.Name) | $($_.Length) byte | ``$hash`` | $use |"
@@ -98,15 +98,18 @@ jobs:
 
           Luke Capture $version - screenshot, perekam layar, editor gambar, dan editor video ringan native Rust untuk Windows 10/11, termasuk Windows 10 LTSC dan laptop lama sekelas Intel Core i3 Gen 2 / RAM 8 GB. Lokal/offline, tanpa telemetri, tanpa Electron/Tauri/WebView2, tanpa auto-download FFmpeg.
 
-          Yang baru di RC7:
-          - **Uninstall sekarang bersih total.** Entri autostart "Jalankan saat Windows menyala" ikut terhapus saat Luke Capture di-uninstall (installer setup maupun MSI), tidak tertinggal di Windows.
-          - **Selesai rekam tidak langsung tersimpan permanen.** Muncul layar Review: lihat pratinjau, Putar, Edit/Trim, Simpan Sebagai ke folder pilihan Anda, Salin Path, atau Buang.
-          - **Jendela bisa di-maximize** (Hub, Pengaturan, Pre-Record, Editor) dengan tampilan tetap rapi terpusat di layar 1366x768 maupun layar besar.
-          - **Volume mikrofon & suara sistem** kini slider 0-150% yang benar-benar diterapkan, tombol -/+ aktif, ada mute. Pilihan FPS 24/30/60 (hingga 90/120 bila layar mendukung) mengikuti kemampuan perangkat: laptop lama diarahkan Hemat 720p 30 FPS, PC modern Performa 1080p 60 FPS + encoder hardware bila tersedia.
-          - **Editor teks langsung di kanvas**: klik titik mana pun, ketik di tempat; Ctrl+Enter selesai, klik dua kali untuk edit ulang.
-          - Tombol Salin memberi umpan balik "Tersalin!", semua tombol punya efek hover/tekan/fokus, bahasa English menyeluruh (Editor, Overlay, Toolbar, status pembaruan), kanal pembaruan stable menampilkan pesan tenang selama belum ada rilis stabil.
-          - Installer menampilkan halaman pilih lokasi instalasi + opsi folder media (Pictures\\Luke Capture atau folder instalasi Captures); uninstall tidak pernah menghapus screenshot/rekaman Anda.
-          - Semua simpan membuka dialog Save As bebas pilih lokasi (default), termasuk selesai rekam dan export editor video.
+          Yang baru di RC8:
+          - **Thumbnail Review dan Edit/Trim diperbaiki.** Penyebab kosongnya pratinjau (error 0xC00D36B4) ditemukan dan diperbaiki, dengan jalur cadangan NV12/YUY2 untuk decoder LTSC; CI sekarang gagal bila thumbnail kosong.
+          - **Audio tidak kresek lagi.** Resampling 44,1 ke 48 kHz kini kontinu antar-paket, sampel tidak lagi dipotong, timestamp dari sampel kumulatif, dan boost volume memakai soft limiter.
+          - **Mikrofon kosong tidak diam lagi.** Ada dropdown pilihan perangkat mikrofon dan suara sistem, plus peringatan jelas bila sinyal kosong atau akses ditolak.
+          - **Slider volume vs meter level (VU) kini terpisah dan berlabel**, tombol -/+ aktif, tanda 100% jelas sebelum area boost 150%.
+          - **Kursor ikut terekam secara default** (WGC/DXGI/GDI), dapat dimatikan di layar sebelum rekam.
+          - **Hotkey bebas**: klik lalu tekan kombinasi apa pun atau tombol khusus tunggal (F1-F12, PrintScreen, Pause, Numpad); langsung aktif tanpa restart. Huruf biasa tanpa modifier meminta konfirmasi.
+          - **Toolbar rekam minimalis** 408px semi-transparan yang meredup sendiri dan dapat diseret; tombol Zoom disembunyikan sampai live zoom benar-benar ada.
+          - **Folder hasil bersih**: berkas .lcmeta.json tidak lagi muncul di samping MP4 secara default.
+          - **Installer berbahasa Indonesia/English** (pilihan disimpan), dan folder Pictures mengikuti Known Folder Windows/OneDrive.
+          - Notifikasi simpan/pengaturan/pembaruan lebih jelas; pembaruan tersedia menampilkan dialog Pasang Sekarang / Nanti.
+          - Preset Hemat tepat 1280x720; teks inline editor tidak lagi muncul-hilang saat diklik/diketik.
 
           Jika layar biru SmartScreen muncul: klik **More info -> Run anyway** (file belum di-code-sign).
 
