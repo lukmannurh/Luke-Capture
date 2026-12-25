@@ -105,7 +105,7 @@ jobs:
           - **Slider volume vs meter level (VU) kini terpisah dan berlabel**, tombol -/+ aktif, tanda 100% jelas sebelum area boost 150%.
           - **Kursor ikut terekam secara default** (WGC/DXGI/GDI), dapat dimatikan di layar sebelum rekam.
           - **Hotkey bebas**: klik lalu tekan kombinasi apa pun atau tombol khusus tunggal (F1-F12, PrintScreen, Pause, Numpad); langsung aktif tanpa restart. Huruf biasa tanpa modifier meminta konfirmasi.
-          - **Toolbar rekam minimalis** 408px semi-transparan yang meredup sendiri dan dapat diseret; tombol Zoom disembunyikan sampai live zoom benar-benar ada.
+          - **Toolbar rekam minimalis** 420px semi-transparan yang meredup sendiri dan dapat diseret; tombol Zoom disembunyikan sampai live zoom benar-benar ada.
           - **Folder hasil bersih**: berkas .lcmeta.json tidak lagi muncul di samping MP4 secara default.
           - **Installer berbahasa Indonesia/English** (pilihan disimpan), dan folder Pictures mengikuti Known Folder Windows/OneDrive.
           - Notifikasi simpan/pengaturan/pembaruan lebih jelas; pembaruan tersedia menampilkan dialog Pasang Sekarang / Nanti.

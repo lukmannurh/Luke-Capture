@@ -2164,11 +2164,11 @@ enum ToolbarButton {
 /// [REC 00:00:01] | [Jeda] [Stop] [Buang] [Mic] [Suara]
 /// Ikon + label kecil; area non-tombol dapat diseret.
 const TOOLBAR_BUTTONS: [(ToolbarButton, i32, i32); 5] = [
-    (ToolbarButton::Pause, 124, 54),
-    (ToolbarButton::Stop, 182, 54),
-    (ToolbarButton::Discard, 240, 54),
-    (ToolbarButton::Microphone, 298, 54),
-    (ToolbarButton::SystemAudio, 356, 54),
+    (ToolbarButton::Pause, 122, 48),
+    (ToolbarButton::Stop, 174, 48),
+    (ToolbarButton::Discard, 226, 48),
+    (ToolbarButton::Microphone, 278, 58),
+    (ToolbarButton::SystemAudio, 340, 68),
 ];
 /// Terakhir kursor berada di atas toolbar (auto-dim RC8 3.1).
 static TOOLBAR_LAST_HOVER_MS: AtomicU64 = AtomicU64::new(0);
@@ -2398,7 +2398,7 @@ fn paint_toolbar(hwnd: HWND) {
         let _ = DeleteObject(bg.into());
         let _ = SetBkMode(hdc, TRANSPARENT);
         let font = segoe_font(10, 600, scale, false);
-        let timer_font = segoe_font(14, 600, scale, true);
+        let timer_font = segoe_font(13, 600, scale, true);
         let small_font = segoe_font(10, 400, scale, false);
         let old_font = SelectObject(hdc, font.into());
 
@@ -2445,7 +2445,7 @@ fn paint_toolbar(hwnd: HWND) {
         let elapsed = state.active_elapsed(Duration::ZERO).as_secs();
         let timer = format_record_timer(elapsed);
         let timer_wide: Vec<u16> = timer.encode_utf16().collect();
-        let _ = TextOutW(hdc, s(44), s(8), &timer_wide);
+        let _ = TextOutW(hdc, s(42), s(9), &timer_wide);
 
         // Buttons.
         SelectObject(hdc, font.into());
