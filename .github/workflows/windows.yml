@@ -38,6 +38,10 @@ jobs:
       - name: Format check
         run: cargo fmt --all -- --check
 
+      - name: i18n UI strings wrapped (RC8 3.4)
+        shell: pwsh
+        run: python scripts/check-i18n.py
+
       - name: Check Windows target
         run: cargo check --all-targets --locked --target x86_64-pc-windows-msvc
 
@@ -357,6 +361,30 @@ jobs:
             Write-Host "Encode $($scenario.Flag) OK: h264 $($video[0].profile) $($video[0].pix_fmt) 640x360 ${duration}s, audio=$($scenario.Audio)"
           }
 
+      - name: Thumbnail Review tidak kosong + trim tanpa 0xC00D36B4 (RC8 1.1)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($mp4 in @('encode-video-only.mp4', 'encode-video-audio.mp4')) {
+            $png = [System.IO.Path]::ChangeExtension($mp4, 'thumbnail.png')
+            $mp4Path = Join-Path (Get-Location) $mp4
+            $pngPath = Join-Path (Get-Location) $png
+            $p = Start-Process -FilePath dist/LukeCapture.exe -ArgumentList @('--thumbnail-test', $mp4Path, $pngPath) -PassThru -WindowStyle Hidden -RedirectStandardOutput thumb-out.txt -RedirectStandardError thumb-err.txt
+            if (-not $p.WaitForExit(60000)) { $p.Kill(); throw "thumbnail-test $mp4 timeout" }
+            $text = ((Get-Content thumb-out.txt -Raw -ErrorAction SilentlyContinue) + (Get-Content thumb-err.txt -Raw -ErrorAction SilentlyContinue))
+            Write-Host "thumbnail-test $mp4 (exit $($p.ExitCode)): $text"
+            if ($text -match '0xC00D36B4') { throw "thumbnail-test $mp4 masih 0xC00D36B4" }
+            if ($p.ExitCode -ne 0) { throw "thumbnail-test $mp4 gagal $($p.ExitCode): $text" }
+            if (-not (Test-Path $png) -or (Get-Item $png).Length -lt 1000) { throw "Thumbnail PNG kosong/kecil: $png" }
+            Write-Host "Thumbnail $png $((Get-Item $png).Length) byte OK"
+            $p = Start-Process -FilePath dist/LukeCapture.exe -ArgumentList @('--trim-test', $mp4Path) -PassThru -WindowStyle Hidden -RedirectStandardOutput trim-out.txt -RedirectStandardError trim-err.txt
+            if (-not $p.WaitForExit(60000)) { $p.Kill(); throw "trim-test $mp4 timeout" }
+            $text = ((Get-Content trim-out.txt -Raw -ErrorAction SilentlyContinue) + (Get-Content trim-err.txt -Raw -ErrorAction SilentlyContinue))
+            Write-Host "trim-test $mp4 (exit $($p.ExitCode)): $text"
+            if ($text -match '0xC00D36B4') { throw "trim-test $mp4 masih 0xC00D36B4" }
+            if ($p.ExitCode -ne 0) { throw "trim-test $mp4 gagal $($p.ExitCode): $text" }
+          }
+
       - name: Build installer and test in-place upgrade from previous RC
         shell: pwsh
         env:
@@ -379,16 +407,16 @@ jobs:
           $setup = "release-assets/LukeCapture-v$version-windows-x64-setup.exe"
           if (-not (Test-Path $setup)) { throw "Setup tidak terbuat: $setup" }
 
-          # Instal rilis sebelumnya (RC6) dulu, lalu timpa RC ini tanpa
+          # Instal rilis sebelumnya (RC7) dulu, lalu timpa RC ini tanpa
           # uninstall: persis jalur upgrade pengguna + updater senyap.
           $installDir = Join-Path $env:LOCALAPPDATA 'Programs\LukeCapture-CI-Upgrade'
           if (Test-Path $installDir) { Remove-Item $installDir -Recurse -Force }
           New-Item -ItemType Directory -Force incoming | Out-Null
-          gh release download v2.0.0-rc6 --repo lukmannurh/Luke-Capture --pattern 'LukeCapture-v2.0.0-rc6-windows-x64-setup.exe' --dir incoming
-          if ($LASTEXITCODE -ne 0) { throw 'Installer RC6 tidak dapat diunduh untuk uji upgrade' }
-          $oldSetup = 'incoming/LukeCapture-v2.0.0-rc6-windows-x64-setup.exe'
+          gh release download v2.0.0-rc7 --repo lukmannurh/Luke-Capture --pattern 'LukeCapture-v2.0.0-rc7-windows-x64-setup.exe' --dir incoming
+          if ($LASTEXITCODE -ne 0) { throw 'Installer RC7 tidak dapat diunduh untuk uji upgrade' }
+          $oldSetup = 'incoming/LukeCapture-v2.0.0-rc7-windows-x64-setup.exe'
           $process = Start-Process $oldSetup -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',"/DIR=$installDir" -Wait -PassThru
-          if ($process.ExitCode -ne 0) { throw "Install RC6 gagal: $($process.ExitCode)" }
+          if ($process.ExitCode -ne 0) { throw "Install RC7 gagal: $($process.ExitCode)" }
 
           $configMarker = Join-Path $installDir 'config.toml'
           $resultMarker = Join-Path $installDir 'hasil-pengguna.txt'
@@ -410,7 +438,7 @@ jobs:
             $p = Start-Process (Join-Path $installDir 'LukeCapture.exe') -ArgumentList $mode -Wait -PassThru -WindowStyle Hidden
             if ($p.ExitCode -ne 0) { throw "Hasil upgrade $mode gagal: $($p.ExitCode)" }
           }
-          Write-Host "In-place upgrade RC6 -> $version OK: config utuh, 1 entri uninstall, DisplayVersion $displayVersion"
+          Write-Host "In-place upgrade RC7 -> $version OK: config utuh, 1 entri uninstall, DisplayVersion $displayVersion"
 
           # Anti-background: installer tidak boleh membuat Startup Run,
           # Scheduled Task, atau Windows Service.
