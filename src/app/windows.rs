@@ -2699,31 +2699,23 @@ impl HubApp {
                         if key == eframe::egui::Key::Escape {
                             self.hotkey_capture = None;
                         } else if let Some(name) = egui_key_name(key) {
-                            let mut parts: Vec<&str> = Vec::new();
-                            if modifiers.ctrl {
-                                parts.push("Ctrl");
-                            }
-                            if modifiers.alt {
-                                parts.push("Alt");
-                            }
-                            if modifiers.shift {
-                                parts.push("Shift");
-                            }
-                            if modifiers.mac_cmd {
-                                parts.push("Win");
-                            }
-                            parts.push(&name);
-                            let combo = parts.join("+");
-                            match hotkey_capture_verdict(&combo) {
-                                HotkeyCaptureVerdict::Accept => {
+                            let combo = name.clone();
+                            match hotkey_capture_verdict(
+                                modifiers.ctrl,
+                                modifiers.alt,
+                                modifiers.shift,
+                                modifiers.mac_cmd,
+                                &name,
+                            ) {
+                                HotkeyCaptureVerdict::Accepted(combo) => {
                                     captured = Some((index, combo));
                                     self.hotkey_capture = None;
                                 }
-                                HotkeyCaptureVerdict::NeedsPlainKeyConfirmation => {
+                                HotkeyCaptureVerdict::NeedsPlainKeyConfirmation(combo) => {
                                     self.hotkey_pending_plain = Some((index, combo));
                                     self.hotkey_capture = None;
                                 }
-                                HotkeyCaptureVerdict::Reject => {
+                                HotkeyCaptureVerdict::Rejected => {
                                     self.status = format!(
                                         "{}: {combo}",
                                         pick(
@@ -3204,6 +3196,7 @@ fn run_hub(initial_view: HubView) -> Result<(), String> {
     let update_status = Arc::new(std::sync::Mutex::new(String::new()));
     let update_busy = Arc::new(AtomicBool::new(false));
     let update_exit = Arc::new(AtomicBool::new(false));
+    let pending_update = Arc::new(std::sync::Mutex::new(None));
     if config.check_updates_auto {
         // Automatic check on Hub open: background thread, report only,
         // never blocks or delays the window.
@@ -3214,6 +3207,7 @@ fn run_hub(initial_view: HubView) -> Result<(), String> {
             update_status.clone(),
             update_busy.clone(),
             update_exit.clone(),
+            pending_update.clone(),
         );
     }
     let initial_size = match initial_view {
@@ -3256,6 +3250,15 @@ fn run_hub(initial_view: HubView) -> Result<(), String> {
                 level_stop: None,
                 mic_level: Arc::new(AtomicU32::new(0)),
                 system_level: Arc::new(AtomicU32::new(0)),
+                mic_devices: Vec::new(),
+                loopback_devices: Vec::new(),
+                devices_loaded: false,
+                mic_open_error: Arc::new(std::sync::Mutex::new(None)),
+                mic_signal_seen: Arc::new(AtomicBool::new(false)),
+                level_started: None,
+                hotkey_capture: None,
+                hotkey_pending_plain: None,
+                pending_update,
                 update_status,
                 update_busy,
                 update_exit,

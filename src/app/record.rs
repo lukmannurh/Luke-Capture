@@ -961,14 +961,17 @@ fn sidecar_path(video_path: &Path) -> PathBuf {
         .map(|config| config.recording.save_metadata_sidecar)
         .unwrap_or(false);
     crate::paths::metadata_sidecar_path(video_path, beside)
+        .unwrap_or_else(|| video_path.with_extension("lcmeta.json"))
 }
 
 /// Semua lokasi sidecar yang mungkin (internal + samping MP4)
 /// untuk dibersihkan/dipindah tanpa meninggalkan sisa.
 fn sidecar_candidates(video_path: &Path) -> [PathBuf; 2] {
     [
-        crate::paths::metadata_sidecar_path(video_path, false),
-        crate::paths::metadata_sidecar_path(video_path, true),
+        crate::paths::metadata_sidecar_path(video_path, false)
+            .unwrap_or_else(|| video_path.with_extension("lcmeta.json")),
+        crate::paths::metadata_sidecar_path(video_path, true)
+            .unwrap_or_else(|| video_path.with_extension("lcmeta.json")),
     ]
 }
 
