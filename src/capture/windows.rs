@@ -114,7 +114,7 @@ pub fn draw_cursor_into_pixels(
             return;
         }
         let has_alpha = color_pixels
-            .map(|pixels| pixels.chunks_exact(4).any(|pixel| pixel[3] != 0))
+            .map(|pixels| pixels.as_chunks::<4>().0.iter().any(|pixel| pixel[3] != 0))
             .unwrap_or(false);
         for y in 0..cursor_h {
             for x in 0..cursor_w {
@@ -178,7 +178,7 @@ fn mask_bit(mask: &Option<(u32, u32, Vec<u8>)>, x: u32, y: u32) -> bool {
     if x >= *width || y >= *height {
         return false;
     }
-    let stride = (((*width + 31) / 32) * 4) as usize;
+    let stride = ((*width).div_ceil(32) * 4) as usize;
     let byte = bits.get(y as usize * stride + (x / 8) as usize).copied();
     byte.map(|value| value & (0x80 >> (x % 8)) != 0)
         .unwrap_or(false)
@@ -281,7 +281,7 @@ unsafe fn read_bitmap_1bpp(
             },
             ..Default::default()
         };
-        let stride = (((width + 31) / 32) * 4) as usize;
+        let stride = (width.div_ceil(32) * 4) as usize;
         let mut bits = vec![0u8; stride * height as usize];
         let lines = GetDIBits(
             dc,

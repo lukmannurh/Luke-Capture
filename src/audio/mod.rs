@@ -907,7 +907,13 @@ mod tests {
         // 1 detik 44,1k -> ~48.000 frame (kurang 1 frame jangkar).
         assert!((47_990..=48_000).contains(&frames), "frame keluar {frames}");
         let mut max_step = 0.0f32;
-        for pair in produced.chunks_exact(2).collect::<Vec<_>>().windows(2) {
+        for pair in produced
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .collect::<Vec<_>>()
+            .windows(2)
+        {
             max_step = max_step.max((pair[1][0] - pair[0][0]).abs());
         }
         assert!(

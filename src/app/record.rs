@@ -1062,7 +1062,9 @@ pub fn run_thumbnail_test(mp4: PathBuf, png: PathBuf) -> Result<(), String> {
     }
     let non_black = frame
         .rgba
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .filter(|pixel| pixel[0] > 8 || pixel[1] > 8 || pixel[2] > 8)
         .count();
     if non_black == 0 {

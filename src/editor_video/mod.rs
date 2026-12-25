@@ -720,7 +720,7 @@ mod tests {
         let nv12 = [128u8, 128, 128, 128, 128, 128];
         let rgba = nv12_to_rgba(&nv12, 2, 2, 2).unwrap();
         assert_eq!(rgba.len(), 16);
-        assert!(rgba.chunks_exact(4).all(|px| px[3] == 255));
+        assert!(rgba.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
         assert!((rgba[0] as i32 - 130).abs() <= 2, "{rgba:?}");
         // YUY2 merah BT.601: Y=81,U=90,V=240 -> R tinggi, G/B rendah.
         let yuy2 = [81u8, 90, 81, 240];

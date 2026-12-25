@@ -2836,8 +2836,9 @@ impl ImageEditorApp {
             self.inline_text.is_some()
                 && self.inline_rect.is_some_and(|rect| {
                     super::InlineTextPolicy::click_inside_edit_box(
-                        (pos.x, pos.y),
                         (rect.min.x, rect.min.y, rect.max.x, rect.max.y),
+                        pos.x,
+                        pos.y,
                     )
                 })
         };

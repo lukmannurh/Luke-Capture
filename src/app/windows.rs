@@ -988,6 +988,140 @@ impl HubApp {
         );
     }
 
+    /// Pasang pembaruan yang disetujui pengguna di dialog.
+    fn install_pending_update(&mut self, pending: PendingUpdate) {
+        if self.update_busy.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let lang = self.prefs.language.clone();
+        let status = self.update_status.clone();
+        let busy = self.update_busy.clone();
+        let exit = self.update_exit.clone();
+        std::thread::spawn(move || {
+            let set_status = |text: String| {
+                if let Ok(mut slot) = status.lock() {
+                    *slot = text;
+                }
+            };
+            set_status(format!(
+                "{} {}...",
+                pick(
+                    &lang,
+                    "Mengunduh dan memverifikasi pembaruan",
+                    "Downloading and verifying update",
+                ),
+                pending.release.tag
+            ));
+            match crate::updater::download_and_apply(&pending.release) {
+                Ok(kind) => {
+                    crate::logging::log(&format!(
+                        "update {} applied via {kind:?}; exiting",
+                        pending.release.tag
+                    ));
+                    set_status(format!(
+                        "{} {} {}. {}",
+                        pick(&lang, "Pembaruan", "Update"),
+                        pending.release.tag,
+                        pick(&lang, "siap dipasang", "is ready to install"),
+                        pick(
+                            &lang,
+                            "Aplikasi akan ditutup dan dibuka lagi.",
+                            "The app will close and reopen.",
+                        )
+                    ));
+                    exit.store(true, Ordering::Relaxed);
+                }
+                Err(error) => {
+                    crate::logging::log(&format!("update apply failed: {error}"));
+                    set_status(format!(
+                        "{}: {error}",
+                        pick(&lang, "Pembaruan gagal", "Update failed")
+                    ));
+                }
+            }
+            busy.store(false, Ordering::Relaxed);
+        });
+    }
+
+    /// Dialog pembaruan tersedia (RC8 2.4): ringkasan + Pasang
+    /// Sekarang / Nanti.
+    fn pending_update_dialog(&mut self, ctx: &eframe::egui::Context, dark: bool) {
+        let pending = self
+            .pending_update
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone());
+        let Some(pending) = pending else {
+            return;
+        };
+        let lang = self.prefs.language.clone();
+        let mut install = false;
+        let mut later = false;
+        eframe::egui::Window::new(pick(&lang, "Pembaruan Tersedia", "Update Available"))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(eframe::egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.set_max_width(420.0);
+                ui.label(&pending.summary);
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if hub_button_state(
+                        ui,
+                        dark,
+                        Some(HubIcon::Check),
+                        pick(&lang, "Pasang Sekarang", "Install Now"),
+                        pick(
+                            &lang,
+                            "Unduh, verifikasi SHA-256, lalu pasang",
+                            "Download, verify SHA-256, then install",
+                        ),
+                        eframe::egui::vec2(180.0, 40.0),
+                        1,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        install = true;
+                    }
+                    if hub_button_state(
+                        ui,
+                        dark,
+                        Some(HubIcon::Back),
+                        pick(&lang, "Nanti", "Later"),
+                        pick(
+                            &lang,
+                            "Tutup dialog; pembaruan tidak dipasang",
+                            "Close this dialog; do not install",
+                        ),
+                        eframe::egui::vec2(140.0, 40.0),
+                        0,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        later = true;
+                    }
+                });
+            });
+        if install {
+            if let Ok(mut slot) = self.pending_update.lock() {
+                *slot = None;
+            }
+            self.install_pending_update(pending);
+        } else if later {
+            if let Ok(mut slot) = self.pending_update.lock() {
+                *slot = None;
+            }
+            self.status = pick(
+                &lang,
+                "Pembaruan ditunda. Tekan Cek Pembaruan untuk memasang nanti.",
+                "Update postponed. Press Check for Updates to install later.",
+            )
+            .to_string();
+        }
+    }
+
     fn update_status_text(&self) -> String {
         self.update_status
             .lock()
@@ -2924,6 +3058,7 @@ impl eframe::App for HubApp {
         if self.update_exit.load(Ordering::Relaxed) {
             self.quit_all(ctx);
         }
+        self.pending_update_dialog(ctx, dark);
         if HUB_SHOW_REQUESTED.swap(false, Ordering::Relaxed) {
             ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Visible(true));
             ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Focus);
