@@ -2148,7 +2148,7 @@ static DROP_BADGE: Mutex<Option<(Instant, u64, bool)>> = Mutex::new(None);
 
 /// RC8 3.1: toolbar minimalis pill 408x48 (sebelumnya 880x56),
 /// semi-transparan, auto-dim, tanpa tombol Zoom.
-const TOOLBAR_WIDTH: i32 = 408;
+const TOOLBAR_WIDTH: i32 = 420;
 const TOOLBAR_HEIGHT: i32 = 48;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -2164,11 +2164,11 @@ enum ToolbarButton {
 /// [REC 00:00:01] | [Jeda] [Stop] [Buang] [Mic] [Suara]
 /// Ikon + label kecil; area non-tombol dapat diseret.
 const TOOLBAR_BUTTONS: [(ToolbarButton, i32, i32); 5] = [
-    (ToolbarButton::Pause, 122, 52),
-    (ToolbarButton::Stop, 178, 52),
-    (ToolbarButton::Discard, 234, 52),
-    (ToolbarButton::Microphone, 290, 52),
-    (ToolbarButton::SystemAudio, 346, 52),
+    (ToolbarButton::Pause, 124, 54),
+    (ToolbarButton::Stop, 182, 54),
+    (ToolbarButton::Discard, 240, 54),
+    (ToolbarButton::Microphone, 298, 54),
+    (ToolbarButton::SystemAudio, 356, 54),
 ];
 /// Terakhir kursor berada di atas toolbar (auto-dim RC8 3.1).
 static TOOLBAR_LAST_HOVER_MS: AtomicU64 = AtomicU64::new(0);
@@ -2397,8 +2397,8 @@ fn paint_toolbar(hwnd: HWND) {
         let _ = FillRect(hdc, &full, bg);
         let _ = DeleteObject(bg.into());
         let _ = SetBkMode(hdc, TRANSPARENT);
-        let font = segoe_font(11, 600, scale, false);
-        let timer_font = segoe_font(15, 600, scale, true);
+        let font = segoe_font(10, 600, scale, false);
+        let timer_font = segoe_font(14, 600, scale, true);
         let small_font = segoe_font(10, 400, scale, false);
         let old_font = SelectObject(hdc, font.into());
 

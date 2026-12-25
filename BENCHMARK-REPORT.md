@@ -71,7 +71,18 @@ Target pembanding: RC5 4,74 MiB.
 
 ## v2.0.0-rc8
 
-Angka nyata RC8 (ukuran exe, SHA-256, jumlah test, hasil
-thumbnail/trim CI, upgrade RC7->RC8) diisi dari run CI
-`windows-latest` rilis RC8. Pembanding: RC7 4,93 MiB.
+CI `windows-latest` run 51746501975 (25 Des 2026), commit
+32c4327 + perbaikan toolbar 420px:
+
+- Exe: 5.197.312 byte = 4,957 MiB (+0,03 MiB dari RC7 4,93 MiB).
+- SHA-256 exe CI: 501616ca3ffe9cb85755d56620f2abea123c27c384cf658e7eed657caa36a02a
+  (hash rilis final ada di SHA256SUMS.txt aset rilis).
+- Unit test Windows: 150 lulus, 0 gagal (+2 test bin).
+- Thumbnail Review: 640x360 Rgb32, 222.438 piksel non-hitam,
+  PNG 307.899 byte, tanpa 0xC00D36B4 (video-only dan video+audio).
+- Trim: frame di dalam rentang 750ms..2,25s terbaca, tanpa error.
+- Shutdown close_to_tray=false: 0 proses setelah 0,13 dtk.
+- Tray Working Set 16,58 MiB, Private Bytes 4,67 MiB.
+- In-place upgrade RC7 -> RC8: config utuh, 1 entri uninstall.
+- Fresh install: config.toml hanya `language = "id"`.
 Uji fisik Windows 10 LTSC / i3 Gen 2: MENUNGGU.
