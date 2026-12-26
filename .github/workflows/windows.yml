@@ -1041,7 +1041,23 @@ jobs:
               $canvasY = $rect.Top + [int](($rect.Bottom - $rect.Top) * 0.55)
               [Win32.Cursor]::ClickAt($canvasX, $canvasY)
               Start-Sleep -Milliseconds 800
-              [System.Windows.Forms.SendKeys]::SendWait('Halo inline')
+              # Klik kedua DI DALAM kotak inline (kotak mulai di
+              # titik klik kanvas, lebar >= 160 px): press di
+              # TextEdit sendiri memberi fokus + kursor, sama
+              # seperti pengguna fisik yang mengklik kotak.
+              # Tanpa ini ketikan SendKeys hilang karena release
+              # klik penempatan menyerahkan fokus TextEdit
+              # (CI 51901898971: kotak terbuka, placeholder saja).
+              [Win32.Cursor]::ClickAt($canvasX + 40, $canvasY + 10)
+              Start-Sleep -Milliseconds 600
+              [Win32.Cursor]::SetForegroundWindow($hwnd) | Out-Null
+              Start-Sleep -Milliseconds 300
+              # Ketik per karakter dengan jeda: satu SendWait
+              # panjang bisa tiba sebelum frame fokus pertama.
+              foreach ($ch in 'Halo inline'.ToCharArray()) {
+                [System.Windows.Forms.SendKeys]::SendWait([string]$ch)
+                Start-Sleep -Milliseconds 90
+              }
               # Screenshot segera: kursor TextEdit terlihat pada
               # 0,5 detik pertama sesudah ketikan terakhir.
               Start-Sleep -Milliseconds 250

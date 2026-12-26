@@ -2380,9 +2380,22 @@ impl EditorTopBarLayout {
 /// Kebijakan sesi edit teks inline (RC8 2.1), murni dan teruji
 /// multi-frame tanpa egui:
 ///
-/// - Fokus diminta tepat sekali di awal sesi, tidak pernah
-///   diulang tiap frame (request_focus berulang mereset kursor/
-///   seleksi dan membuat kotak tampak muncul-hilang).
+/// - Fokus diminta sampai BENAR-BENAR menetap (settled): fokus
+///   teramati pada frame pointer sudah lepas dan tidak ada klik
+///   selesai frame itu. Akar masalah RC9 (CI 51901898971, kotak
+///   terbuka placeholder saja, ketikan tidak masuk): klik yang
+///   menempatkan teks dimulai di kanvas, TextEdit lahir frame
+///   press yang sama dan meminta fokus, lalu egui
+///   (SurrenderFocusOn::Clicks) menyerahkan fokus itu pada frame
+///   RELEASE karena klik selesai bukan di TextEdit (press-nya
+///   milik kanvas, TextEdit tidak hovered selama pointer
+///   ditahan). Kebijakan lama menganggap fokus frame press
+///   sudah cukup dan tidak pernah meminta lagi, jadi ketikan
+///   hilang permanen sampai klik kedua manual. Sekarang fokus
+///   diminta ulang pada frame release itu juga (sesudah
+///   penyerahan egui di dalam TextEdit) dan berhenti begitu
+///   settled — tidak diulang tiap frame selama mengetik, jadi
+///   kursor/seleksi tidak direset.
 /// - Selama sesi aktif, shortcut huruf tunggal alat dan
 ///   Ctrl+S/Z/Y/C editor diblokir; hanya Ctrl+Enter/Esc yang
 ///   menyelesaikan sesi. Ketikan huruf adalah teks, bukan alat.
@@ -2393,8 +2406,9 @@ impl EditorTopBarLayout {
 ///   kedip fokus di perangkat fisik bukan perintah selesai.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InlineTextPolicy {
-    focus_requested: bool,
-    had_focus: bool,
+    /// Fokus sudah teramati menetap (pointer lepas, tanpa klik
+    /// selesai): tidak minta fokus lagi sesudah ini.
+    focus_settled: bool,
     /// RC9 1.1: frame awal sesi di mana klik luar diabaikan.
     /// Klik yang menempatkan teks (press yang sama) dan gema
     /// fokus frame pertama tidak boleh langsung menutup sesi.
@@ -2407,36 +2421,37 @@ impl InlineTextPolicy {
 
     pub fn new() -> Self {
         Self {
-            focus_requested: false,
-            had_focus: false,
+            focus_settled: false,
             suppress_outside_click_frames: Self::SUPPRESS_OUTSIDE_CLICK_FRAMES,
         }
     }
 
-    /// true tepat pada frame pertama sesi (minta fokus sekali).
-    pub fn should_request_focus(&mut self) -> bool {
-        if self.focus_requested {
-            false
-        } else {
-            self.focus_requested = true;
-            true
-        }
+    /// Minta fokus frame ini selama belum settled. Termasuk
+    /// frame release klik penempatan: permintaan sesudah
+    /// TextEdit digambar menimpa penyerahan fokus egui pada
+    /// frame yang sama.
+    pub fn needs_focus_request(&self) -> bool {
+        !self.focus_settled
     }
 
-    /// Minta fokus lagi pada frame berikutnya (mis. Enter polos di
+    /// Minta fokus lagi sampai settled lagi (mis. Enter polos di
     /// TextEdit singleline menyerahkan fokus; sesi tetap lanjut).
     pub fn request_focus_again(&mut self) {
-        self.focus_requested = false;
+        self.focus_settled = false;
     }
 
-    pub fn note_focus(&mut self, has_focus: bool) {
-        if has_focus {
-            self.had_focus = true;
+    /// Catat hasil frame overlay. Settled hanya bila TextEdit
+    /// berfokus DAN pointer tidak sedang ditahan / klik tidak
+    /// baru selesai frame ini — fokus saat press ditahan belum
+    /// bukti apa-apa, release sesudahnya yang menyerahkannya.
+    pub fn note_focus_frame(&mut self, has_focus: bool, pointer_busy: bool) {
+        if has_focus && !pointer_busy {
+            self.focus_settled = true;
         }
     }
 
-    pub fn had_focus(&self) -> bool {
-        self.had_focus
+    pub fn focus_settled(&self) -> bool {
+        self.focus_settled
     }
 
     /// Panggil sekali per frame overlay digambar: hitung mundur
@@ -3098,16 +3113,38 @@ mod tests {
     #[test]
     fn inline_text_focus_retention_multi_frame_dan_blokir_shortcut() {
         let mut policy = InlineTextPolicy::new();
-        // Fokus diminta tepat sekali, lalu ditahan antar-frame.
-        assert!(policy.should_request_focus());
+        // Akar masalah RC9: frame press penempatan TextEdit
+        // berfokus, tetapi pointer masih ditahan — belum settled,
+        // fokus harus tetap diminta.
+        assert!(policy.needs_focus_request());
+        policy.note_focus_frame(true, true);
+        assert!(!policy.focus_settled());
+        assert!(policy.needs_focus_request());
+        // Frame release: egui menyerahkan fokus (klik selesai
+        // milik kanvas), permintaan ulang frame itu memulihkannya,
+        // tetapi klik baru selesai = pointer_busy, belum settled.
+        policy.note_focus_frame(true, true);
+        assert!(policy.needs_focus_request());
+        // Frame idle pertama: fokus bertahan, pointer lepas =
+        // settled. Sesudah itu tidak pernah minta lagi (kursor/
+        // seleksi tidak direset selama mengetik).
+        policy.note_focus_frame(true, false);
+        assert!(policy.focus_settled());
         for _ in 0..60 {
-            assert!(!policy.should_request_focus());
+            assert!(!policy.needs_focus_request());
+            policy.note_focus_frame(true, false);
         }
+        // Tanpa fokus tidak pernah settled.
+        let mut belum = InlineTextPolicy::new();
+        belum.note_focus_frame(false, false);
+        assert!(belum.needs_focus_request());
+        // Enter polos: minta lagi sampai settled lagi.
+        policy.request_focus_again();
+        assert!(policy.needs_focus_request());
+        policy.note_focus_frame(true, false);
+        assert!(!policy.needs_focus_request());
         // RC9: fokus hilang tidak pernah menutup sesi, sebelum
-        // maupun sesudah pernah fokus (kedip fokus fisik).
-        assert!(!policy.should_finish_on_focus_loss(true));
-        policy.note_focus(true);
-        assert!(policy.had_focus());
+        // maupun sesudah settled (kedip fokus fisik).
         assert!(!policy.should_finish_on_focus_loss(true));
         assert!(!policy.should_finish_on_focus_loss(false));
         // Klik luar ditekan 3 frame pertama, lalu menyelesaikan.

@@ -917,10 +917,16 @@ impl ImageEditorApp {
         // hilang dan kotak tampak muncul-hilang di fisik.
         let area_id = egui::Id::unique("luke-capture-editor-inline-text-area");
         let text_id = egui::Id::unique("luke-capture-editor-inline-text-edit");
+        // Fokus diminta sampai settled (lihat InlineTextPolicy):
+        // frame release klik penempatan egui menyerahkan fokus
+        // TextEdit, permintaan sesudah ui.add di bawah
+        // memulihkannya pada frame yang sama. Pointer ditahan /
+        // klik baru selesai = belum settled.
         let needs_focus = self
             .inline_text
-            .as_mut()
-            .is_some_and(|edit| edit.policy.should_request_focus() || !edit.policy.had_focus());
+            .as_ref()
+            .is_some_and(|edit| edit.policy.needs_focus_request());
+        let pointer_busy = ctx.input(|input| input.pointer.any_down() || input.pointer.any_click());
         egui::Area::new(area_id)
             .fixed_pos(pos)
             .order(egui::Order::Foreground)
@@ -948,10 +954,13 @@ impl ImageEditorApp {
                                 "Type text...",
                             )),
                     );
-                    // Minta fokus sampai benar-benar fokus, bukan
-                    // sekali tembak: permintaan frame pertama bisa
-                    // hilang (jendela belum aktif di fisik) dan
-                    // sebelumnya tidak pernah diulang.
+                    // Minta fokus sampai settled, bukan sekali
+                    // tembak di frame press: release klik
+                    // penempatan menyerahkan fokus itu lagi
+                    // (SurrenderFocusOn::Clicks), jadi permintaan
+                    // harus hidup melewati release. Berhenti
+                    // begitu settled agar kursor tidak direset
+                    // selama mengetik.
                     if needs_focus {
                         response.request_focus();
                     }
@@ -962,7 +971,7 @@ impl ImageEditorApp {
             });
         self.inline_rect = edit_rect;
         if let Some(edit) = &mut self.inline_text {
-            edit.policy.note_focus(has_focus);
+            edit.policy.note_focus_frame(has_focus, pointer_busy);
             edit.policy.tick_frame();
         }
         if changed {
