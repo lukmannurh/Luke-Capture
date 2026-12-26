@@ -154,8 +154,13 @@ try {
   $msiView = $msiDb.OpenView("SELECT Value FROM Property WHERE Property='ProductVersion'")
   $msiView.Execute()
   $msiProductVersion = $msiView.Fetch().StringData(1)
-  Write-Host "MSI ProductVersion: $msiProductVersion (diharapkan $VersionNumericEarly)"
-  if ($msiProductVersion -ne $VersionNumericEarly) { throw "MSI ProductVersion '$msiProductVersion' != '$VersionNumericEarly'" }
+  # MSI hanya membandingkan 3 field pertama: RC dipetakan ke
+  # field ketiga (2.0.0-rc9 -> 2.0.9.0), beda dari FileVersion exe.
+  $MsiVersionExpected = if ($Version -match '^(\d+)\.(\d+)\.(\d+)(?:-rc\.?(\d+))?$') {
+    if ($Matches[4]) { "$($Matches[1]).$($Matches[2]).$($Matches[4]).0" } else { "$($Matches[1]).$($Matches[2]).$($Matches[3]).0" }
+  } else { throw "Versi tidak dikenali: $Version" }
+  Write-Host "MSI ProductVersion: $msiProductVersion (diharapkan $MsiVersionExpected)"
+  if ($msiProductVersion -ne $MsiVersionExpected) { throw "MSI ProductVersion '$msiProductVersion' != '$MsiVersionExpected'" }
   $process = Start-Process msiexec.exe -ArgumentList '/i',"`"$msi`"",'/qn','/norestart',"INSTALLFOLDER=`"$msiDir`"" -Wait -PassThru
   if ($process.ExitCode -ne 0) { throw "MSI silent install failed: $($process.ExitCode)" }
   foreach ($mode in @('--version','--self-check')) {
