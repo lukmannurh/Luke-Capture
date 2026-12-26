@@ -648,8 +648,15 @@ jobs:
           $newVersion = (Get-Item (Join-Path $msiDir 'LukeCapture.exe')).VersionInfo.FileVersion
           if ($newVersion -ne $numeric) { throw "Setelah upgrade MSI versi '$newVersion' != '$numeric'" }
           if (-not (Test-Path (Join-Path $msiDir 'hasil-pengguna.txt'))) { throw 'File hasil pengguna hilang setelah upgrade MSI' }
-          $arpEntries = @(Get-ChildItem 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall' -ErrorAction SilentlyContinue |
-            Where-Object { (Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue).DisplayName -eq 'Luke Capture' })
+          $arpRoots = @(
+            'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall',
+            'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall',
+            'HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall'
+          )
+          $arpEntries = @($arpRoots | ForEach-Object {
+            Get-ChildItem $_ -ErrorAction SilentlyContinue
+          } | Where-Object { (Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue).DisplayName -like 'Luke Capture*' })
+          $arpEntries | ForEach-Object { Write-Host "ARP: $($_.PSPath) $((Get-ItemProperty $_.PSPath).DisplayName) $((Get-ItemProperty $_.PSPath).DisplayVersion)" }
           if ($arpEntries.Count -ne 1) { throw "Entri Apps & features Luke Capture setelah upgrade MSI: $($arpEntries.Count), harus 1" }
           Write-Host "Upgrade MSI RC8 (2.0.0.8) -> $version ($numeric) OK: 1 entri, file pengguna utuh"
           $run = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -ErrorAction SilentlyContinue
