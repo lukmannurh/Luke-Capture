@@ -19,9 +19,9 @@
 
 use crate::config::{Config, ImageFormat, ThemeMode, default_config_path};
 use crate::editor_image::{
-    Color as EditorColor, CropHandle, CropPreset, CropSession, EditorDocument, EditorTool, Padding,
-    Point, RectF, SaveDecision, Shape, ToolSettings, decide_save, format_bytes_id,
-    screenshot_filename_wib,
+    Color as EditorColor, CropHandle, CropPreset, CropSession, EditorDocument, EditorTool,
+    EditorTopBarLayout, Padding, Point, RectF, SaveDecision, Shape, ToolSettings, decide_save,
+    format_bytes_id, screenshot_filename_wib,
 };
 use crate::image_buffer::ImageBuffer;
 use eframe::egui;
@@ -1495,29 +1495,34 @@ impl ImageEditorApp {
                     .inner_margin(egui::Margin::symmetric(10, 6)),
             )
             .show(ui, |ui| {
-                // RC9 1.2: ScrollArea horizontal pengaman bila
-                // jendela di-restore sangat kecil (< kebutuhan
-                // toolbar) agar Simpan tidak pernah keluar layar;
-                // lebar normal tanpa scroll agar sisi kanan tetap
-                // menempel kanan.
-                if ui.available_width() < 1120.0 {
+                // RC9 fix 1024px: layout kompak (jarak/ikon lebih
+                // kecil, Crop ikon saja) membuat Menu Utama +
+                // semua alat + Undo/Redo/Pin + Salin/Simpan
+                // Sebagai/Simpan muat utuh tanpa overlap di
+                // 1024 px. ScrollArea horizontal hanya pengaman
+                // terakhir bila jendela di-restore di bawah
+                // kebutuhan layout kompak, bukan solusi utama.
+                let available = ui.available_width();
+                let layout = EditorTopBarLayout::for_available_width(available);
+                if available < layout.required_content_width(true) {
                     egui::ScrollArea::horizontal()
                         .auto_shrink([false, true])
-                        .show(ui, |ui| self.top_bar_contents(ui));
+                        .show(ui, |ui| self.top_bar_contents(ui, layout));
                 } else {
-                    self.top_bar_contents(ui);
+                    self.top_bar_contents(ui, layout);
                 }
             });
     }
 
-    fn top_bar_contents(&mut self, ui: &mut egui::Ui) {
+    fn top_bar_contents(&mut self, ui: &mut egui::Ui, layout: EditorTopBarLayout) {
         ui.horizontal_centered(|ui| {
-            // RC9 1.2: gap antar kontrol >= 8 px.
-            ui.spacing_mut().item_spacing.x = 8.0;
+            // Gap antar kontrol 8 px normal, 4 px kompak
+            // (1024 px) agar tidak ada kontrol tertimpa.
+            ui.spacing_mut().item_spacing.x = layout.spacing;
             if self.action_button(
                 ui,
                 crate::app::text(&self.language, "main_menu"),
-                egui::vec2(128.0, 38.0),
+                egui::vec2(layout.menu_width, 38.0),
                 0,
                 true,
                 self.t(
@@ -1529,23 +1534,24 @@ impl ImageEditorApp {
                 self.request_back_to_hub(&ctx);
             }
             ui.separator();
-            self.tool_button(ui, EditorTool::Select);
-            self.crop_button(ui);
-            self.tool_button(ui, EditorTool::Arrow);
-            self.tool_button(ui, EditorTool::Line);
-            self.tool_button(ui, EditorTool::Rectangle);
-            self.tool_button(ui, EditorTool::Ellipse);
-            self.tool_button(ui, EditorTool::Pen);
-            self.tool_button(ui, EditorTool::Highlighter);
-            self.blur_button(ui);
-            self.tool_button(ui, EditorTool::Text);
-            self.tool_button(ui, EditorTool::Number);
+            self.tool_button(ui, EditorTool::Select, layout.tool_width);
+            self.crop_button(ui, layout.crop_width);
+            self.tool_button(ui, EditorTool::Arrow, layout.tool_width);
+            self.tool_button(ui, EditorTool::Line, layout.tool_width);
+            self.tool_button(ui, EditorTool::Rectangle, layout.tool_width);
+            self.tool_button(ui, EditorTool::Ellipse, layout.tool_width);
+            self.tool_button(ui, EditorTool::Pen, layout.tool_width);
+            self.tool_button(ui, EditorTool::Highlighter, layout.tool_width);
+            self.blur_button(ui, layout.tool_width);
+            self.tool_button(ui, EditorTool::Text, layout.tool_width);
+            self.tool_button(ui, EditorTool::Number, layout.tool_width);
             ui.separator();
             let can_undo = self.crop.is_none() && self.document.can_undo();
             let can_redo = self.crop.is_none() && self.document.can_redo();
             if self.icon_button(
                 ui,
                 Icon::Undo,
+                layout.icon_width,
                 can_undo,
                 self.t("Urungkan (Ctrl+Z)", "Undo (Ctrl+Z)"),
             ) {
@@ -1555,6 +1561,7 @@ impl ImageEditorApp {
             if self.icon_button(
                 ui,
                 Icon::Redo,
+                layout.icon_width,
                 can_redo,
                 self.t("Ulangi (Ctrl+Y)", "Redo (Ctrl+Y)"),
             ) {
@@ -1566,6 +1573,7 @@ impl ImageEditorApp {
             if self.icon_button(
                 ui,
                 Icon::Pin,
+                layout.icon_width,
                 true,
                 self.t(
                     "Sematkan gambar selalu di atas jendela lain",
@@ -1576,11 +1584,11 @@ impl ImageEditorApp {
             }
             // Right side, visual order: Salin | Simpan Sebagai | Simpan.
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.spacing_mut().item_spacing.x = layout.spacing;
                 if self.action_button(
                     ui,
                     crate::app::text(&self.language, "save"),
-                    egui::vec2(104.0, 38.0),
+                    egui::vec2(layout.save_width, 38.0),
                     1,
                     true,
                     self.t("Simpan (Ctrl+S)", "Save (Ctrl+S)"),
@@ -1590,7 +1598,7 @@ impl ImageEditorApp {
                 if self.action_button(
                     ui,
                     crate::app::text(&self.language, "save_as"),
-                    egui::vec2(140.0, 38.0),
+                    egui::vec2(layout.save_as_width, 38.0),
                     0,
                     true,
                     self.t("Simpan Sebagai (Ctrl+Shift+S)", "Save As (Ctrl+Shift+S)"),
@@ -1606,7 +1614,14 @@ impl ImageEditorApp {
                         crate::app::text(&self.language, "copy"),
                         &self.language,
                     ),
-                    egui::vec2(if copied_active { 124.0 } else { 88.0 }, 38.0),
+                    egui::vec2(
+                        if copied_active {
+                            layout.copy_copied_width
+                        } else {
+                            layout.copy_width
+                        },
+                        38.0,
+                    ),
                     if copied_active { 3 } else { 0 },
                     true,
                     self.t("Salin ke clipboard (Ctrl+C)", "Copy to clipboard (Ctrl+C)"),
@@ -1617,22 +1632,24 @@ impl ImageEditorApp {
         });
     }
 
-    fn tool_button(&mut self, ui: &mut egui::Ui, tool: EditorTool) {
+    fn tool_button(&mut self, ui: &mut egui::Ui, tool: EditorTool, width: f32) {
         let selected = self.tool == tool;
         let tooltip = format!("{} ({})", tool.label_lang(&self.language), tool.shortcut());
-        if self.paint_tool_button(ui, tool, selected, 38.0, &tooltip) {
+        if self.paint_tool_button(ui, tool, selected, width, &tooltip) {
             self.switch_tool(tool);
         }
     }
 
-    /// Crop gets a wide, labelled button so it cannot be missed.
-    fn crop_button(&mut self, ui: &mut egui::Ui) {
+    /// Crop gets a wide, labelled button so it cannot be missed;
+    /// in the compact (1024 px) layout it is icon-only, with the
+    /// same tooltip, so the whole top bar fits without overlap.
+    fn crop_button(&mut self, ui: &mut egui::Ui, width: f32) {
         let selected = self.crop.is_some();
         if self.paint_tool_button(
             ui,
             EditorTool::Crop,
             selected,
-            92.0,
+            width,
             self.t("Crop / Potong (C)", "Crop (C)"),
         ) {
             self.enter_crop();
@@ -1640,9 +1657,9 @@ impl ImageEditorApp {
     }
 
     /// Blur/Pixelate share one top-bar slot; the sub-bar picks the mode.
-    fn blur_button(&mut self, ui: &mut egui::Ui) {
+    fn blur_button(&mut self, ui: &mut egui::Ui, width: f32) {
         let selected = matches!(self.tool, EditorTool::Blur | EditorTool::Pixelate);
-        if self.paint_tool_button(ui, EditorTool::Blur, selected, 38.0, "Blur / Pixelate (B)") {
+        if self.paint_tool_button(ui, EditorTool::Blur, selected, width, "Blur / Pixelate (B)") {
             let tool = self.last_blur_tool;
             self.switch_tool(tool);
         }
@@ -1696,13 +1713,16 @@ impl ImageEditorApp {
                 egui::StrokeKind::Outside,
             );
         }
-        let icon_center = if tool == EditorTool::Crop {
+        // Label "Crop" hanya pada tombol lebar; layout kompak
+        // (lebar ikon) menggambar ikon di tengah tanpa label.
+        let crop_labelled = tool == EditorTool::Crop && width > 50.0;
+        let icon_center = if crop_labelled {
             egui::pos2(rect.left() + 22.0, rect.center().y)
         } else {
             rect.center()
         };
         draw_tool_icon(painter, tool, icon_center, icon_color);
-        if tool == EditorTool::Crop {
+        if crop_labelled {
             painter.text(
                 egui::pos2(rect.left() + 40.0, rect.center().y),
                 egui::Align2::LEFT_CENTER,
@@ -1717,14 +1737,21 @@ impl ImageEditorApp {
             .clicked()
     }
 
-    fn icon_button(&self, ui: &mut egui::Ui, icon: Icon, enabled: bool, tooltip: &str) -> bool {
+    fn icon_button(
+        &self,
+        ui: &mut egui::Ui,
+        icon: Icon,
+        width: f32,
+        enabled: bool,
+        tooltip: &str,
+    ) -> bool {
         let pal = palette(ui.visuals().dark_mode);
         let sense = if enabled {
             egui::Sense::click()
         } else {
             egui::Sense::hover()
         };
-        let (rect, response) = ui.allocate_exact_size(egui::vec2(38.0, 40.0), sense);
+        let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 40.0), sense);
         if enabled && response.is_pointer_button_down_on() {
             ui.painter()
                 .rect_filled(rect, egui::CornerRadius::same(8), pal.border);
@@ -2167,14 +2194,13 @@ impl ImageEditorApp {
                         .size(14.0)
                         .color(pal.muted),
                 );
-                if ui
-                    .add(
-                        egui::Slider::new(&mut self.settings.font_size, 14.0..=72.0)
-                            .show_value(false),
-                    )
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .changed()
-                {
+                // Trek kontras sama seperti slider Kualitas/
+                // Tebal; slider bawaan egui thumb kapsul putih
+                // di trek terang hampir tak terlihat (temuan
+                // screenshot CI slider Ukuran).
+                let (slider_changed, _) =
+                    contrast_slider(ui, &pal, &mut self.settings.font_size, 14.0, 72.0, 100.0);
+                if slider_changed {
                     edited = true;
                 }
                 ui.label(
@@ -2213,19 +2239,22 @@ impl ImageEditorApp {
                         .color(pal.muted),
                 );
                 if self.tool == EditorTool::Blur {
-                    ui.add(
-                        egui::Slider::new(&mut self.settings.blur_radius, 4..=32).show_value(false),
-                    );
+                    let mut radius = self.settings.blur_radius as f32;
+                    let (changed, _) = contrast_slider(ui, &pal, &mut radius, 4.0, 32.0, 100.0);
+                    if changed {
+                        self.settings.blur_radius = radius.round().clamp(4.0, 32.0) as u32;
+                    }
                     ui.label(
                         egui::RichText::new(format!("{}", self.settings.blur_radius))
                             .size(14.0)
                             .color(pal.text),
                     );
                 } else {
-                    ui.add(
-                        egui::Slider::new(&mut self.settings.pixelate_block, 4..=40)
-                            .show_value(false),
-                    );
+                    let mut block = self.settings.pixelate_block as f32;
+                    let (changed, _) = contrast_slider(ui, &pal, &mut block, 4.0, 40.0, 100.0);
+                    if changed {
+                        self.settings.pixelate_block = block.round().clamp(4.0, 40.0) as u32;
+                    }
                     ui.label(
                         egui::RichText::new(format!("{}", self.settings.pixelate_block))
                             .size(14.0)
@@ -2239,9 +2268,15 @@ impl ImageEditorApp {
                         .size(14.0)
                         .color(pal.muted),
                 );
-                ui.add(
-                    egui::Slider::new(&mut self.settings.number_radius, 10.0..=40.0)
-                        .show_value(false),
+                // Slider Ukuran Number: trek kontras, bukan
+                // kapsul putih slider bawaan (temuan CI).
+                contrast_slider(
+                    ui,
+                    &pal,
+                    &mut self.settings.number_radius,
+                    10.0,
+                    40.0,
+                    100.0,
                 );
                 ui.label(
                     egui::RichText::new(format!("{:.0}", self.settings.number_radius))
@@ -2733,6 +2768,7 @@ fn contrast_slider(
 ) -> (bool, bool) {
     let (slider_rect, response) =
         ui.allocate_exact_size(egui::vec2(width, 32.0), egui::Sense::click_and_drag());
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
     let mut changed = false;
     if (response.dragged() || response.clicked())
         && let Some(pos) = response.interact_pointer_pos()

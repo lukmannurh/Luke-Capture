@@ -2297,6 +2297,82 @@ pub fn format_bytes_id(bytes: u64) -> String {
     }
 }
 
+/// Layout top-bar Editor (RC9 fix visual 1024px), murni dan
+/// teruji tanpa egui. Lebar normal butuh ~1202 px isi; di
+/// jendela 1024 px kelompok kanan (Salin/Simpan Sebagai/Simpan)
+/// menimpa alat Teks/Number dan menutup Undo/Redo/Pin (temuan
+/// screenshot CI 13-editor-1024x768). Di bawah kebutuhan normal
+/// dipakai layout kompak: jarak 4 px, ikon alat 34 px, Crop
+/// ikon saja tanpa label, tombol aksi lebih ramping. Semua
+/// kontrol tetap terlihat tanpa overlap dan tanpa scroll pada
+/// 1024 px, termasuk label hijau "✓ Tersalin!" yang lebih lebar.
+/// ScrollArea horizontal hanya pengaman di bawah kebutuhan
+/// kompak (jendela restore sangat kecil).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EditorTopBarLayout {
+    pub compact: bool,
+    pub spacing: f32,
+    pub menu_width: f32,
+    pub tool_width: f32,
+    pub crop_width: f32,
+    pub icon_width: f32,
+    pub copy_width: f32,
+    pub copy_copied_width: f32,
+    pub save_as_width: f32,
+    pub save_width: f32,
+}
+
+impl EditorTopBarLayout {
+    /// Lebar isi yang dibutuhkan layout ini (di luar margin
+    /// panel 10 px kiri/kanan). Susunan: Menu Utama, pemisah,
+    /// 11 alat (Crop + 10 ikon), pemisah, Undo/Redo/Pin, lalu
+    /// kelompok kanan Salin | Simpan Sebagai | Simpan.
+    pub fn required_content_width(&self, copied_active: bool) -> f32 {
+        let gap = self.spacing;
+        let separator = gap + 2.0 + gap;
+        let tools = self.crop_width + 10.0 * self.tool_width + 10.0 * gap;
+        let icons = 3.0 * self.icon_width + 2.0 * gap;
+        let copy = if copied_active {
+            self.copy_copied_width
+        } else {
+            self.copy_width
+        };
+        let actions = copy + self.save_as_width + self.save_width + 2.0 * gap;
+        self.menu_width + separator + tools + separator + icons + gap + actions
+    }
+
+    /// Pilih layout dari lebar isi panel yang tersedia.
+    pub fn for_available_width(available_width: f32) -> Self {
+        let normal = Self {
+            compact: false,
+            spacing: 8.0,
+            menu_width: 128.0,
+            tool_width: 38.0,
+            crop_width: 92.0,
+            icon_width: 38.0,
+            copy_width: 88.0,
+            copy_copied_width: 124.0,
+            save_as_width: 140.0,
+            save_width: 104.0,
+        };
+        if available_width >= normal.required_content_width(true) {
+            return normal;
+        }
+        Self {
+            compact: true,
+            spacing: 4.0,
+            menu_width: 112.0,
+            tool_width: 34.0,
+            crop_width: 34.0,
+            icon_width: 34.0,
+            copy_width: 76.0,
+            copy_copied_width: 108.0,
+            save_as_width: 124.0,
+            save_width: 92.0,
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -3053,5 +3129,34 @@ mod tests {
         // Shortcut alat terblokir selama sesi aktif.
         assert!(InlineTextPolicy::editor_shortcut_blocked(true));
         assert!(!InlineTextPolicy::editor_shortcut_blocked(false));
+    }
+
+    #[test]
+    fn top_bar_muat_utuh_di_1024_dan_normal_di_1366() {
+        // Panel top-bar: margin 10 px kiri/kanan, jadi lebar isi
+        // jendela 1024 = 1004 dan 1366 = 1346.
+        let at_1024 = EditorTopBarLayout::for_available_width(1024.0 - 20.0);
+        assert!(at_1024.compact, "1024px harus layout kompak");
+        assert!(
+            at_1024.required_content_width(false) <= 1004.0,
+            "kompak butuh {} > 1004",
+            at_1024.required_content_width(false)
+        );
+        // Label hijau "✓ Tersalin!" yang lebih lebar pun muat:
+        // Menu + semua alat + Undo/Redo/Pin + Salin/Simpan
+        // Sebagai/Simpan terlihat tanpa overlap dan tanpa scroll.
+        assert!(
+            at_1024.required_content_width(true) <= 1004.0,
+            "kompak tersalin butuh {} > 1004",
+            at_1024.required_content_width(true)
+        );
+        // Crop kompak ikon saja (tanpa label) selebar ikon lain.
+        assert_eq!(at_1024.crop_width, at_1024.tool_width);
+        let at_1366 = EditorTopBarLayout::for_available_width(1366.0 - 20.0);
+        assert!(!at_1366.compact, "1366px harus layout normal");
+        assert!(at_1366.required_content_width(true) <= 1346.0);
+        // Layout normal memang tidak muat di 1024 (akar overlap
+        // screenshot CI), jadi ambang kompak tidak boleh naik.
+        assert!(at_1366.required_content_width(false) > 1004.0);
     }
 }

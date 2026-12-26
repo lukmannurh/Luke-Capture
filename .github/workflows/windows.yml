@@ -711,6 +711,7 @@ jobs:
           [DllImport("user32.dll")] public static extern void mouse_event(uint flags, uint dx, uint dy, uint data, IntPtr extra);
           [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
           [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hWnd, IntPtr after, int x, int y, int cx, int cy, uint flags);
+          [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr hWnd, IntPtr hdc, uint flags);
           public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
           public static void ClickAt(int x, int y) {
             SetCursorPos(x, y);
@@ -743,6 +744,75 @@ jobs:
             $bitmap.Save("screenshots/$Name.png", [System.Drawing.Imaging.ImageFormat]::Png)
             $graphics.Dispose(); $bitmap.Dispose()
             Write-Host "screenshot screenshots/$Name.png ($($bounds.Width)x$($bounds.Height))"
+          }
+          # Runner GitHub berlayar 1024x768: jendela Editor
+          # 1366x768 meluber keluar layar dan screenshot layar
+          # memotong Salin/Simpan (temuan 12-editor-1366x768),
+          # padahal jendelanya sendiri utuh. Naikkan resolusi
+          # runner ke 1920x1080 agar jendela 1366x768 di posisi
+          # 0,0 terlihat utuh; bila driver menolak, fallback
+          # PrintWindow menangkap jendela persis ukurannya.
+          Add-Type -Namespace Win32 -Name Display -MemberDefinition @'
+          [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Ansi)]
+          public struct DEVMODE {
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string dmDeviceName;
+            public short dmSpecVersion; public short dmDriverVersion;
+            public short dmSize; public short dmDriverExtra; public int dmFields;
+            public int dmPositionX; public int dmPositionY;
+            public int dmDisplayOrientation; public int dmDisplayFixedOutput;
+            public short dmColor; public short dmDuplex; public short dmYResolution;
+            public short dmTTOption; public short dmCollate;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string dmFormName;
+            public short dmLogPixels; public int dmBitsPerPel;
+            public int dmPelsWidth; public int dmPelsHeight;
+            public int dmDisplayFlags; public int dmDisplayFrequency;
+            public int dmICMMethod; public int dmICMIntent; public int dmMediaType;
+            public int dmDitherType; public int dmReserved1; public int dmReserved2;
+            public int dmPanningWidth; public int dmPanningHeight;
+          }
+          [DllImport("user32.dll", CharSet = CharSet.Ansi)]
+          public static extern bool EnumDisplaySettings(string device, int mode, ref DEVMODE devmode);
+          [DllImport("user32.dll", CharSet = CharSet.Ansi)]
+          public static extern int ChangeDisplaySettings(ref DEVMODE devmode, int flags);
+          public static int SetResolution(int width, int height) {
+            var devmode = new DEVMODE();
+            devmode.dmSize = (short)Marshal.SizeOf(devmode);
+            if (!EnumDisplaySettings(null, -1, ref devmode)) { return -99; }
+            devmode.dmPelsWidth = width;
+            devmode.dmPelsHeight = height;
+            devmode.dmFields = 0x00080000 | 0x00100000;
+            return ChangeDisplaySettings(ref devmode, 0);
+          }
+          '@
+          $boundsBefore = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+          $displayResult = [Win32.Display]::SetResolution(1920, 1080)
+          Start-Sleep -Seconds 2
+          $boundsAfter = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+          Write-Host "resolusi runner $($boundsBefore.Width)x$($boundsBefore.Height) -> $($boundsAfter.Width)x$($boundsAfter.Height) (ChangeDisplaySettings=$displayResult)"
+          if ($boundsAfter.Width -lt 1400) {
+            Write-Host 'PERINGATAN: resolusi tidak naik; screenshot 1366 memakai fallback PrintWindow'
+          }
+          $script:ShotErrors = @()
+          function Save-RegionScreenshot([string]$Name, [int]$X, [int]$Y, [int]$Width, [int]$Height) {
+            $bitmap = New-Object System.Drawing.Bitmap $Width, $Height
+            $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
+            $graphics.CopyFromScreen($X, $Y, 0, 0, (New-Object System.Drawing.Size $Width, $Height))
+            $bitmap.Save("screenshots/$Name.png", [System.Drawing.Imaging.ImageFormat]::Png)
+            $graphics.Dispose(); $bitmap.Dispose()
+            Write-Host "screenshot screenshots/$Name.png (region ${Width}x${Height} di $X,$Y)"
+          }
+          function Save-WindowScreenshot([string]$Name, [IntPtr]$Hwnd, [int]$Width, [int]$Height) {
+            $bitmap = New-Object System.Drawing.Bitmap $Width, $Height
+            $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
+            $hdc = $graphics.GetHdc()
+            # PW_RENDERFULLCONTENT = 2: render isi jendela utuh
+            # walau sebagian di luar layar.
+            $ok = [Win32.Cursor]::PrintWindow($Hwnd, $hdc, 2)
+            $graphics.ReleaseHdc($hdc)
+            $bitmap.Save("screenshots/$Name.png", [System.Drawing.Imaging.ImageFormat]::Png)
+            $graphics.Dispose(); $bitmap.Dispose()
+            Write-Host "screenshot screenshots/$Name.png (PrintWindow ${Width}x${Height}, ok=$ok)"
+            if (-not $ok) { $script:ShotErrors += "$Name PrintWindow gagal" }
           }
           function Write-CiConfig($Shot) {
             $outDir = (Join-Path (Get-Location) 'record-out').Replace('\', '\\')
@@ -863,6 +933,11 @@ jobs:
               $rect = New-Object Win32.Cursor+RECT
               [Win32.Cursor]::GetWindowRect($hwnd, [ref]$rect) | Out-Null
               Write-Host "Editor $($shot.Name) rect $($rect.Left),$($rect.Top)-$($rect.Right),$($rect.Bottom)"
+              $script:WindowShotHwnd = $hwnd
+              $script:WindowShotRect = $rect
+              if ($rect.Left -ne 0 -or $rect.Top -ne 0 -or ($rect.Right - $rect.Left) -ne $shot.WindowSize[0] -or ($rect.Bottom - $rect.Top) -ne $shot.WindowSize[1]) {
+                $script:ShotErrors += "$($shot.Name) rect tidak persis 0,0 $($shot.WindowSize[0])x$($shot.WindowSize[1]): $($rect.Left),$($rect.Top)-$($rect.Right),$($rect.Bottom)"
+              }
             }
             if ($shot.Swatches) {
               $hwnd = [IntPtr]::Zero
@@ -887,14 +962,23 @@ jobs:
                 if ($hwnd -ne [IntPtr]::Zero) { break }
               }
               if ($hwnd -eq [IntPtr]::Zero) { throw 'Jendela Pengaturan tidak ditemukan untuk toast' }
+              # Pin jendela ke pojok kiri atas (ukuran tetap):
+              # posisi awal Pengaturan bisa tumbuh melewati
+              # taskbar sehingga footer sticky terpotong dan
+              # klik lama mendarat di taskbar (toast tak muncul).
+              [Win32.Cursor]::SetWindowPos($hwnd, [IntPtr]::Zero, 0, 0, 0, 0, 0x0001 -bor 0x0040) | Out-Null
+              Start-Sleep -Milliseconds 600
               [Win32.Cursor]::SetForegroundWindow($hwnd) | Out-Null
               $rect = New-Object Win32.Cursor+RECT
               [Win32.Cursor]::GetWindowRect($hwnd, [ref]$rect) | Out-Null
               Write-Host "Pengaturan rect $($rect.Left),$($rect.Top)-$($rect.Right),$($rect.Bottom)"
-              # Simpan Pengaturan sticky full-width di footer;
-              # toast hijau mengambang tampil ~2,5 detik (RC9 5.4).
-              [Win32.Cursor]::ClickAt([int](($rect.Left + $rect.Right) / 2), $rect.Bottom - 42)
-              Start-Sleep -Milliseconds 600
+              # Simpan Pengaturan sticky full-width di footer
+              # 64 px, tombol 44 px di tengahnya: pusat tombol
+              # = Bottom-32. Toast hijau tampil ~2,5 detik;
+              # screenshot segera sesudah klik (verifikasi
+              # piksel hijau sesudah loop).
+              [Win32.Cursor]::ClickAt([int](($rect.Left + $rect.Right) / 2), $rect.Bottom - 32)
+              Start-Sleep -Milliseconds 400
             }
             if ($shot.UpdateDialog) {
               $hwnd = [IntPtr]::Zero
@@ -903,15 +987,34 @@ jobs:
                 if ($hwnd -ne [IntPtr]::Zero) { break }
               }
               if ($hwnd -eq [IntPtr]::Zero) { throw 'Jendela Hub tidak ditemukan untuk dialog update' }
+              [Win32.Cursor]::SetWindowPos($hwnd, [IntPtr]::Zero, 0, 0, 0, 0, 0x0001 -bor 0x0040) | Out-Null
+              Start-Sleep -Milliseconds 600
               [Win32.Cursor]::SetForegroundWindow($hwnd) | Out-Null
               $rect = New-Object Win32.Cursor+RECT
               [Win32.Cursor]::GetWindowRect($hwnd, [ref]$rect) | Out-Null
               Write-Host "Hub rect $($rect.Left),$($rect.Top)-$($rect.Right),$($rect.Bottom)"
-              # Tombol Cek Pembaruan di baris bawah Hub, setelah
-              # label versi; dialog tegas tampil setelah cek
-              # jaringan selesai (RC9 5.3). Tunggu cukup lama.
-              [Win32.Cursor]::ClickAt($rect.Left + 230, $rect.Bottom - 64)
-              Start-Sleep -Seconds 10
+              # Pusat tombol Cek Update dari layout Hub tetap
+              # (560x440): Left+183, Top+335. Klik lama
+              # Bottom-64 mendarat di ruang kosong bawah tombol
+              # sehingga dialog tidak pernah muncul. Hasil cek
+              # manual selalu dialog tegas (terbaru/tersedia/
+              # gagal jaringan); tunggu baris log hasil cek
+              # sampai 30 detik, bukan tidur buta 10 detik.
+              $updateLog = Join-Path $env:APPDATA 'LukeCapture\logs\luke-capture.log'
+              $logLinesBefore = 0
+              if (Test-Path $updateLog) { $logLinesBefore = @(Get-Content $updateLog).Count }
+              [Win32.Cursor]::ClickAt($rect.Left + 183, $rect.Top + 335)
+              $updateDone = $false
+              foreach ($attempt in 1..30) {
+                Start-Sleep -Seconds 1
+                if (Test-Path $updateLog) {
+                  $newLines = @(Get-Content $updateLog | Select-Object -Skip $logLinesBefore)
+                  if ($newLines -match 'update check|update available') { $updateDone = $true; break }
+                }
+              }
+              Write-Host "dialog cek update: hasil tercatat di log=$updateDone"
+              if (-not $updateDone) { $script:ShotErrors += '17-dialog-cek-update hasil cek tidak tercatat di log dalam 30 detik' }
+              Start-Sleep -Milliseconds 800
             }
             if ($shot.InlineText) {
               # RC7 3.10: klik alat Teks (T) lalu klik kanvas dan
@@ -926,18 +1029,63 @@ jobs:
               $rect = New-Object Win32.Cursor+RECT
               [Win32.Cursor]::GetWindowRect($hwnd, [ref]$rect) | Out-Null
               Write-Host "Editor rect $($rect.Left),$($rect.Top)-$($rect.Right),$($rect.Bottom)"
-              [Win32.Cursor]::ClickAt($rect.Left + 588, $rect.Top + 64)
-              Start-Sleep -Seconds 1
-              $canvasX = [Math]::Min($rect.Left + 520, $rect.Right - 220)
-              $canvasY = [Math]::Min($rect.Top + 460, $rect.Bottom - 160)
+              # Klik title bar untuk fokus, lalu shortcut T:
+              # koordinat lama Left+588 mendarat di alat Blur
+              # (bukan Teks) sehingga kotak inline tidak pernah
+              # terbuka. Shortcut alat deterministik di semua
+              # lebar jendela (normal maupun kompak 1024).
+              [Win32.Cursor]::ClickAt($rect.Left + 220, $rect.Top + 15)
+              [System.Windows.Forms.SendKeys]::SendWait('t')
+              Start-Sleep -Milliseconds 800
+              $canvasX = $rect.Left + [int](($rect.Right - $rect.Left) * 0.38)
+              $canvasY = $rect.Top + [int](($rect.Bottom - $rect.Top) * 0.55)
               [Win32.Cursor]::ClickAt($canvasX, $canvasY)
-              Start-Sleep -Seconds 1
+              Start-Sleep -Milliseconds 800
               [System.Windows.Forms.SendKeys]::SendWait('Halo inline')
-              Start-Sleep -Seconds 1
+              # Screenshot segera: kursor TextEdit terlihat pada
+              # 0,5 detik pertama sesudah ketikan terakhir.
+              Start-Sleep -Milliseconds 250
             }
-            Save-Screenshot $shot.Name
+            if ($shot.WindowSize) {
+              # Jendela ukuran persis di 0,0: potong screenshot
+              # tepat sebesar jendela bila muat di layar, atau
+              # PrintWindow bila resolusi runner gagal naik.
+              $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+              if ($shot.WindowSize[0] -le $bounds.Width -and $shot.WindowSize[1] -le $bounds.Height) {
+                Save-RegionScreenshot $shot.Name 0 0 $shot.WindowSize[0] $shot.WindowSize[1]
+              } else {
+                Save-WindowScreenshot $shot.Name $script:WindowShotHwnd $shot.WindowSize[0] $shot.WindowSize[1]
+              }
+            } else {
+              Save-Screenshot $shot.Name
+            }
             Stop-Luke
           }
+          # Verifikasi isi screenshot wajib (bukan hanya berkas
+          # ada): teks inline merah di kanvas dan toast hijau
+          # simpan harus benar-benar terlihat.
+          function Count-Pixels([string]$File, [double]$X0, [double]$Y0, [double]$X1, [double]$Y1, [scriptblock]$Match) {
+            $bitmap = [System.Drawing.Bitmap]::new((Resolve-Path $File).Path)
+            $count = 0
+            try {
+              for ($y = [int]($bitmap.Height * $Y0); $y -lt [int]($bitmap.Height * $Y1); $y += 2) {
+                for ($x = [int]($bitmap.Width * $X0); $x -lt [int]($bitmap.Width * $X1); $x += 2) {
+                  if (& $Match $bitmap.GetPixel($x, $y)) { $count++ }
+                }
+              }
+            } finally { $bitmap.Dispose() }
+            return $count
+          }
+          foreach ($inlineShot in @('11-editor-inline-text', '12-editor-1366x768', '13-editor-1024x768')) {
+            $red = Count-Pixels "screenshots/$inlineShot.png" 0.20 0.35 0.75 0.75 { param($c) $c.R -gt 150 -and $c.G -lt 90 -and $c.B -lt 90 }
+            Write-Host "$inlineShot piksel teks merah=$red"
+            if ($red -lt 30) { $script:ShotErrors += "$inlineShot kotak teks inline tidak terlihat (piksel merah=$red)" }
+          }
+          # Jendela Pengaturan di 0,0 (640x640) pada layar
+          # 1920x1080: toast di sekitar x=320, y=564.
+          $toastGreen = Count-Pixels 'screenshots/15-pengaturan-toast.png' 0.0 0.35 0.60 1.0 { param($c) $c.R -lt 60 -and $c.G -gt 100 -and $c.B -lt 90 }
+          Write-Host "15-pengaturan-toast piksel hijau toast=$toastGreen"
+          if ($toastGreen -lt 200) { $script:ShotErrors += "15-pengaturan-toast toast hijau tidak terlihat (piksel=$toastGreen)" }
           Remove-Item ci-app/config.toml -Force -ErrorAction SilentlyContinue
           $missing = @()
           foreach ($shot in $shots) {
@@ -946,6 +1094,7 @@ jobs:
             else { Write-Host "$file $((Get-Item $file).Length) byte" }
           }
           if ($missing.Count -gt 0) { throw "Screenshot wajib hilang/kecil: $($missing -join ', ')" }
+          if ($script:ShotErrors.Count -gt 0) { throw "Screenshot wajib tidak sesuai: $($script:ShotErrors -join '; ')" }
 
       - name: Upload screenshots
         if: always()

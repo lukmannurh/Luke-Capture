@@ -669,6 +669,75 @@ pub(crate) fn centered_column(
     );
 }
 
+/// Work area monitor utama (tanpa taskbar), fallback 1280x720.
+fn primary_work_rect() -> Rect {
+    list_monitors()
+        .ok()
+        .and_then(|monitors| {
+            monitors
+                .iter()
+                .find(|monitor| monitor.primary)
+                .or_else(|| monitors.first())
+                .map(|monitor| monitor.work_rect)
+        })
+        .unwrap_or(Rect::new(0, 0, 1280, 720))
+}
+
+/// Ukuran dalam Pre-Record: cukup tinggi agar slider Volume
+/// suara sistem terlihat tanpa scroll, tetapi tidak melebihi
+/// work area layar 768 px (taskbar termasuk). ScrollArea tetap
+/// pengaman di layar lebih kecil / skala DPI besar.
+fn hub_record_inner_size() -> [f32; 2] {
+    let work = primary_work_rect();
+    [
+        (work.width as f32 - 32.0).clamp(760.0, 840.0),
+        (work.height as f32 - 64.0).clamp(560.0, 664.0),
+    ]
+}
+
+/// Posisi luar jendela Hub sesudah ganti halaman: pertahankan
+/// posisi sekarang bila muat, geser seperlunya agar footer
+/// sticky tidak jatuh di bawah taskbar (temuan screenshot CI
+/// Pengaturan: jendela tumbuh ke bawah melewati tepi layar dan
+/// tombol Simpan Pengaturan terpotong). Monitor yang dipakai
+/// adalah monitor berisi jendela sekarang, bukan selalu utama.
+fn hub_page_position(ctx: &eframe::egui::Context, inner_size: [f32; 2]) -> [f32; 2] {
+    // Perkiraan ukuran luar: bingkai + title bar Windows.
+    let outer_width = inner_size[0] + 16.0;
+    let outer_height = inner_size[1] + 40.0;
+    let current = ctx.input(|input| input.viewport().outer_rect);
+    let Some(current) = current else {
+        let work = primary_work_rect();
+        return [
+            work.x as f32 + ((work.width as f32 - outer_width) / 2.0).max(0.0),
+            work.y as f32 + ((work.height as f32 - outer_height) / 2.0).max(0.0),
+        ];
+    };
+    let center_x = current.center().x as i32;
+    let center_y = current.center().y as i32;
+    let work = list_monitors()
+        .ok()
+        .and_then(|monitors| {
+            monitors
+                .iter()
+                .find(|monitor| {
+                    let rect = monitor.work_rect;
+                    center_x >= rect.x
+                        && center_x < rect.right()
+                        && center_y >= rect.y
+                        && center_y < rect.bottom()
+                })
+                .map(|monitor| monitor.work_rect)
+        })
+        .unwrap_or_else(primary_work_rect);
+    let max_x = (work.right() as f32 - outer_width).max(work.x as f32);
+    let max_y = (work.bottom() as f32 - outer_height).max(work.y as f32);
+    [
+        current.min.x.clamp(work.x as f32, max_x),
+        current.min.y.clamp(work.y as f32, max_y),
+    ]
+}
+
 /// Applies the RC5 type scale (title 19, body/button 14, primary 15
 /// semibold, caption 12 minimum — nothing below 12) and palette.
 /// Segoe UI is the Windows system sans egui picks up via `system_fonts`.
@@ -888,6 +957,7 @@ fn spawn_update_check(
                 }
             }
             Ok(crate::updater::UpdateCheck::UpToDate) => {
+                crate::logging::log("update check: sudah versi terbaru");
                 set_status(format!(
                     "{} ({}, {} {}).",
                     ui_text(lang, "up_to_date"),
@@ -947,12 +1017,20 @@ fn spawn_update_check(
             }
             Err(error) => {
                 crate::logging::log(&format!("update check failed: {error}"));
-                // Automatic check stays quiet in the UI; manual shows why.
+                // Automatic check stays quiet in the UI; manual
+                // always ends in a firm dialog (RC9 5.3),
+                // including network failure — status text alone
+                // was easy to miss and left the CI screenshot
+                // with no dialog at all.
                 if apply {
-                    set_status(format!(
+                    let message = format!(
                         "{}: {error}",
                         pick(lang, "Cek pembaruan gagal", "Update check failed")
-                    ));
+                    );
+                    set_status(message.clone());
+                    if let Ok(mut slot) = up_to_date_dialog.lock() {
+                        *slot = Some(format!("⚠ {message}"));
+                    }
                 } else if let Ok(mut slot) = status.lock() {
                     slot.clear();
                 }
@@ -1961,6 +2039,9 @@ fn volume_slider_row(
     max_percent: u32,
 ) {
     let colors = palette(dark);
+    // Rapat vertikal: label + slider + skala tidak makan tempat
+    // agar slider Volume suara sistem terlihat tanpa scroll.
+    ui.spacing_mut().item_spacing.y = 3.0;
     *percent = (*percent).min(max_percent);
     // RC8 1.3: slider volume diberi label eksplisit agar tidak
     // tertukar dengan meter level (VU) di atasnya.
@@ -2103,12 +2184,30 @@ fn volume_slider_row(
     });
 }
 
+/// Label peringatan yang selalu wrap di lebar kolom saat ini.
+/// `colored_label` polos di dalam kolom Pre-Record memanjang
+/// melewati tepi kanan jendela (temuan screenshot CI
+/// 04-pre-record: teks galat mikrofon terpotong kanan), karena
+/// lebar wrap-nya tidak dibatasi lebar kolom. Di sini lebar
+/// maksimum dikunci ke lebar tersedia dan mode wrap eksplisit.
+fn wrapped_warning_label(ui: &mut eframe::egui::Ui, color: eframe::egui::Color32, text: String) {
+    let width = ui.available_width().max(80.0);
+    ui.scope(|ui| {
+        ui.set_max_width(width);
+        ui.add(
+            eframe::egui::Label::new(eframe::egui::RichText::new(text).size(12.5).color(color))
+                .wrap(),
+        );
+    });
+}
+
 /// Meter level (VU) tersegmentasi RC8 1.3: 16 segmen hijau ->
 /// kuning -> merah, berlabel "Level (VU)", jelas berbeda dari
 /// slider volume di bawahnya. Ini hanya penunjuk, tidak dapat
 /// diseret.
 fn vu_meter_row(ui: &mut eframe::egui::Ui, dark: bool, language: &str, label: &str, level: f32) {
     let colors = palette(dark);
+    ui.spacing_mut().item_spacing.y = 3.0;
     ui.label(
         eframe::egui::RichText::new(format!(
             "{} {label}",
@@ -2576,10 +2675,16 @@ impl HubApp {
         let colors = palette(dark);
         let lang = self.prefs.language.clone();
         self.ensure_audio_devices();
+        // Jarak vertikal rapat (4 px, bukan 8) di kedua kolom:
+        // seluruh kontrol audio termasuk slider Volume suara
+        // sistem terlihat tanpa scroll pada tinggi jendela
+        // default; ScrollArea tetap pengaman layar kecil.
+        ui.spacing_mut().item_spacing.y = 4.0;
         // Two compact columns; sticky footer is drawn by ui() below.
         ui.columns(2, |columns| {
             // Left: area, preset, FPS.
             let ui = &mut columns[0];
+            ui.spacing_mut().item_spacing.y = 4.0;
             ui.label(
                 eframe::egui::RichText::new(ui_text(&lang, "record_area"))
                     .size(15.0)
@@ -2753,6 +2858,7 @@ impl HubApp {
             .on_hover_cursor(eframe::egui::CursorIcon::PointingHand);
             // Right: audio saja (mikrofon + suara sistem penuh).
             let ui = &mut columns[1];
+            ui.spacing_mut().item_spacing.y = 4.0;
             ui.label(
                 eframe::egui::RichText::new(ui_text(&lang, "audio"))
                     .size(15.0)
@@ -2786,7 +2892,8 @@ impl HubApp {
                 .and_then(|slot| slot.clone());
             if self.config.recording.microphone {
                 if let Some(error) = mic_error {
-                    ui.colored_label(
+                    wrapped_warning_label(
+                        ui,
                         colors.red,
                         format!(
                             "⚠ {}: {error}",
@@ -2802,13 +2909,15 @@ impl HubApp {
                         .level_started
                         .is_some_and(|started| started.elapsed().as_secs() >= 2)
                 {
-                    ui.colored_label(
+                    wrapped_warning_label(
+                        ui,
                         eframe::egui::Color32::from_rgb(0xB4, 0x53, 0x09),
                         pick(
                             &lang,
                             "⚠ Sinyal mikrofon kosong. Periksa pilihan perangkat di atas (mungkin perangkat virtual).",
                             "⚠ Microphone signal is empty. Check the device choice above (possibly a virtual device).",
-                        ),
+                        )
+                        .to_string(),
                     );
                 }
             }
@@ -2845,7 +2954,8 @@ impl HubApp {
                 && windows_level.is_finite()
                 && windows_level < 0.5
             {
-                ui.colored_label(
+                wrapped_warning_label(
+                    ui,
                     eframe::egui::Color32::from_rgb(0xB4, 0x53, 0x09),
                     format!(
                         "⚠ {} {:.0}%. {}",
@@ -3445,13 +3555,21 @@ impl eframe::App for HubApp {
             self.applied_view = Some(self.view);
             let size = match self.view {
                 HubView::Main => [560.0, 440.0],
-                // RC9 T2: lebih tinggi agar seluruh kontrol audio
-                // Pre-Record terjangkau (ScrollArea tetap pengaman).
-                HubView::Record => [840.0, 620.0],
+                // Lebih tinggi (clamp work area) agar slider
+                // Volume suara sistem terlihat tanpa scroll;
+                // ScrollArea tetap pengaman.
+                HubView::Record => hub_record_inner_size(),
                 HubView::Settings => [640.0, 600.0],
             };
             ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(
                 eframe::egui::vec2(size[0], size[1]),
+            ));
+            // Jendela yang tumbuh (Pengaturan/Pre-Record) tidak
+            // boleh jatuh melewati taskbar: footer sticky harus
+            // tetap terlihat dan dapat diklik.
+            let position = hub_page_position(ctx, size);
+            ctx.send_viewport_cmd(eframe::egui::ViewportCommand::OuterPosition(
+                eframe::egui::pos2(position[0], position[1]),
             ));
         }
         // F11: fullscreen bolak-balik di Hub/Pengaturan/Pre-Record.
@@ -3796,7 +3914,7 @@ fn run_hub(initial_view: HubView) -> Result<(), String> {
     }
     let initial_size = match initial_view {
         HubView::Main => [560.0, 440.0],
-        HubView::Record => [840.0, 620.0],
+        HubView::Record => hub_record_inner_size(),
         HubView::Settings => [640.0, 600.0],
     };
     let options = eframe::NativeOptions {
