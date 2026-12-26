@@ -895,18 +895,97 @@ impl ImageEditorApp {
             self.inline_text = None;
             return;
         };
-        let bounds = object.bounds();
-        let pos = view.doc_to_screen(Point::new(bounds.x, bounds.y));
-        let font_screen = (self.settings.font_size * view.doc_scale * view.px).clamp(13.0, 56.0);
-        let draft_len = self
+        // Posisi glyph objek teks itu sendiri (bukan bounds yang
+        // sudah diperluas ketebalan): kotak digeser sebesar
+        // margin dalamnya agar teks di kotak tepat menimpa
+        // posisi objek, tanpa lompatan saat sesi selesai.
+        let object_pos = match &object.shape {
+            Shape::Text { position, .. } => *position,
+            _ => {
+                let bounds = object.bounds();
+                Point::new(bounds.x, bounds.y)
+            }
+        };
+        let pos = view.doc_to_screen(object_pos);
+        // Font sama dengan preview objek (tanpa cap 56 lama yang
+        // membuat teks kotak lebih kecil dari preview di
+        // belakangnya); cap 160 hanya untuk zoom ekstrem agar
+        // satu baris tetap muat kanvas, minimum 13 agar tetap
+        // terbaca saat zoom sangat kecil.
+        let font_screen = (self.settings.font_size * view.doc_scale * view.px).clamp(13.0, 160.0);
+        let font_id = egui::FontId::new(font_screen, egui::FontFamily::Proportional);
+        let text_color = editor_to_egui(self.settings.color);
+        let placeholder = crate::app::pick(
+            crate::app::windows::ui_language(),
+            "Ketik teks...",
+            "Type text...",
+        );
+        let draft = self
             .inline_text
             .as_ref()
-            .map(|edit| edit.draft.chars().count())
-            .unwrap_or(0);
-        let width = ((draft_len as f32 + 3.0) * font_screen * 0.62)
-            .clamp(160.0, 520.0)
-            .min((canvas_rect.right() - pos.x - 8.0).max(120.0));
+            .map(|edit| edit.draft.clone())
+            .unwrap_or_default();
+        // Lebar diukur dari galley font asli per baris (draft
+        // kosong: placeholder), bukan perkiraan jumlah karakter.
+        // Kotak membesar mengikuti teks sampai selebar kanvas;
+        // selebihnya teks membungkus dan kotak tumbuh ke bawah
+        // (TextEdit multiline), tidak terpotong/bergeser keluar.
+        let (layout, rows, box_height) = ctx.fonts_mut(|fonts| {
+            let line_widths: Vec<f32> = if draft.is_empty() {
+                vec![
+                    fonts
+                        .layout_no_wrap(placeholder.to_string(), font_id.clone(), text_color)
+                        .size()
+                        .x,
+                ]
+            } else {
+                draft
+                    .split('\n')
+                    .map(|line| {
+                        fonts
+                            .layout_no_wrap(line.to_string(), font_id.clone(), text_color)
+                            .size()
+                            .x
+                    })
+                    .collect()
+            };
+            let layout = super::inline_text_box_layout(
+                &line_widths,
+                font_screen,
+                canvas_rect.width() - 16.0,
+            );
+            let shown = if draft.is_empty() {
+                placeholder.to_string()
+            } else {
+                draft.clone()
+            };
+            let wrapped_height = fonts
+                .layout(shown, font_id.clone(), text_color, layout.inner_width)
+                .size()
+                .y;
+            let line_height = fonts.row_height(&font_id).max(1.0);
+            let rows = ((wrapped_height / line_height).ceil() as usize).max(layout.min_rows);
+            let box_height = super::inline_text_box_height(rows, line_height);
+            (layout, rows, box_height)
+        });
+        let (origin_x, origin_y) = super::inline_text_box_origin(
+            (pos.x - 8.0, pos.y - 5.0),
+            (layout.width, box_height),
+            (
+                canvas_rect.left(),
+                canvas_rect.top(),
+                canvas_rect.right(),
+                canvas_rect.bottom(),
+            ),
+        );
         let pal = palette(ctx.theme() == egui::Theme::Dark);
+        // Latar aktif: isi kotak = warna chip teks, sama seperti
+        // hasil akhir; tanpa latar: permukaan tema.
+        let fill = self
+            .settings
+            .text_background_color()
+            .map(editor_to_egui)
+            .unwrap_or(pal.surface);
         let mut changed = false;
         let mut has_focus = false;
         let mut edit_rect: Option<egui::Rect> = None;
@@ -928,31 +1007,40 @@ impl ImageEditorApp {
             .is_some_and(|edit| edit.policy.needs_focus_request());
         let pointer_busy = ctx.input(|input| input.pointer.any_down() || input.pointer.any_click());
         egui::Area::new(area_id)
-            .fixed_pos(pos)
+            .fixed_pos(egui::pos2(origin_x, origin_y))
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
                 if let Some(edit) = &mut self.inline_text {
+                    // Multiline: Enter = baris baru (objek teks
+                    // memang mendukung multi-baris di preview dan
+                    // ekspor), teks panjang membungkus di tepi
+                    // kanvas dan kotak tumbuh ke bawah mengikuti
+                    // galley. Ctrl+Enter/Esc tetap menyelesaikan
+                    // sesi (handle_shortcuts). Kursor dan
+                    // placeholder adalah bawaan TextEdit.
                     let response = ui.add(
-                        egui::TextEdit::singleline(&mut edit.draft)
+                        egui::TextEdit::multiline(&mut edit.draft)
                             .id(text_id)
-                            .desired_width(width)
-                            .font(egui::FontId::new(
-                                font_screen,
-                                egui::FontFamily::Proportional,
-                            ))
-                            .text_color(editor_to_egui(self.settings.color))
+                            .desired_width(layout.width)
+                            .desired_rows(rows)
+                            // min_size menimpa available_width Area:
+                            // max_rect Area adalah ukuran frame
+                            // SEBELUMNYA, jadi desired_width saja
+                            // terpotong ukuran lama dan kotak tidak
+                            // pernah tumbuh dari 160 px awal (akar
+                            // masalah screenshot CI: rumus lama
+                            // meminta 312 px, kotak tetap 160 px).
+                            .min_size(egui::vec2(layout.width, box_height))
+                            .font(font_id.clone())
+                            .text_color(text_color)
                             .frame(
                                 egui::Frame::new()
-                                    .fill(pal.surface)
+                                    .fill(fill)
                                     .stroke(egui::Stroke::new(2.0, TEAL_ACCENT))
                                     .corner_radius(6)
                                     .inner_margin(egui::Margin::symmetric(8, 5)),
                             )
-                            .hint_text(crate::app::pick(
-                                crate::app::windows::ui_language(),
-                                "Ketik teks...",
-                                "Type text...",
-                            )),
+                            .hint_text(placeholder),
                     );
                     // Minta fokus sampai settled, bukan sekali
                     // tembak di frame press: release klik
@@ -975,7 +1063,10 @@ impl ImageEditorApp {
             edit.policy.tick_frame();
         }
         if changed {
-            // Ketik langsung terlihat di objek kanvas.
+            // Draft diterapkan live ke objek (undo/simpan selalu
+            // mutakhir), tetapi objeknya sendiri tidak digambar
+            // selama sesi inline (draw_objects): teks tampil
+            // SEKALI, di kotak ini saja.
             if let Some(edit) = &self.inline_text {
                 self.settings.text = edit.draft.clone();
             }
@@ -1007,15 +1098,10 @@ impl ImageEditorApp {
             self.mark_dirty(ctx);
             return;
         }
-        // Enter polos: TextEdit singleline menyerahkan fokus;
-        // sesi TIDAK selesai (hanya Ctrl+Enter/Esc), fokus
-        // diminta lagi frame berikutnya.
-        if self.inline_text.is_some()
-            && ctx.input(|input| !input.modifiers.ctrl && input.key_pressed(egui::Key::Enter))
-            && let Some(edit) = &mut self.inline_text
-        {
-            edit.policy.request_focus_again();
-        }
+        // Enter polos di TextEdit multiline = baris baru; fokus
+        // dan kursor tidak disentuh (meminta fokus lagi akan
+        // menggeser kursor ke ujung teks). Sesi hanya selesai
+        // lewat Ctrl+Enter/Esc di atas atau klik luar.
         // RC8 2.1 + RC9 1.1: selama mengetik inline, SEMUA
         // shortcut editor lain diblokir (huruf alat V/C/A/T...,
         // Ctrl+S/Z/Y/C, Delete). Ketikan adalah teks, bukan alat.
@@ -2981,7 +3067,22 @@ impl ImageEditorApp {
         // Preview worker sudah memuat blur/pixelate asli; kotak
         // placeholder hanya digambar selama worker belum selesai.
         let censor_ready = self.censor_revision == Some(self.document.revision());
+        // Sesi inline aktif: objek teks yang sedang diedit TIDAK
+        // digambar di kanvas. Draft-nya sudah tampil di TextEdit
+        // overlay; menggambar preview objek juga (font/posisi
+        // sedikit berbeda) membuat teks tampil dobel dan
+        // menyembul keluar kotak (screenshot CI 51904046555).
+        let editing_text_id = if self.inline_text.is_some() {
+            self.document
+                .selected_object()
+                .and_then(|object| matches!(object.shape, Shape::Text { .. }).then_some(object.id))
+        } else {
+            None
+        };
         for object in self.document.objects() {
+            if Some(object.id) == editing_text_id {
+                continue;
+            }
             if censor_ready
                 && matches!(
                     object.shape,
@@ -3021,7 +3122,13 @@ impl ImageEditorApp {
             );
         }
         // Selection border (also the visible box around a placed text).
-        if let Some(object) = self.document.selected_object() {
+        // Selama edit inline bingkai TextEdit adalah kotaknya;
+        // bingkai seleksi lama (bounds perkiraan glyph blok)
+        // tidak digambar agar tidak ada kotak kedua yang
+        // ukurannya tidak mengikuti teks.
+        if editing_text_id.is_none()
+            && let Some(object) = self.document.selected_object()
+        {
             let bounds = object.bounds();
             let min = view.doc_to_screen(Point::new(bounds.x, bounds.y));
             let max = view.doc_to_screen(Point::new(bounds.right(), bounds.bottom()));

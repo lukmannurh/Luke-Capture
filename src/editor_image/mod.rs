@@ -2434,8 +2434,10 @@ impl InlineTextPolicy {
         !self.focus_settled
     }
 
-    /// Minta fokus lagi sampai settled lagi (mis. Enter polos di
-    /// TextEdit singleline menyerahkan fokus; sesi tetap lanjut).
+    /// Minta fokus lagi sampai settled lagi bila fokus terbukti
+    /// lepas di tengah sesi; sesi tetap lanjut. (Enter polos
+    /// tidak lagi memakai ini: TextEdit multiline menjadikannya
+    /// baris baru tanpa melepas fokus.)
     pub fn request_focus_again(&mut self) {
         self.focus_settled = false;
     }
@@ -2497,6 +2499,99 @@ impl Default for InlineTextPolicy {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Ukuran kotak edit teks inline (RC9, perbaikan visual):
+/// kotak mengikuti isi teks, bukan perkiraan jumlah karakter.
+///
+/// Akar masalah screenshot CI run 51904046555 ("inlineinline",
+/// "o inline" + "ne" di luar kotak): lebar lama dihitung dari
+/// `jumlah_karakter * font * 0.62` lalu di-clamp 160..=520 dan
+/// font overlay di-clamp maks 56, sedangkan preview objek di
+/// kanvas memakai font sebenarnya (66 px pada zoom 237%) dan
+/// tetap digambar di belakang TextEdit. Dua render teks yang
+/// sama dengan ukuran berbeda = teks dobel yang menyembul di
+/// kanan kotak, dan TextEdit singleline menggeser isinya
+/// (scroll) alih-alih membesar. Kotak juga tidak pernah tumbuh
+/// dari 160 px awal: `desired_width` TextEdit terpotong
+/// `available_width` Area, yang max_rect-nya adalah ukuran
+/// frame sebelumnya, jadi lebar yang diminta (312 px untuk
+/// "inline") tidak pernah tercapai. Perbaikannya di UI: selama sesi
+/// inline objek teks terpilih TIDAK digambar di kanvas (draft
+/// hanya tampil sekali, di TextEdit), lebar diukur dari galley
+/// font asli per baris, `min_size` TextEdit menimpa batas
+/// Area lama, dan TextEdit multiline membungkus (wrap) +
+/// tumbuh ke bawah bila teks melewati lebar kanvas.
+///
+/// Fungsi murni di bawah menerima lebar tiap baris hasil ukur
+/// font asli (atau lebar placeholder bila draft kosong) dan
+/// menentukan lebar kotak; tinggi mengikuti jumlah baris hasil
+/// wrap yang diukur UI pada `inner_width`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct InlineTextBoxLayout {
+    /// Lebar total kotak termasuk margin dalam.
+    pub width: f32,
+    /// Lebar area teks di dalam kotak (batas wrap).
+    pub inner_width: f32,
+    /// Baris minimum: jumlah baris draft (placeholder = 1).
+    pub min_rows: usize,
+}
+
+impl InlineTextBoxLayout {
+    /// Lebar minimum wajar: placeholder + kursor muat, kotak
+    /// tidak menyusut jadi garis saat draft kosong.
+    pub const MIN_WIDTH: f32 = 160.0;
+    /// Margin dalam kiri+kanan TextEdit (8 + 8).
+    pub const PAD_X: f32 = 16.0;
+    /// Margin dalam atas+bawah TextEdit (5 + 5).
+    pub const PAD_Y: f32 = 10.0;
+}
+
+/// Lebar kotak mengikuti baris terpanjang hasil ukur font asli
+/// (+ ruang kursor/spasi ekor), minimum [`InlineTextBoxLayout::MIN_WIDTH`],
+/// dan tidak pernah melebihi lebar kanvas yang tersedia: teks
+/// yang lebih panjang membungkus ke baris berikut (kotak tumbuh
+/// ke bawah), bukan terpotong atau bergeser keluar kotak.
+pub fn inline_text_box_layout(
+    line_widths: &[f32],
+    font_size: f32,
+    available_width: f32,
+) -> InlineTextBoxLayout {
+    let content = line_widths.iter().copied().fold(0.0f32, f32::max);
+    // Ruang kursor di ujung teks + spasi ekor yang lebarnya
+    // tidak selalu ikut terukur galley.
+    let cursor_room = (font_size * 0.4).clamp(6.0, 32.0);
+    let desired =
+        (content + InlineTextBoxLayout::PAD_X + cursor_room).max(InlineTextBoxLayout::MIN_WIDTH);
+    // Kanvas lebih sempit dari minimum: kotak menyusut sampai
+    // selebar kanvas (tetap di dalam), teks membungkus.
+    let width = desired.min(available_width.max(24.0));
+    InlineTextBoxLayout {
+        width,
+        inner_width: (width - InlineTextBoxLayout::PAD_X).max(1.0),
+        min_rows: line_widths.len().max(1),
+    }
+}
+
+/// Tinggi kotak untuk `rows` baris hasil wrap pada tinggi baris
+/// font asli, termasuk margin dalam atas+bawah.
+pub fn inline_text_box_height(rows: usize, line_height: f32) -> f32 {
+    rows.max(1) as f32 * line_height.max(1.0) + InlineTextBoxLayout::PAD_Y
+}
+
+/// Titik kiri-atas kotak: tumbuh ke kanan/bawah dari posisi
+/// teks, digeser kiri/atas bila akan melewati tepi kanvas
+/// (inset 8 px), dan tidak pernah keluar dari tepi kiri/atas
+/// kanvas. Kotak yang lebih besar dari kanvas sendiri tetap
+/// mulai di inset kiri/atas (overflow tak terhindarkan).
+pub fn inline_text_box_origin(
+    pos: (f32, f32),
+    size: (f32, f32),
+    canvas: (f32, f32, f32, f32),
+) -> (f32, f32) {
+    let x = pos.0.min(canvas.2 - 8.0 - size.0).max(canvas.0 + 8.0);
+    let y = pos.1.min(canvas.3 - 8.0 - size.1).max(canvas.1 + 8.0);
+    (x, y)
 }
 
 #[cfg(test)]
@@ -3166,6 +3261,71 @@ mod tests {
         // Shortcut alat terblokir selama sesi aktif.
         assert!(InlineTextPolicy::editor_shortcut_blocked(true));
         assert!(!InlineTextPolicy::editor_shortcut_blocked(false));
+    }
+
+    #[test]
+    fn kotak_inline_membesar_mengikuti_teks_dan_tidak_memotong() {
+        // Draft kosong/placeholder pendek: lebar minimum wajar.
+        let kosong = inline_text_box_layout(&[90.0], 28.0, 1200.0);
+        assert_eq!(kosong.width, InlineTextBoxLayout::MIN_WIDTH);
+        assert_eq!(kosong.min_rows, 1);
+        assert_eq!(inline_text_box_layout(&[], 28.0, 1200.0).width, 160.0);
+
+        // Teks membesar: kotak ikut membesar, selalu lebih lebar
+        // dari isi terukur (margin + ruang kursor), tanpa cap
+        // 520 lama yang membuat teks menyembul keluar.
+        let pendek = inline_text_box_layout(&[200.0], 66.0, 1600.0);
+        let panjang = inline_text_box_layout(&[700.0], 66.0, 1600.0);
+        assert!(pendek.width > 200.0 + InlineTextBoxLayout::PAD_X);
+        assert!(panjang.width > pendek.width);
+        assert!(panjang.width > 700.0 + InlineTextBoxLayout::PAD_X);
+        assert!(panjang.inner_width > 700.0);
+
+        // Multi-baris: lebar dari baris terpanjang, baris
+        // minimum = jumlah baris, tinggi tumbuh per baris.
+        let multi = inline_text_box_layout(&[120.0, 340.0, 80.0], 28.0, 1200.0);
+        assert_eq!(multi.min_rows, 3);
+        assert!(multi.inner_width > 340.0);
+        assert!(inline_text_box_height(3, 34.0) > inline_text_box_height(1, 34.0));
+        assert_eq!(
+            inline_text_box_height(3, 34.0),
+            3.0 * 34.0 + InlineTextBoxLayout::PAD_Y
+        );
+        assert_eq!(
+            inline_text_box_height(0, 34.0),
+            inline_text_box_height(1, 34.0)
+        );
+
+        // Teks lebih lebar dari kanvas: kotak mentok selebar
+        // kanvas dan inner_width < isi, jadi UI membungkus teks
+        // ke bawah alih-alih memotong/menggesernya keluar.
+        let mentok = inline_text_box_layout(&[2000.0], 66.0, 800.0);
+        assert_eq!(mentok.width, 800.0);
+        assert!(mentok.inner_width < 2000.0);
+
+        // Kanvas lebih sempit dari lebar minimum: kotak
+        // menyusut selebar kanvas, tetap di dalam.
+        assert_eq!(inline_text_box_layout(&[90.0], 28.0, 100.0).width, 100.0);
+    }
+
+    #[test]
+    fn kotak_inline_tetap_di_dalam_kanvas() {
+        let canvas = (0.0, 0.0, 1000.0, 700.0);
+        // Muat: posisi teks tidak berubah (tumbuh kanan/bawah).
+        assert_eq!(
+            inline_text_box_origin((100.0, 100.0), (300.0, 80.0), canvas),
+            (100.0, 100.0)
+        );
+        // Dekat tepi kanan/bawah: digeser kiri/atas secukupnya.
+        assert_eq!(
+            inline_text_box_origin((900.0, 650.0), (300.0, 80.0), canvas),
+            (692.0, 612.0)
+        );
+        // Kotak lebih besar dari kanvas: mulai di inset kiri/atas.
+        assert_eq!(
+            inline_text_box_origin((500.0, 300.0), (1200.0, 900.0), canvas),
+            (8.0, 8.0)
+        );
     }
 
     #[test]
