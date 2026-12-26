@@ -609,7 +609,14 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $version = '${{ steps.version.outputs.tag }}'
-          $numeric = if ($version -match '^(\d+\.\d+\.\d+)(?:-rc\.?(\d+))?$') {
+          # MSI hanya membandingkan 3 field pertama ProductVersion:
+          # 2.0.0.8 -> 2.0.0.9 dianggap sama, MajorUpgrade tidak
+          # jalan dan entri ARP dobel (bukti CI rc9). RC dipetakan
+          # ke field ketiga: 2.0.0-rc9 -> MSI 2.0.9.0.
+          $numeric = if ($version -match '^(\d+)\.(\d+)\.(\d+)(?:-rc\.?(\d+))?$') {
+            if ($Matches[4]) { "$($Matches[1]).$($Matches[2]).$($Matches[4]).0" } else { "$($Matches[1]).$($Matches[2]).$($Matches[3]).0" }
+          } else { throw "Versi tidak dikenali: $version" }
+          $exeNumeric = if ($version -match '^(\d+\.\d+\.\d+)(?:-rc\.?(\d+))?$') {
             if ($Matches[2]) { "$($Matches[1]).$($Matches[2])" } else { "$($Matches[1]).0" }
           } else { throw "Versi tidak dikenali: $version" }
           $wix = (Get-Command wix -ErrorAction SilentlyContinue).Source
@@ -646,7 +653,7 @@ jobs:
           $process = Start-Process msiexec.exe -ArgumentList '/i',"`"$((Resolve-Path $msi).Path)`"",'/qn','/norestart',"INSTALLFOLDER=`"$msiDir`"" -Wait -PassThru
           if ($process.ExitCode -ne 0) { throw "MSI upgrade RC8 -> $version gagal: $($process.ExitCode)" }
           $newVersion = (Get-Item (Join-Path $msiDir 'LukeCapture.exe')).VersionInfo.FileVersion
-          if ($newVersion -ne $numeric) { throw "Setelah upgrade MSI versi '$newVersion' != '$numeric'" }
+          if ($newVersion -ne $exeNumeric) { throw "Setelah upgrade MSI versi exe '$newVersion' != '$exeNumeric'" }
           if (-not (Test-Path (Join-Path $msiDir 'hasil-pengguna.txt'))) { throw 'File hasil pengguna hilang setelah upgrade MSI' }
           $arpRoots = @(
             'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall',
