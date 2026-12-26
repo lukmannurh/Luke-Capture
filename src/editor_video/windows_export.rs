@@ -1,0 +1,776 @@
+//! Export MP4/GIF native RC9 tanpa FFmpeg.
+//!
+//! MP4: `IMFSourceReader` (decode NV12 + PCM 48 kHz stereo)
+//! -> trim/split (seek per segmen dipertahankan) -> crop NV12
+//! -> volume/mute -> time-stretch audio pitch-preserving ->
+//! `Mp4Writer` yang sama dengan rekaman (H.264 Main, fallback
+//! hardware->software, finalize + validasi Source Reader).
+//! Kecepatan video diterapkan lewat pemetaan timestamp output;
+//! writer mengkanonikkan ke slot fps (duplikat dibuang, celah
+//! diisi frame terakhir), jadi durasi hasil tepat 1/kecepatan.
+//!
+//! GIF: encoder Rust bawaan (`super::gif`), frame diambil dari
+//! Source Reader preview pada 10 fps, lebar maks 480 px,
+//! streaming satu frame (hemat RAM).
+
+use super::gif::{GifFrame, GifWriter};
+use super::{VideoEdit, crop_nv12, normalize_nv12};
+use crate::app::windows::tr;
+use crate::audio::{StereoTimeStretch, canonical_audio_timestamp_hns, soft_limit};
+use crate::encode::format_hresult;
+use crate::encode::windows::Mp4Writer;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+use windows::Win32::Media::MediaFoundation::*;
+use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
+use windows::Win32::System::Variant::VT_I8;
+use windows::core::{GUID, PCWSTR};
+
+#[derive(Debug, Clone)]
+pub struct NativeExportReport {
+    pub output: PathBuf,
+    pub duration: Duration,
+    pub width: u32,
+    pub height: u32,
+    pub has_audio: bool,
+    pub frames_written: u64,
+}
+
+fn mf_error(stage: &str, error: windows::core::Error) -> String {
+    format!(
+        "{stage}: {error} (HRESULT {})",
+        format_hresult(error.code().0)
+    )
+}
+
+fn open_reader(path: &Path) -> Result<IMFSourceReader, String> {
+    // SAFETY: antarmuka MF dimiliki lokal; path UTF-16 hidup
+    // selama pemanggilan.
+    unsafe {
+        MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET).map_err(|error| {
+            mf_error(
+                tr(
+                    "Media Foundation gagal dimulai",
+                    "Media Foundation failed to start",
+                ),
+                error,
+            )
+        })?;
+        let mut attributes = None;
+        MFCreateAttributes(&mut attributes, 2).map_err(|error| {
+            mf_error(
+                tr(
+                    "Atribut Source Reader gagal dibuat",
+                    "Failed to create Source Reader attributes",
+                ),
+                error,
+            )
+        })?;
+        let attributes = attributes.ok_or_else(|| {
+            tr(
+                "Atribut Source Reader kosong dari Media Foundation",
+                "Media Foundation returned empty Source Reader attributes",
+            )
+            .to_string()
+        })?;
+        attributes
+            .SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1)
+            .map_err(|error| {
+                mf_error(
+                    tr(
+                        "Video processing Source Reader gagal diaktifkan",
+                        "Failed to enable Source Reader video processing",
+                    ),
+                    error,
+                )
+            })?;
+        let _ = attributes.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 0);
+        let wide: Vec<u16> = path.to_string_lossy().encode_utf16().chain([0]).collect();
+        MFCreateSourceReaderFromURL(PCWSTR(wide.as_ptr()), &attributes).map_err(|error| {
+            format!(
+                "{}: {}\n{}",
+                tr("Video tidak dapat dibuka", "Could not open video"),
+                path.display(),
+                mf_error(
+                    tr(
+                        "Source Reader gagal dibuat",
+                        "Failed to create Source Reader"
+                    ),
+                    error,
+                )
+            )
+        })
+    }
+}
+
+struct StreamLayout {
+    video_index: u32,
+    audio_index: Option<u32>,
+    width: u32,
+    height: u32,
+    fps: u32,
+}
+
+fn probe_streams(reader: &IMFSourceReader, path: &Path) -> Result<StreamLayout, String> {
+    // SAFETY: reader dimiliki pemanggil; media type dibaca saja.
+    unsafe {
+        let mut video: Option<(u32, u32, u32, u32)> = None;
+        let mut audio_index: Option<u32> = None;
+        for index in 0..64u32 {
+            let Ok(media) = reader.GetNativeMediaType(index, 0) else {
+                break;
+            };
+            let Ok(major) = media.GetGUID(&MF_MT_MAJOR_TYPE) else {
+                continue;
+            };
+            if major == MFMediaType_Video && video.is_none() {
+                let size = media.GetUINT64(&MF_MT_FRAME_SIZE).map_err(|error| {
+                    mf_error(
+                        tr(
+                            "Ukuran frame video tidak terbaca",
+                            "Could not read video frame size",
+                        ),
+                        error,
+                    )
+                })?;
+                let frame_rate = media.GetUINT64(&MF_MT_FRAME_RATE).unwrap_or(0);
+                let (num, den) = ((frame_rate >> 32) as u32, frame_rate as u32);
+                let fps = if den > 0 && num > 0 {
+                    ((num as f64 / den as f64).round() as u32).clamp(1, 60)
+                } else {
+                    30
+                };
+                video = Some((index, (size >> 32) as u32, size as u32, fps));
+            } else if major == MFMediaType_Audio && audio_index.is_none() {
+                audio_index = Some(index);
+            }
+        }
+        let Some((video_index, width, height, fps)) = video else {
+            return Err(format!(
+                "{}: {}",
+                tr("Stream video tidak ditemukan", "Video stream not found"),
+                path.display()
+            ));
+        };
+        Ok(StreamLayout {
+            video_index,
+            audio_index,
+            width,
+            height,
+            fps,
+        })
+    }
+}
+
+fn set_video_type_nv12(
+    reader: &IMFSourceReader,
+    index: u32,
+    width: u32,
+    height: u32,
+) -> Result<i32, String> {
+    // SAFETY: reader dimiliki pemanggil.
+    unsafe {
+        let media = MFCreateMediaType().map_err(|error| {
+            mf_error(
+                tr(
+                    "Media type video gagal dibuat",
+                    "Failed to create video media type",
+                ),
+                error,
+            )
+        })?;
+        let _ = media.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video);
+        let _ = media.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12);
+        let _ = media.SetUINT64(&MF_MT_FRAME_SIZE, ((width as u64) << 32) | height as u64);
+        reader
+            .SetCurrentMediaType(index, None, &media)
+            .map_err(|error| {
+                mf_error(
+                    tr(
+                        "Decoder NV12 untuk export ditolak",
+                        "NV12 decoder for export was rejected",
+                    ),
+                    error,
+                )
+            })?;
+        // S038: stride bertanda; negatif = bottom-up.
+        let stride = reader
+            .GetCurrentMediaType(index)
+            .ok()
+            .and_then(|current| current.GetUINT32(&MF_MT_DEFAULT_STRIDE).ok())
+            .map(|value| value as i32)
+            .filter(|value| *value != 0)
+            .unwrap_or(width as i32);
+        Ok(stride)
+    }
+}
+
+fn set_audio_type_pcm(reader: &IMFSourceReader, index: u32) -> Result<(), String> {
+    // SAFETY: reader dimiliki pemanggil.
+    unsafe {
+        let media = MFCreateMediaType().map_err(|error| {
+            mf_error(
+                tr(
+                    "Media type audio gagal dibuat",
+                    "Failed to create audio media type",
+                ),
+                error,
+            )
+        })?;
+        let _ = media.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio);
+        let _ = media.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_PCM);
+        let _ = media.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, 2);
+        let _ = media.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, 48_000);
+        let _ = media.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
+        let _ = media.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, 4);
+        let _ = media.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 48_000 * 4);
+        reader
+            .SetCurrentMediaType(index, None, &media)
+            .map_err(|error| {
+                mf_error(
+                    tr(
+                        "Konverter audio PCM untuk export ditolak",
+                        "PCM audio converter for export was rejected",
+                    ),
+                    error,
+                )
+            })
+    }
+}
+
+fn seek_reader(reader: &IMFSourceReader, position: Duration) -> Result<(), String> {
+    // SAFETY: reader dimiliki pemanggil.
+    unsafe {
+        let mut variant = PROPVARIANT::default();
+        (*variant.Anonymous.Anonymous).vt = VT_I8;
+        (*variant.Anonymous.Anonymous).Anonymous.hVal = (position.as_nanos() / 100) as i64;
+        reader
+            .SetCurrentPosition(&GUID::zeroed(), &variant)
+            .map_err(|error| mf_error(tr("Seek video gagal", "Video seek failed"), error))
+    }
+}
+
+fn sample_bytes(sample: &IMFSample) -> Result<Vec<u8>, String> {
+    // SAFETY: buffer dikunci, disalin penuh, lalu dibuka.
+    unsafe {
+        let buffer = sample.ConvertToContiguousBuffer().map_err(|error| {
+            mf_error(
+                tr("Buffer frame gagal dibuat", "Failed to create frame buffer"),
+                error,
+            )
+        })?;
+        let mut pointer = std::ptr::null_mut();
+        let mut max_length = 0;
+        let mut current_length = 0;
+        buffer
+            .Lock(
+                &mut pointer,
+                Some(&mut max_length),
+                Some(&mut current_length),
+            )
+            .map_err(|error| {
+                mf_error(
+                    tr("Buffer frame gagal dikunci", "Failed to lock frame buffer"),
+                    error,
+                )
+            })?;
+        if pointer.is_null() {
+            let _ = buffer.Unlock();
+            return Err(tr(
+                "Buffer frame kosong dari Media Foundation",
+                "Media Foundation returned an empty frame buffer",
+            )
+            .to_string());
+        }
+        let bytes = std::slice::from_raw_parts(pointer, current_length as usize).to_vec();
+        let _ = buffer.Unlock();
+        Ok(bytes)
+    }
+}
+
+/// Export MP4 native. `progress` menerima 0.0..=1.0; `cancel`
+/// diperiksa per sample. Hasil ditulis ke berkas `.partial`
+/// lalu di-rename sesudah finalize+validasi sukses, jadi output
+/// lama tidak rusak bila export dibatalkan/gagal di tengah.
+pub fn export_mp4_native(
+    source: &Path,
+    output: &Path,
+    edit: &VideoEdit,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(f32),
+) -> Result<NativeExportReport, String> {
+    edit.validate().map_err(|error| error.to_string())?;
+    let reader = open_reader(source)?;
+    let layout = probe_streams(&reader, source)?;
+    if layout.width != edit.source_width || layout.height != edit.source_height {
+        crate::logging::log(&format!(
+            "export native: dimensi sumber {}x{} berbeda dari edit {}x{}, memakai dimensi sumber",
+            layout.width, layout.height, edit.source_width, edit.source_height
+        ));
+    }
+    // SAFETY: reader dimiliki fungsi ini.
+    unsafe {
+        let _ = reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false);
+        reader
+            .SetStreamSelection(layout.video_index, true)
+            .map_err(|error| {
+                mf_error(
+                    tr(
+                        "Stream video tidak dapat dipilih",
+                        "Video stream could not be selected",
+                    ),
+                    error,
+                )
+            })?;
+    }
+    let stride = set_video_type_nv12(&reader, layout.video_index, layout.width, layout.height)?;
+    let want_audio = layout.audio_index.is_some() && !edit.muted && edit.volume > 0.0;
+    if want_audio && let Some(audio_index) = layout.audio_index {
+        // SAFETY: reader dimiliki fungsi ini.
+        unsafe {
+            let _ = reader.SetStreamSelection(audio_index, true);
+        }
+        set_audio_type_pcm(&reader, audio_index)?;
+    }
+
+    let crop = edit.encoder_crop();
+    let (out_width, out_height) = match crop {
+        Some(rect) => (rect.width & !1, rect.height & !1),
+        None => (layout.width & !1, layout.height & !1),
+    };
+    let output_fps = if layout.fps <= 24 { 24 } else { 30 };
+    let partial = partial_path(output);
+    let _ = std::fs::remove_file(&partial);
+    let writer = Mp4Writer::new(
+        &partial,
+        out_width,
+        out_height,
+        output_fps,
+        0, // estimasi anti-burik dari dimensi
+        want_audio.then_some(128_000),
+    )?;
+
+    let result = export_segments(
+        &reader, &layout, stride, &writer, edit, crop, want_audio, cancel, progress,
+    );
+    let frames_written = match result {
+        Ok(frames) => frames,
+        Err(error) => {
+            drop(writer);
+            let _ = std::fs::remove_file(&partial);
+            return Err(error);
+        }
+    };
+    let report = match writer.finalize_validated() {
+        Ok(report) => report,
+        Err(error) => {
+            let _ = std::fs::remove_file(&partial);
+            return Err(error.to_string());
+        }
+    };
+    // Rename hasil tervalidasi ke tujuan akhir (timpa bila ada).
+    if output.exists() {
+        let _ = std::fs::remove_file(output);
+    }
+    std::fs::rename(&partial, output).map_err(|error| {
+        format!(
+            "{} {}: {error}",
+            tr(
+                "Hasil export gagal dipindah ke",
+                "Export result could not be moved to"
+            ),
+            output.display()
+        )
+    })?;
+    progress(1.0);
+    Ok(NativeExportReport {
+        output: output.to_path_buf(),
+        duration: Duration::from_nanos((report.validation.duration_hns.max(0) as u64) * 100),
+        width: report.validation.video_width,
+        height: report.validation.video_height,
+        has_audio: report.validation.has_audio,
+        frames_written,
+    })
+}
+
+fn partial_path(output: &Path) -> PathBuf {
+    let mut name = output
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    name.push_str(".partial.mp4");
+    output.with_file_name(name)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn export_segments(
+    reader: &IMFSourceReader,
+    layout: &StreamLayout,
+    stride: i32,
+    writer: &Mp4Writer,
+    edit: &VideoEdit,
+    crop: Option<crate::geometry::Rect>,
+    want_audio: bool,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(f32),
+) -> Result<u64, String> {
+    let speed = edit.speed.factor();
+    let segments = edit.kept_segments();
+    let kept_total_hns = (edit.kept_source_duration().as_nanos() / 100) as i64;
+    let mut kept_before_hns: i64 = 0;
+    let mut frames_written: u64 = 0;
+    let mut stretch = StereoTimeStretch::new(speed);
+    let mut audio_out_frames: u64 = 0;
+    let volume = edit.effective_volume();
+
+    let write_stretched = |writer: &Mp4Writer,
+                           stretch: &mut StereoTimeStretch,
+                           audio_out_frames: &mut u64|
+     -> Result<(), String> {
+        let samples = stretch.take_output();
+        if samples.is_empty() {
+            return Ok(());
+        }
+        let frames = samples.len() / 2;
+        let mut pcm = Vec::with_capacity(samples.len() * 2);
+        for sample in &samples {
+            let value = (crate::audio::clamp_sample(*sample) * 32_767.0).round() as i16;
+            pcm.extend_from_slice(&value.to_le_bytes());
+        }
+        writer.write_audio_pcm16(&pcm, canonical_audio_timestamp_hns(*audio_out_frames))?;
+        *audio_out_frames += frames as u64;
+        Ok(())
+    };
+
+    for segment in &segments {
+        seek_reader(reader, segment.start)?;
+        let segment_start_hns = (segment.start.as_nanos() / 100) as i64;
+        let segment_end_hns = (segment.end.as_nanos() / 100) as i64;
+        let mut video_done = false;
+        let mut audio_done = !want_audio;
+        let mut audio_in_frames_segment: u64 = 0;
+        let mut empty_reads: u32 = 0;
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(tr("Export dibatalkan", "Export cancelled").to_string());
+            }
+            if video_done && audio_done {
+                break;
+            }
+            let mut stream_index = 0u32;
+            let mut flags = 0u32;
+            let mut timestamp: i64 = 0;
+            let mut sample: Option<IMFSample> = None;
+            // SAFETY: reader dimiliki pemanggil.
+            let read_result = unsafe {
+                reader.ReadSample(
+                    MF_SOURCE_READER_ANY_STREAM.0 as u32,
+                    0,
+                    Some(&mut stream_index),
+                    Some(&mut flags),
+                    Some(&mut timestamp),
+                    Some(&mut sample),
+                )
+            };
+            read_result.map_err(|error| {
+                mf_error(
+                    tr("Frame export gagal dibaca", "Failed to read export frame"),
+                    error,
+                )
+            })?;
+            if flags & MF_SOURCE_READERF_ERROR.0 as u32 != 0 {
+                return Err(tr(
+                    "Source Reader melaporkan error saat export",
+                    "Source Reader reported an error during export",
+                )
+                .to_string());
+            }
+            let Some(sample) = sample else {
+                if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
+                    break;
+                }
+                empty_reads += 1;
+                if empty_reads > 10_000 {
+                    break;
+                }
+                continue;
+            };
+            empty_reads = 0;
+            if stream_index == layout.video_index {
+                if timestamp >= segment_end_hns {
+                    video_done = true;
+                    continue;
+                }
+                // Frame sebelum titik seek (keyframe) yang terlalu
+                // jauh dibuang; yang dekat dijepit ke awal segmen.
+                if timestamp < segment_start_hns - 5_000_000 {
+                    continue;
+                }
+                let clamped = timestamp.max(segment_start_hns);
+                let bytes = sample_bytes(&sample)?;
+                let tight = normalize_nv12(&bytes, layout.width, layout.height, stride)
+                    .ok_or_else(|| {
+                        tr(
+                            "Frame NV12 export tidak valid (stride/buffer)",
+                            "Invalid NV12 export frame (stride/buffer)",
+                        )
+                        .to_string()
+                    })?;
+                let frame = match crop {
+                    Some(rect) => {
+                        crop_nv12(&tight, layout.width, layout.height, rect).ok_or_else(|| {
+                            tr(
+                                "Crop export di luar frame",
+                                "Export crop is outside the frame",
+                            )
+                            .to_string()
+                        })?
+                    }
+                    None => tight,
+                };
+                let output_hns =
+                    ((kept_before_hns + (clamped - segment_start_hns)) as f64 / speed) as i64;
+                writer.write_video_nv12(&frame, output_hns)?;
+                frames_written += 1;
+                if kept_total_hns > 0 {
+                    let done = kept_before_hns + (clamped - segment_start_hns);
+                    progress((done as f32 / kept_total_hns as f32).clamp(0.0, 1.0));
+                }
+            } else if Some(stream_index) == layout.audio_index && want_audio {
+                // Durasi sample dari panjang buffer PCM16 stereo.
+                let bytes = sample_bytes(&sample)?;
+                let total_frames = bytes.len() / 4;
+                let sample_end_hns = timestamp + (total_frames as i64 * 10_000_000 / 48_000);
+                if timestamp >= segment_end_hns {
+                    audio_done = true;
+                    continue;
+                }
+                // Potong bagian sebelum awal / sesudah akhir segmen.
+                let skip_frames = if timestamp < segment_start_hns {
+                    ((segment_start_hns - timestamp) * 48_000 / 10_000_000) as usize
+                } else {
+                    0
+                };
+                let keep_frames = if sample_end_hns > segment_end_hns {
+                    let excess =
+                        ((sample_end_hns - segment_end_hns) * 48_000 / 10_000_000) as usize;
+                    total_frames.saturating_sub(excess)
+                } else {
+                    total_frames
+                };
+                if keep_frames > skip_frames {
+                    let mut samples = Vec::with_capacity((keep_frames - skip_frames) * 2);
+                    for frame in skip_frames..keep_frames {
+                        for channel in 0..2 {
+                            let offset = frame * 4 + channel * 2;
+                            let value = i16::from_le_bytes([bytes[offset], bytes[offset + 1]])
+                                as f32
+                                / 32_768.0;
+                            samples.push(soft_limit(value * volume));
+                        }
+                    }
+                    audio_in_frames_segment += (keep_frames - skip_frames) as u64;
+                    stretch.push(&samples);
+                    write_stretched(writer, &mut stretch, &mut audio_out_frames)?;
+                }
+                if sample_end_hns >= segment_end_hns {
+                    audio_done = true;
+                }
+            }
+        }
+        // Audio segmen yang kurang (device sunyi/berlubang) diisi
+        // silence agar durasi audio = durasi segmen persis.
+        if want_audio {
+            let expected_frames =
+                ((segment_end_hns - segment_start_hns) as u64 * 48_000) / 10_000_000;
+            if audio_in_frames_segment < expected_frames {
+                let missing = (expected_frames - audio_in_frames_segment) as usize;
+                stretch.push(&vec![0.0f32; missing * 2]);
+                write_stretched(writer, &mut stretch, &mut audio_out_frames)?;
+            }
+        }
+        kept_before_hns += segment_end_hns - segment_start_hns;
+    }
+    if want_audio {
+        stretch.finish();
+        write_stretched(writer, &mut stretch, &mut audio_out_frames)?;
+    }
+    if frames_written == 0 {
+        return Err(tr(
+            "Tidak ada frame video yang berhasil di-export",
+            "No video frames could be exported",
+        )
+        .to_string());
+    }
+    Ok(frames_written)
+}
+
+/// Export GIF native: 10 fps, lebar maks 480 px, maks 600 frame
+/// (60 detik output). Mengembalikan jumlah frame + terpotong?
+pub fn export_gif_native(
+    source: &Path,
+    output: &Path,
+    edit: &VideoEdit,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(f32),
+) -> Result<(u32, bool), String> {
+    edit.validate().map_err(|error| error.to_string())?;
+    let reader = super::windows_reader::SourceReader::open(source)?;
+    let output_duration = edit.output_duration();
+    let total_frames = ((output_duration.as_secs_f64() * 10.0).ceil() as u32).max(1);
+    let capped_frames = total_frames.min(600);
+    let partial = partial_path(output);
+    let file = std::fs::File::create(&partial).map_err(|error| {
+        format!(
+            "{} {}: {error}",
+            tr("File GIF gagal dibuat", "Could not create GIF file"),
+            partial.display()
+        )
+    })?;
+    let mut writer: Option<GifWriter<std::io::BufWriter<std::fs::File>>> = None;
+    let mut canvas: Option<(u32, u32)> = None;
+    let result = (|| -> Result<u32, String> {
+        let mut written = 0u32;
+        for index in 0..capped_frames {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(tr("Export dibatalkan", "Export cancelled").to_string());
+            }
+            let output_time = Duration::from_millis(index as u64 * 100);
+            let Some(source_time) = edit.output_to_source(output_time) else {
+                break;
+            };
+            let frame = reader.frame_at(source_time)?;
+            let frame = match edit.encoder_crop() {
+                Some(rect) => frame.crop(rect).map_err(|error| error.to_string())?,
+                None => frame,
+            };
+            let frame = frame.downscale_max_width(480);
+            let (width, height) = (frame.width, frame.height);
+            if writer.is_none() {
+                canvas = Some((width, height));
+                writer = Some(
+                    GifWriter::new(
+                        std::io::BufWriter::new(
+                            file.try_clone().map_err(|error| error.to_string())?,
+                        ),
+                        width,
+                        height,
+                    )
+                    .map_err(|error| error.to_string())?,
+                );
+            }
+            let Some((canvas_width, canvas_height)) = canvas else {
+                break;
+            };
+            let frame = if (width, height) != (canvas_width, canvas_height) {
+                frame
+                    .resize_nearest(canvas_width, canvas_height)
+                    .map_err(|error| error.to_string())?
+            } else {
+                frame
+            };
+            if let Some(gif) = writer.as_mut() {
+                gif.write_frame(GifFrame {
+                    width: canvas_width,
+                    height: canvas_height,
+                    rgba: &frame.rgba,
+                    delay_cs: 10,
+                })
+                .map_err(|error| error.to_string())?;
+            }
+            written += 1;
+            progress(written as f32 / capped_frames as f32);
+        }
+        Ok(written)
+    })();
+    let written = match result {
+        Ok(written) if written > 0 => written,
+        Ok(_) => {
+            let _ = std::fs::remove_file(&partial);
+            return Err(tr(
+                "Tidak ada frame GIF yang berhasil dibuat",
+                "No GIF frames could be created",
+            )
+            .to_string());
+        }
+        Err(error) => {
+            drop(writer);
+            let _ = std::fs::remove_file(&partial);
+            return Err(error);
+        }
+    };
+    if let Some(gif) = writer {
+        gif.finish().map_err(|error| error.to_string())?;
+    }
+    drop(file);
+    if output.exists() {
+        let _ = std::fs::remove_file(output);
+    }
+    std::fs::rename(&partial, output).map_err(|error| {
+        format!(
+            "{} {}: {error}",
+            tr(
+                "Hasil export gagal dipindah ke",
+                "Export result could not be moved to"
+            ),
+            output.display()
+        )
+    })?;
+    Ok((written, total_frames > capped_frames))
+}
+
+/// Uji CI export native: buat MP4 sintetis 640x360 3 detik
+/// (video+audio, jalur encode-test yang sama), lalu export
+/// trim 0,5-2,5 dtk + potong tengah 1,2-1,5 + crop 480x270 +
+/// volume 50% + kecepatan 1,5x. Durasi hasil ~1,13 dtk.
+/// CI memverifikasi berkas hasil dengan ffprobe.
+pub fn run_export_test(output: &Path) -> Result<NativeExportReport, String> {
+    let stem = output
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    let source = output.with_file_name(format!("{stem}.source.mp4"));
+    crate::encode::windows::run_encode_test(
+        &source,
+        crate::encode::EncodeTestScenario::VideoAudio,
+    )?;
+    let reader = super::windows_reader::SourceReader::open(&source)?;
+    let mut edit = VideoEdit::new(reader.info.duration, reader.info.width, reader.info.height)
+        .map_err(|error| error.to_string())?;
+    edit.set_trim(Duration::from_millis(500), Duration::from_millis(2_500))
+        .map_err(|error| error.to_string())?;
+    edit.add_cut(
+        super::TimeRange::new(Duration::from_millis(1_200), Duration::from_millis(1_500))
+            .map_err(|error| error.to_string())?,
+    )
+    .map_err(|error| error.to_string())?;
+    edit.set_crop(Some(crate::geometry::Rect::new(80, 40, 480, 270)))
+        .map_err(|error| error.to_string())?;
+    edit.set_volume(0.5).map_err(|error| error.to_string())?;
+    edit.speed = super::PlaybackSpeed::OneAndHalf;
+    let cancel = AtomicBool::new(false);
+    let report = export_mp4_native(&source, output, &edit, &cancel, &mut |_| {})?;
+    if report.width != 480 || report.height != 270 {
+        return Err(format!(
+            "export-test: dimensi hasil {}x{}, perlu 480x270 (crop)",
+            report.width, report.height
+        ));
+    }
+    if !report.has_audio {
+        return Err(tr(
+            "export-test: hasil tidak berisi audio",
+            "export-test: result has no audio",
+        )
+        .to_string());
+    }
+    let seconds = report.duration.as_secs_f64();
+    if !(0.85..=1.45).contains(&seconds) {
+        return Err(format!(
+            "export-test: durasi hasil {seconds:.2} detik, perlu sekitar 1,13 detik (trim+potong+1,5x)"
+        ));
+    }
+    Ok(report)
+}

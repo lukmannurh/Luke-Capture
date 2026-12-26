@@ -1,4 +1,4 @@
-use crate::editor_video::{RawFrameFormat, nv12_to_rgba, yuy2_to_rgba};
+use crate::editor_video::{RawFrameFormat, normalize_nv12, nv12_to_rgba, yuy2_to_rgba};
 use crate::encode::format_hresult;
 use crate::image_buffer::ImageBuffer;
 use std::path::{Path, PathBuf};
@@ -24,14 +24,16 @@ pub struct SourceReader {
     /// normal, NV12/YUY2 fallback bila konversi warna ditolak
     /// (0xC00D36B4 pada sebagian decoder LTSC, RC8 1.1).
     format: RawFrameFormat,
-    stride: usize,
+    /// Stride bertanda S038: negatif = bottom-up.
+    stride: i32,
 }
 
 /// Error buka video selalu memuat nama + path lengkap file dan
 /// HRESULT, tidak pernah hanya kode seperti `0xC00D36B8` (rc6 T8).
 fn open_error(path: &Path, stage: &str, error: windows::core::Error) -> String {
     format!(
-        "Video tidak dapat dibuka: {}\n{stage}: {error} (HRESULT {})",
+        "{}: {}\n{stage}: {error} (HRESULT {})",
+        crate::app::windows::tr("Video tidak dapat dibuka", "Could not open video"),
         path.display(),
         format_hresult(error.code().0)
     )
@@ -43,8 +45,16 @@ impl SourceReader {
         // yang baru dibuat/dimiliki fungsi ini; path UTF-16
         // null-terminated hidup selama pemanggilan.
         unsafe {
-            MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET)
-                .map_err(|error| open_error(path, "Media Foundation gagal dimulai", error))?;
+            MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET).map_err(|error| {
+                open_error(
+                    path,
+                    crate::app::windows::tr(
+                        "Media Foundation gagal dimulai",
+                        "Media Foundation failed to start",
+                    ),
+                    error,
+                )
+            })?;
             // RC8 1.1 (root cause thumbnail Review kosong +
             // 0xC00D36B4): Source Reader WAJIB dibuat dengan
             // MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING agar MF
@@ -55,12 +65,25 @@ impl SourceReader {
             // encode/windows.rs selalu menyetelnya; reader ini
             // sebelumnya tidak.
             let mut attributes = None;
-            MFCreateAttributes(&mut attributes, 2)
-                .map_err(|error| open_error(path, "Atribut Source Reader gagal dibuat", error))?;
+            MFCreateAttributes(&mut attributes, 2).map_err(|error| {
+                open_error(
+                    path,
+                    crate::app::windows::tr(
+                        "Atribut Source Reader gagal dibuat",
+                        "Failed to create Source Reader attributes",
+                    ),
+                    error,
+                )
+            })?;
             let attributes = attributes.ok_or_else(|| {
                 format!(
-                    "Video tidak dapat dibuka: {}\nAtribut Source Reader kosong dari Media Foundation",
-                    path.display()
+                    "{}: {}\n{}",
+                    crate::app::windows::tr("Video tidak dapat dibuka", "Could not open video"),
+                    path.display(),
+                    crate::app::windows::tr(
+                        "Atribut Source Reader kosong dari Media Foundation",
+                        "Media Foundation returned empty Source Reader attributes",
+                    )
                 )
             })?;
             attributes
@@ -68,7 +91,10 @@ impl SourceReader {
                 .map_err(|error| {
                     open_error(
                         path,
-                        "Video processing Source Reader gagal diaktifkan",
+                        crate::app::windows::tr(
+                            "Video processing Source Reader gagal diaktifkan",
+                            "Failed to enable Source Reader video processing",
+                        ),
                         error,
                     )
                 })?;
@@ -76,8 +102,18 @@ impl SourceReader {
             // iGPU lama/LTSC dan CI (sama seperti jalur validasi).
             let _ = attributes.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 0);
             let wide: Vec<u16> = path.to_string_lossy().encode_utf16().chain([0]).collect();
-            let reader = MFCreateSourceReaderFromURL(PCWSTR(wide.as_ptr()), &attributes)
-                .map_err(|error| open_error(path, "Source Reader gagal dibuat", error))?;
+            let reader = MFCreateSourceReaderFromURL(PCWSTR(wide.as_ptr()), &attributes).map_err(
+                |error| {
+                    open_error(
+                        path,
+                        crate::app::windows::tr(
+                            "Source Reader gagal dibuat",
+                            "Failed to create Source Reader",
+                        ),
+                        error,
+                    )
+                },
+            )?;
             if let Err(error) =
                 reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)
             {
@@ -89,13 +125,38 @@ impl SourceReader {
             }
             reader
                 .SetStreamSelection(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32, true)
-                .map_err(|error| open_error(path, "Stream video tidak ditemukan", error))?;
+                .map_err(|error| {
+                    open_error(
+                        path,
+                        crate::app::windows::tr(
+                            "Stream video tidak ditemukan",
+                            "Video stream not found",
+                        ),
+                        error,
+                    )
+                })?;
             let native = reader
                 .GetNativeMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32, 0)
-                .map_err(|error| open_error(path, "Media type video tidak terbaca", error))?;
-            let frame_size = native
-                .GetUINT64(&MF_MT_FRAME_SIZE)
-                .map_err(|error| open_error(path, "Ukuran frame video tidak terbaca", error))?;
+                .map_err(|error| {
+                    open_error(
+                        path,
+                        crate::app::windows::tr(
+                            "Media type video tidak terbaca",
+                            "Could not read video media type",
+                        ),
+                        error,
+                    )
+                })?;
+            let frame_size = native.GetUINT64(&MF_MT_FRAME_SIZE).map_err(|error| {
+                open_error(
+                    path,
+                    crate::app::windows::tr(
+                        "Ukuran frame video tidak terbaca",
+                        "Could not read video frame size",
+                    ),
+                    error,
+                )
+            })?;
             let width = (frame_size >> 32) as u32;
             let height = frame_size as u32;
             // Coba RGB32 dulu; bila decoder tetap menolak
@@ -106,7 +167,7 @@ impl SourceReader {
                 (RawFrameFormat::Nv12, MFVideoFormat_NV12),
                 (RawFrameFormat::Yuy2, MFVideoFormat_YUY2),
             ];
-            let mut chosen: Option<(RawFrameFormat, usize)> = None;
+            let mut chosen: Option<(RawFrameFormat, i32)> = None;
             let mut last_error: Option<windows::core::Error> = None;
             for (format, subtype) in candidates {
                 let output = match MFCreateMediaType() {
@@ -129,16 +190,19 @@ impl SourceReader {
                     &output,
                 ) {
                     Ok(()) => {
+                        // S038: MF_MT_DEFAULT_STRIDE bertanda;
+                        // negatif berarti bottom-up dan TIDAK
+                        // boleh dibaca sebagai usize raksasa.
                         let stride = reader
                             .GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32)
                             .ok()
                             .and_then(|media| media.GetUINT32(&MF_MT_DEFAULT_STRIDE).ok())
-                            .map(|value| value as usize)
-                            .filter(|value| *value > 0)
+                            .map(|value| value as i32)
+                            .filter(|value| *value != 0)
                             .unwrap_or(match format {
-                                RawFrameFormat::Rgb32 => width as usize * 4,
-                                RawFrameFormat::Nv12 => width as usize,
-                                RawFrameFormat::Yuy2 => width as usize * 2,
+                                RawFrameFormat::Rgb32 => width as i32 * 4,
+                                RawFrameFormat::Nv12 => width as i32,
+                                RawFrameFormat::Yuy2 => width as i32 * 2,
                             });
                         chosen = Some((format, stride));
                         break;
@@ -157,12 +221,20 @@ impl SourceReader {
                 return Err(match last_error {
                     Some(error) => open_error(
                         path,
-                        "Preview RGB32/NV12/YUY2 semuanya ditolak decoder",
+                        crate::app::windows::tr(
+                            "Preview RGB32/NV12/YUY2 semuanya ditolak decoder",
+                            "RGB32/NV12/YUY2 preview all rejected by the decoder",
+                        ),
                         error,
                     ),
                     None => format!(
-                        "Video tidak dapat dibuka: {}\nMedia type preview gagal dibuat",
-                        path.display()
+                        "{}: {}\n{}",
+                        crate::app::windows::tr("Video tidak dapat dibuka", "Could not open video"),
+                        path.display(),
+                        crate::app::windows::tr(
+                            "Media type preview gagal dibuat",
+                            "Failed to create preview media type",
+                        )
                     ),
                 });
             };
@@ -210,7 +282,13 @@ impl SourceReader {
             (*position.Anonymous.Anonymous).Anonymous.hVal = (time.as_nanos() / 100) as i64;
             self.reader
                 .SetCurrentPosition(&GUID::zeroed(), &position)
-                .map_err(|error| open_error(&self.path, "Seek video gagal", error))?;
+                .map_err(|error| {
+                    open_error(
+                        &self.path,
+                        crate::app::windows::tr("Seek video gagal", "Video seek failed"),
+                        error,
+                    )
+                })?;
             for _ in 0..120 {
                 let mut stream_index = 0;
                 let mut flags = 0;
@@ -225,13 +303,29 @@ impl SourceReader {
                         Some(&mut timestamp),
                         Some(&mut sample),
                     )
-                    .map_err(|error| open_error(&self.path, "Frame video gagal dibaca", error))?;
+                    .map_err(|error| {
+                        open_error(
+                            &self.path,
+                            crate::app::windows::tr(
+                                "Frame video gagal dibaca",
+                                "Failed to read video frame",
+                            ),
+                            error,
+                        )
+                    })?;
                 if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
                     break;
                 }
                 let Some(sample) = sample else { continue };
                 let buffer = sample.ConvertToContiguousBuffer().map_err(|error| {
-                    open_error(&self.path, "Buffer frame video gagal dibuat", error)
+                    open_error(
+                        &self.path,
+                        crate::app::windows::tr(
+                            "Buffer frame video gagal dibuat",
+                            "Failed to create video frame buffer",
+                        ),
+                        error,
+                    )
                 })?;
                 let mut pointer = std::ptr::null_mut();
                 let mut max_length = 0;
@@ -243,70 +337,134 @@ impl SourceReader {
                         Some(&mut current_length),
                     )
                     .map_err(|error| {
-                        open_error(&self.path, "Buffer frame video gagal dikunci", error)
+                        open_error(
+                            &self.path,
+                            crate::app::windows::tr(
+                                "Buffer frame video gagal dikunci",
+                                "Failed to lock video frame buffer",
+                            ),
+                            error,
+                        )
                     })?;
                 if pointer.is_null() {
                     let _ = buffer.Unlock();
                     return Err(format!(
-                        "Video tidak dapat dibuka: {}\nBuffer frame video kosong dari Media Foundation",
-                        self.path.display()
+                        "{}: {}\n{}",
+                        crate::app::windows::tr("Video tidak dapat dibuka", "Could not open video"),
+                        self.path.display(),
+                        crate::app::windows::tr(
+                            "Buffer frame video kosong dari Media Foundation",
+                            "Media Foundation returned an empty video frame buffer",
+                        )
                     ));
                 }
                 let bytes = std::slice::from_raw_parts(pointer, current_length as usize).to_vec();
                 let _ = buffer.Unlock();
                 let width = self.info.width;
                 let height = self.info.height;
+                // S038: semua format dinormalisasi dari stride
+                // bertanda (padding + bottom-up) sebelum konversi.
+                let pitch = self.stride.unsigned_abs() as usize;
+                let bottom_up = self.stride < 0;
                 let converted = match self.format {
                     RawFrameFormat::Rgb32 => {
-                        let expected = (width as usize)
-                            .checked_mul(height as usize)
-                            .and_then(|pixels| pixels.checked_mul(4));
-                        match expected {
-                            Some(expected) if bytes.len() >= expected => {
-                                ImageBuffer::from_bgra_top_down(width, height, &bytes[..expected])
-                                    .map_err(|error| error.to_string())
-                            }
-                            _ => Err(format!(
-                                "buffer RGB32 {} byte, perlu {}x{}x4",
+                        let row_bytes = width as usize * 4;
+                        if pitch < row_bytes || bytes.len() < pitch * height as usize {
+                            Err(format!(
+                                "{} {} {}, {} {}x{}x4",
+                                crate::app::windows::tr("buffer RGB32", "RGB32 buffer"),
                                 bytes.len(),
+                                crate::app::windows::tr("byte", "bytes"),
+                                crate::app::windows::tr("perlu", "needs"),
                                 width,
                                 height
-                            )),
+                            ))
+                        } else {
+                            let mut tight = vec![0u8; row_bytes * height as usize];
+                            for row in 0..height as usize {
+                                let source_row = if bottom_up {
+                                    height as usize - 1 - row
+                                } else {
+                                    row
+                                };
+                                tight[row * row_bytes..(row + 1) * row_bytes].copy_from_slice(
+                                    &bytes[source_row * pitch..source_row * pitch + row_bytes],
+                                );
+                            }
+                            ImageBuffer::from_bgra_top_down(width, height, &tight)
+                                .map_err(|error| error.to_string())
                         }
                     }
-                    RawFrameFormat::Nv12 => nv12_to_rgba(&bytes, width, height, self.stride)
+                    RawFrameFormat::Nv12 => normalize_nv12(&bytes, width, height, self.stride)
+                        .and_then(|tight| nv12_to_rgba(&tight, width, height, width as usize))
                         .and_then(|rgba| ImageBuffer::new(width, height, rgba).ok())
                         .ok_or_else(|| {
                             format!(
-                                "buffer NV12 {} byte stride {} tidak cukup untuk {}x{}",
+                                "{} {} {} stride {} {} {}x{}",
+                                crate::app::windows::tr("buffer NV12", "NV12 buffer"),
                                 bytes.len(),
+                                crate::app::windows::tr("byte", "bytes"),
                                 self.stride,
+                                crate::app::windows::tr("tidak cukup untuk", "is too small for"),
                                 width,
                                 height
                             )
                         }),
-                    RawFrameFormat::Yuy2 => yuy2_to_rgba(&bytes, width, height, self.stride)
-                        .and_then(|rgba| ImageBuffer::new(width, height, rgba).ok())
-                        .ok_or_else(|| {
-                            format!(
-                                "buffer YUY2 {} byte stride {} tidak cukup untuk {}x{}",
-                                bytes.len(),
-                                self.stride,
-                                width,
-                                height
-                            )
-                        }),
+                    RawFrameFormat::Yuy2 => {
+                        let row_bytes = width as usize * 2;
+                        let tight = if pitch >= row_bytes && bytes.len() >= pitch * height as usize
+                        {
+                            let mut tight = vec![0u8; row_bytes * height as usize];
+                            for row in 0..height as usize {
+                                let source_row = if bottom_up {
+                                    height as usize - 1 - row
+                                } else {
+                                    row
+                                };
+                                tight[row * row_bytes..(row + 1) * row_bytes].copy_from_slice(
+                                    &bytes[source_row * pitch..source_row * pitch + row_bytes],
+                                );
+                            }
+                            Some(tight)
+                        } else {
+                            None
+                        };
+                        tight
+                            .and_then(|tight| yuy2_to_rgba(&tight, width, height, row_bytes))
+                            .and_then(|rgba| ImageBuffer::new(width, height, rgba).ok())
+                            .ok_or_else(|| {
+                                format!(
+                                    "{} {} {} stride {} {} {}x{}",
+                                    crate::app::windows::tr("buffer YUY2", "YUY2 buffer"),
+                                    bytes.len(),
+                                    crate::app::windows::tr("byte", "bytes"),
+                                    self.stride,
+                                    crate::app::windows::tr(
+                                        "tidak cukup untuk",
+                                        "is too small for"
+                                    ),
+                                    width,
+                                    height
+                                )
+                            })
+                    }
                 };
                 return converted.map_err(|error| {
                     format!(
-                        "Video tidak dapat dibuka: {}\nFrame preview tidak valid: {error}",
-                        self.path.display()
+                        "{}: {}\n{}: {error}",
+                        crate::app::windows::tr("Video tidak dapat dibuka", "Could not open video"),
+                        self.path.display(),
+                        crate::app::windows::tr(
+                            "Frame preview tidak valid",
+                            "Invalid preview frame"
+                        )
                     )
                 });
             }
         }
         Err(format!(
-            "Frame preview tidak tersedia: {}",
+            "{}: {}",
+            crate::app::windows::tr("Frame preview tidak tersedia", "Preview frame unavailable"),
             self.path.display()
         ))
     }

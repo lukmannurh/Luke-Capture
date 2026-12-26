@@ -1,57 +1,132 @@
+//! Video Editor RC9: 3 zona ala CapCut.
+//! Header tipis (Kembali/Menu Utama/Export), preview lega dengan
+//! Play/Pause besar + crop interaktif seret sudut, timeline
+//! thumbnail + playhead + handle trim + aksi Split/Hapus
+//! Bagian/Kecepatan/Audio/Crop/Undo/Redo.
+//! Decode preview + thumbnail berjalan di worker thread; UI
+//! hanya mengunggah tekstur. Export MP4/GIF native tanpa FFmpeg;
+//! tombol teknis FFmpeg hanya tampil bila FFmpeg terdeteksi.
+
+use crate::editor_video::windows_export::{export_gif_native, export_mp4_native};
 use crate::editor_video::windows_reader::SourceReader;
-use crate::editor_video::{PlaybackSpeed, TimeRange, TimelineState, VideoEdit};
+use crate::editor_video::{PlaybackSpeed, TimeRange, VideoEdit, format_mm_ss, segment_at};
 use crate::encode::{
-    CommandSpec, GifRequest, LosslessTrimRequest, ReencodeRequest, RemuxKind, RemuxRequest,
-    WebmRequest, ffmpeg_candidates, first_existing_candidate, gif_args, lossless_trim_args,
-    parse_ffmpeg_progress_line, reencode_mp4_args, remux_args, webm_args,
+    CommandSpec, LosslessTrimRequest, RemuxKind, RemuxRequest, WebmRequest, ffmpeg_candidates,
+    first_existing_candidate, lossless_trim_args, parse_ffmpeg_progress_line, remux_args,
+    webm_args,
 };
-use crate::geometry::Rect;
+use crate::geometry::Rect as SourceRect;
+use crate::image_buffer::ImageBuffer;
 use eframe::egui;
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::process::{Child, Stdio};
-use std::sync::mpsc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
+
+const THUMB_COUNT: usize = 24;
+
+enum PreviewMsg {
+    Frame(u64, Result<ImageBuffer, String>),
+    Thumb(usize, ImageBuffer),
+}
+
+enum ExportMsg {
+    Progress(f32),
+    Done(Result<String, String>),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum TimelineDrag {
+    Seek,
+    TrimStart,
+    TrimEnd,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum CropDragMode {
+    Move,
+    Left,
+    Right,
+    Top,
+    Bottom,
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
+struct CropDrag {
+    mode: CropDragMode,
+    start_pointer: egui::Pos2,
+    start_crop: SourceRect,
+}
 
 pub struct VideoEditorApp {
     source: PathBuf,
-    reader: SourceReader,
+    from_review: bool,
+    saved: bool,
+    language: String,
+    duration: Duration,
+    source_width: u32,
+    source_height: u32,
+    has_audio: bool,
     edit: VideoEdit,
-    timeline: TimelineState,
+    split_points: Vec<Duration>,
+    undo_stack: Vec<(VideoEdit, Vec<Duration>)>,
+    redo_stack: Vec<(VideoEdit, Vec<Duration>)>,
+    playhead: Duration,
     playing: bool,
+    last_tick: Option<Instant>,
     texture: Option<egui::TextureHandle>,
-    trim_start: f64,
-    trim_end: f64,
-    cut_start: f64,
-    cut_end: f64,
-    crop_enabled: bool,
-    crop: [i32; 4],
-    volume: f32,
-    muted: bool,
-    speed: PlaybackSpeed,
-    gif_fps: u32,
-    gif_width: u32,
-    status: String,
     frame_error: Option<String>,
-    progress: f32,
+    preview_request_tx: mpsc::Sender<(u64, Duration)>,
+    preview_rx: mpsc::Receiver<PreviewMsg>,
+    next_request_id: u64,
+    displayed_request_id: u64,
+    last_requested_at: Option<Instant>,
+    last_requested_time: Option<Duration>,
+    thumbs: Vec<Option<egui::TextureHandle>>,
+    crop_mode: bool,
+    crop_drag: Option<CropDrag>,
+    timeline_drag: Option<TimelineDrag>,
+    status: String,
+    exporting: bool,
+    export_progress: f32,
+    export_rx: Option<mpsc::Receiver<ExportMsg>>,
+    export_cancel: Option<Arc<AtomicBool>>,
     child: Option<Child>,
-    progress_rx: Option<mpsc::Receiver<String>>,
+    child_rx: Option<mpsc::Receiver<String>>,
     ffmpeg: Option<PathBuf>,
     style_applied: bool,
-    /// Bahasa antarmuka dari config.language (master 1.3).
-    language: String,
+    finished: bool,
 }
 
 impl VideoEditorApp {
-    pub fn new(source: PathBuf) -> Result<Self, String> {
-        // T8: error buka sudah memuat path lengkap + HRESULT dari reader;
-        // error tahap berikutnya diberi konteks path yang sama.
+    pub fn new(source: PathBuf, from_review: bool, saved: bool) -> Result<Self, String> {
+        let language = crate::app::windows::load_ui_prefs().language;
+        // Probe singkat di UI thread hanya untuk metadata;
+        // decode frame/thumbnail sepenuhnya di worker.
         let reader = SourceReader::open(&source)?;
-        let duration = reader.info.duration;
-        let edit = VideoEdit::new(duration, reader.info.width, reader.info.height)
-            .map_err(|error| format!("Video tidak dapat dibuka: {}\n{error}", source.display()))?;
-        let timeline = TimelineState::new(duration, 30.0)
-            .map_err(|error| format!("Video tidak dapat dibuka: {}\n{error}", source.display()))?;
+        let (duration, width, height, has_audio) = (
+            reader.info.duration,
+            reader.info.width,
+            reader.info.height,
+            reader.info.has_audio,
+        );
+        drop(reader);
+        let edit = VideoEdit::new(duration, width, height).map_err(|error| {
+            format!(
+                "{}: {}\n{error}",
+                crate::app::pick(
+                    &language,
+                    "Video tidak dapat dibuka",
+                    "Could not open video"
+                ),
+                source.display()
+            )
+        })?;
         let exe_dir = std::env::current_exe()
             .ok()
             .and_then(|path| path.parent().map(|dir| dir.to_path_buf()))
@@ -59,42 +134,92 @@ impl VideoEditorApp {
         let candidates = ffmpeg_candidates(Some(&exe_dir), std::env::var_os("PATH").as_deref());
         let ffmpeg = first_existing_candidate(&candidates, |path| path.is_file())
             .map(|candidate| candidate.path.clone());
-        let language = crate::app::windows::load_ui_prefs().language;
+
+        let (request_tx, request_rx) = mpsc::channel::<(u64, Duration)>();
+        let (preview_tx, preview_rx) = mpsc::channel::<PreviewMsg>();
+        let worker_source = source.clone();
+        std::thread::spawn(move || {
+            let Ok(reader) = SourceReader::open(&worker_source) else {
+                return;
+            };
+            let mut thumb_index = 0usize;
+            loop {
+                // Permintaan frame terbaru menang; yang lama dibuang.
+                let mut latest: Option<(u64, Duration)> = None;
+                match request_rx.recv_timeout(Duration::from_millis(5)) {
+                    Ok(request) => latest = Some(request),
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+                while let Ok(request) = request_rx.try_recv() {
+                    latest = Some(request);
+                }
+                if let Some((id, time)) = latest {
+                    let frame = reader.frame_at(time);
+                    if preview_tx.send(PreviewMsg::Frame(id, frame)).is_err() {
+                        break;
+                    }
+                    continue;
+                }
+                if thumb_index < THUMB_COUNT {
+                    let time = duration.mul_f64((thumb_index as f64 + 0.5) / THUMB_COUNT as f64);
+                    if let Ok(frame) = reader.frame_at(time) {
+                        let thumb = frame.downscale_max_width(160);
+                        if preview_tx
+                            .send(PreviewMsg::Thumb(thumb_index, thumb))
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    thumb_index += 1;
+                }
+            }
+        });
+
         Ok(Self {
-            language: language.clone(),
+            status: crate::app::pick(
+                &language,
+                "Siap. Geser garis merah untuk memilih bagian, lalu Export Video.",
+                "Ready. Drag the red line to choose a part, then Export Video.",
+            )
+            .to_string(),
             source,
-            reader,
+            from_review,
+            saved,
+            language,
+            duration,
+            source_width: width,
+            source_height: height,
+            has_audio,
             edit,
-            timeline,
+            split_points: Vec::new(),
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            playhead: Duration::ZERO,
             playing: false,
+            last_tick: None,
             texture: None,
-            trim_start: 0.0,
-            trim_end: duration.as_secs_f64(),
-            cut_start: 0.0,
-            cut_end: 0.0,
-            crop_enabled: false,
-            crop: [0, 0, 1280, 720],
-            volume: 1.0,
-            muted: false,
-            speed: PlaybackSpeed::Normal,
-            gif_fps: 12,
-            gif_width: 640,
-            status: if ffmpeg.is_some() {
-                crate::app::pick(&language, "FFmpeg terdeteksi", "FFmpeg detected").to_string()
-            } else {
-                crate::app::pick(
-                    &language,
-                    "FFmpeg tidak ada: export MP4 re-encode Media Foundation/FFmpeg tidak tersedia; tambahkan ffmpeg.exe manual untuk fitur lanjut",
-                    "FFmpeg not found: MP4 re-encode export via Media Foundation/FFmpeg is unavailable; add ffmpeg.exe manually for advanced features",
-                )
-                .to_string()
-            },
             frame_error: None,
-            progress: 0.0,
+            preview_request_tx: request_tx,
+            preview_rx,
+            next_request_id: 0,
+            displayed_request_id: 0,
+            last_requested_at: None,
+            last_requested_time: None,
+            thumbs: (0..THUMB_COUNT).map(|_| None).collect(),
+            crop_mode: false,
+            crop_drag: None,
+            timeline_drag: None,
+            exporting: false,
+            export_progress: 0.0,
+            export_rx: None,
+            export_cancel: None,
             child: None,
-            progress_rx: None,
+            child_rx: None,
             ffmpeg,
             style_applied: false,
+            finished: false,
         })
     }
 
@@ -102,462 +227,1198 @@ impl VideoEditorApp {
         crate::app::pick(&self.language, id, en)
     }
 
-    fn apply_edit(&mut self) -> Result<(), String> {
-        self.edit
-            .set_trim(
-                Duration::from_secs_f64(self.trim_start.max(0.0)),
-                Duration::from_secs_f64(self.trim_end.max(0.0)),
-            )
-            .map_err(|error| error.to_string())?;
-        self.edit.clear_cuts();
-        if self.cut_end > self.cut_start {
-            self.edit
-                .add_cut(
-                    TimeRange::new(
-                        Duration::from_secs_f64(self.cut_start),
-                        Duration::from_secs_f64(self.cut_end),
-                    )
-                    .map_err(|error| error.to_string())?,
-                )
-                .map_err(|error| error.to_string())?;
+    fn push_undo(&mut self) {
+        self.undo_stack
+            .push((self.edit.clone(), self.split_points.clone()));
+        if self.undo_stack.len() > 50 {
+            self.undo_stack.remove(0);
         }
-        self.edit
-            .set_crop(self.crop_enabled.then(|| {
-                Rect::new(
-                    self.crop[0],
-                    self.crop[1],
-                    self.crop[2].max(2) as u32,
-                    self.crop[3].max(2) as u32,
-                )
-            }))
-            .map_err(|error| error.to_string())?;
-        self.edit
-            .set_volume(if self.muted { 0.0 } else { self.volume })
-            .map_err(|error| error.to_string())?;
-        self.edit.speed = self.speed;
-        self.edit.validate().map_err(|error| error.to_string())
+        self.redo_stack.clear();
+    }
+
+    fn undo(&mut self) {
+        if let Some((edit, splits)) = self.undo_stack.pop() {
+            self.redo_stack
+                .push((self.edit.clone(), self.split_points.clone()));
+            self.edit = edit;
+            self.split_points = splits;
+            self.status = self.t("Dibatalkan.", "Undone.").to_string();
+        }
+    }
+
+    fn redo(&mut self) {
+        if let Some((edit, splits)) = self.redo_stack.pop() {
+            self.undo_stack
+                .push((self.edit.clone(), self.split_points.clone()));
+            self.edit = edit;
+            self.split_points = splits;
+            self.status = self.t("Diulangi.", "Redone.").to_string();
+        }
+    }
+
+    fn request_frame(&mut self, force: bool) {
+        let now = Instant::now();
+        let throttled = self
+            .last_requested_at
+            .is_some_and(|at| now.duration_since(at) < Duration::from_millis(40));
+        let same_time = self.last_requested_time == Some(self.playhead);
+        if !force && (throttled || same_time) {
+            return;
+        }
+        self.next_request_id += 1;
+        let id = self.next_request_id;
+        if self.preview_request_tx.send((id, self.playhead)).is_ok() {
+            self.last_requested_at = Some(now);
+            self.last_requested_time = Some(self.playhead);
+        }
+    }
+
+    fn poll_preview(&mut self, ctx: &egui::Context) {
+        while let Ok(message) = self.preview_rx.try_recv() {
+            match message {
+                PreviewMsg::Frame(id, Ok(frame)) => {
+                    if id >= self.displayed_request_id {
+                        self.displayed_request_id = id;
+                        self.frame_error = None;
+                        let image = egui::ColorImage::from_rgba_unmultiplied(
+                            [frame.width as usize, frame.height as usize],
+                            &frame.rgba,
+                        );
+                        match &mut self.texture {
+                            Some(texture) => texture.set(image, egui::TextureOptions::LINEAR),
+                            None => {
+                                self.texture = Some(ctx.load_texture(
+                                    "video-preview",
+                                    image,
+                                    egui::TextureOptions::LINEAR,
+                                ));
+                            }
+                        }
+                    }
+                }
+                PreviewMsg::Frame(id, Err(error)) => {
+                    if id >= self.displayed_request_id {
+                        self.frame_error = Some(error);
+                    }
+                }
+                PreviewMsg::Thumb(index, frame) => {
+                    if index < self.thumbs.len() && self.thumbs[index].is_none() {
+                        let image = egui::ColorImage::from_rgba_unmultiplied(
+                            [frame.width as usize, frame.height as usize],
+                            &frame.rgba,
+                        );
+                        self.thumbs[index] = Some(ctx.load_texture(
+                            format!("timeline-thumb-{index}"),
+                            image,
+                            egui::TextureOptions::LINEAR,
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    fn advance_playback(&mut self) {
+        if !self.playing {
+            self.last_tick = None;
+            return;
+        }
+        let now = Instant::now();
+        if let Some(last) = self.last_tick {
+            let delta = now.duration_since(last).mul_f64(self.edit.speed.factor());
+            let mut next = self.playhead + delta;
+            for range in &self.edit.removed_ranges {
+                if next >= range.start && next < range.end {
+                    next = range.end;
+                }
+            }
+            if next >= self.edit.trim_end {
+                next = self.edit.trim_end;
+                self.playing = false;
+            }
+            self.playhead = next;
+        }
+        self.last_tick = Some(now);
     }
 
     fn output_path(&self, suffix: &str, extension: &str) -> PathBuf {
         let stem = self
             .source
             .file_stem()
-            .unwrap_or_default()
-            .to_string_lossy();
+            .map(|value| value.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "video".to_string());
         self.source
             .with_file_name(format!("{stem}-{suffix}.{extension}"))
     }
 
-    fn run_command(&mut self, spec: CommandSpec) {
-        let mut command = spec.to_command();
-        command.stdout(Stdio::piped()).stderr(Stdio::piped());
-        match command.spawn() {
-            Ok(mut child) => {
-                let (sender, receiver) = mpsc::channel();
-                if let Some(stderr) = child.stderr.take() {
-                    std::thread::spawn(move || {
-                        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                            let _ = sender.send(line);
-                        }
-                    });
-                }
-                self.child = Some(child);
-                self.progress_rx = Some(receiver);
-                self.progress = 0.0;
-                self.status = self.t("Export berjalan", "Export running").to_string();
-            }
-            Err(error) => {
-                self.status = format!(
-                    "{}: {error}",
-                    self.t("FFmpeg gagal dijalankan", "FFmpeg failed to start")
-                )
-            }
-        }
-    }
-
-    fn export(&mut self, kind: &str) {
-        if let Err(error) = self.apply_edit() {
-            self.status = error;
-            return;
-        }
-        let Some(ffmpeg) = self.ffmpeg.clone() else {
-            self.status = self
-                .t(
-                    "Tambahkan ffmpeg.exe di folder Luke Capture atau PATH. Tanpa FFmpeg, lossless trim/GIF/WebM tidak diklaim tersedia.",
-                    "Add ffmpeg.exe to the Luke Capture folder or PATH. Without FFmpeg, lossless trim/GIF/WebM are not claimed available.",
-                )
-                .to_string();
-            return;
-        };
-        // RC7 Tahap 2 (3.8): Export menghormati opsi "Selalu tanya
-        // lokasi penyimpanan" (default ON) seperti jalur simpan
-        // lain; batal dialog = export tidak jalan, bukan diam-diam
-        // menulis di samping file sumber (yang bisa di temp Review).
-        let (suffix, extension) = match kind {
-            "lossless" => ("trim-lossless", "mp4"),
-            "gif" => ("export", "gif"),
-            "webm" => ("export", "webm"),
-            "remux" => ("fragmented", "mp4"),
-            _ => ("edited", "mp4"),
-        };
+    fn choose_output(&self, suffix: &str, extension: &str) -> Option<PathBuf> {
         let default_output = self.output_path(suffix, extension);
-        let output = if crate::app::windows::load_ui_prefs().ask_save_location {
-            let default_name = default_output
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .to_string();
-            let initial = crate::app::windows::last_save_dir_or(
+        if crate::app::windows::load_ui_prefs().ask_save_location {
+            let initial_dir = crate::app::windows::last_save_dir_or(
                 default_output
                     .parent()
                     .unwrap_or_else(|| std::path::Path::new(".")),
             );
-            let filter_label = format!("Video (*.{extension})");
-            let filter_pattern = format!("*.{extension}");
-            match crate::app::windows::save_as_dialog(
-                self.t("Export Video Sebagai", "Export Video As"),
-                &initial,
+            let default_name = default_output
+                .file_name()
+                .map(|value| value.to_string_lossy().into_owned())
+                .unwrap_or_else(|| format!("video-{suffix}.{extension}"));
+            crate::app::windows::save_as_dialog(
+                self.t("Simpan hasil export", "Save export result"),
+                &initial_dir,
                 &default_name,
-                &filter_label,
-                &filter_pattern,
+                if extension == "gif" { "GIF" } else { "MP4" },
+                if extension == "gif" { "*.gif" } else { "*.mp4" },
                 extension,
-            ) {
-                Some(chosen) => chosen,
-                None => {
+            )
+        } else {
+            Some(default_output)
+        }
+    }
+
+    fn start_native_export(&mut self, gif: bool) {
+        if self.exporting || self.child.is_some() {
+            return;
+        }
+        let Some(output) = self.choose_output(
+            if gif { "animasi" } else { "edit" },
+            if gif { "gif" } else { "mp4" },
+        ) else {
+            self.status = self
+                .t("Export dibatalkan.", "Export cancelled.")
+                .to_string();
+            return;
+        };
+        if output == self.source {
+            self.status = self
+                .t(
+                    "Nama hasil sama dengan video sumber; pilih nama lain.",
+                    "The output name matches the source video; choose another name.",
+                )
+                .to_string();
+            return;
+        }
+        let (tx, rx) = mpsc::channel::<ExportMsg>();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = cancel.clone();
+        let source = self.source.clone();
+        let edit = self.edit.clone();
+        let language = self.language.clone();
+        std::thread::spawn(move || {
+            let progress_tx = tx.clone();
+            let mut progress = move |value: f32| {
+                let _ = progress_tx.send(ExportMsg::Progress(value));
+            };
+            let result = if gif {
+                export_gif_native(&source, &output, &edit, &worker_cancel, &mut progress).map(
+                    |(_frames, truncated)| {
+                        if truncated {
+                            format!(
+                                "{} {} ({})",
+                                crate::app::pick(&language, "GIF tersimpan:", "GIF saved:"),
+                                output.display(),
+                                crate::app::pick(
+                                    &language,
+                                    "dibatasi 60 detik pertama",
+                                    "limited to the first 60 seconds",
+                                )
+                            )
+                        } else {
+                            format!(
+                                "{} {}",
+                                crate::app::pick(&language, "GIF tersimpan:", "GIF saved:"),
+                                output.display()
+                            )
+                        }
+                    },
+                )
+            } else {
+                export_mp4_native(&source, &output, &edit, &worker_cancel, &mut progress).map(
+                    |_report| {
+                        format!(
+                            "{} {}",
+                            crate::app::pick(&language, "Video tersimpan:", "Video saved:"),
+                            output.display()
+                        )
+                    },
+                )
+            };
+            let _ = tx.send(ExportMsg::Done(result));
+        });
+        self.export_rx = Some(rx);
+        self.export_cancel = Some(cancel);
+        self.exporting = true;
+        self.export_progress = 0.0;
+        self.playing = false;
+        self.status = if gif {
+            self.t("Membuat GIF...", "Creating GIF...").to_string()
+        } else {
+            self.t("Mengekspor video...", "Exporting video...")
+                .to_string()
+        };
+    }
+
+    fn poll_export(&mut self) {
+        if let Some(rx) = &self.export_rx {
+            while let Ok(message) = rx.try_recv() {
+                match message {
+                    ExportMsg::Progress(value) => self.export_progress = value.clamp(0.0, 1.0),
+                    ExportMsg::Done(result) => {
+                        self.exporting = false;
+                        self.export_cancel = None;
+                        self.status = match result {
+                            Ok(message) => message,
+                            Err(error) => {
+                                format!("{}: {error}", self.t("Export gagal", "Export failed"))
+                            }
+                        };
+                    }
+                }
+            }
+            if !self.exporting {
+                self.export_rx = None;
+            }
+        }
+        if let Some(rx) = &self.child_rx {
+            while let Ok(line) = rx.try_recv() {
+                if let Some(progress) =
+                    parse_ffmpeg_progress_line(&line, Some(self.edit.output_duration()))
+                    && let Some(percent) = progress.percent
+                {
+                    self.export_progress = (percent / 100.0).clamp(0.0, 1.0) as f32;
+                }
+            }
+        }
+        if let Some(child) = &mut self.child {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    self.child = None;
+                    self.child_rx = None;
+                    self.exporting = false;
+                    self.status = if status.success() {
+                        self.t(
+                            "Selesai. Hasil tersimpan di folder video sumber.",
+                            "Done. Saved next to the source video.",
+                        )
+                        .to_string()
+                    } else {
+                        format!(
+                            "{} ({status}). {}",
+                            self.t("Export teknis gagal", "Technical export failed"),
+                            self.t("Coba Export Video biasa.", "Try the regular Export Video.")
+                        )
+                    };
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    self.child = None;
+                    self.child_rx = None;
+                    self.exporting = false;
+                    self.status = format!("{}: {error}", self.t("Export gagal", "Export failed"));
+                }
+            }
+        }
+    }
+
+    fn run_ffmpeg_command(&mut self, spec: CommandSpec) {
+        let mut command = spec.to_command();
+        command
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .stdin(Stdio::null());
+        match command.spawn() {
+            Ok(mut child) => {
+                let (tx, rx) = mpsc::channel::<String>();
+                if let Some(stderr) = child.stderr.take() {
+                    std::thread::spawn(move || {
+                        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                            if tx.send(line).is_err() {
+                                break;
+                            }
+                        }
+                    });
+                }
+                self.child = Some(child);
+                self.child_rx = Some(rx);
+                self.exporting = true;
+                self.export_progress = 0.0;
+                self.status = self.t("Mengekspor...", "Exporting...").to_string();
+            }
+            Err(error) => {
+                self.status = format!("{}: {error}", self.t("Export gagal", "Export failed"));
+            }
+        }
+    }
+
+    fn start_ffmpeg_export(&mut self, kind: &str) {
+        if self.exporting {
+            return;
+        }
+        let Some(ffmpeg) = self.ffmpeg.clone() else {
+            return;
+        };
+        let spec = match kind {
+            "lossless" => {
+                if !self.edit.is_lossless_trim_possible() {
                     self.status = self
                         .t(
-                            "Export dibatalkan; tidak ada file yang ditulis.",
-                            "Export cancelled; no file was written.",
+                            "Trim lossless hanya untuk potong ujung tanpa crop/kecepatan/volume. Pakai Export Video.",
+                            "Lossless trim only works for end trims without crop/speed/volume. Use Export Video.",
                         )
                         .to_string();
                     return;
                 }
+                lossless_trim_args(
+                    &ffmpeg,
+                    &LosslessTrimRequest {
+                        input: self.source.clone(),
+                        output: self.output_path("trim", "mp4"),
+                        range: TimeRange {
+                            start: self.edit.trim_start,
+                            end: self.edit.trim_end,
+                        },
+                        overwrite: true,
+                    },
+                )
             }
-        } else {
-            default_output
-        };
-        let result = match kind {
-            "lossless" => lossless_trim_args(
-                &ffmpeg,
-                &LosslessTrimRequest {
-                    input: self.source.clone(),
-                    output: output.clone(),
-                    range: self.edit.trim_range(),
-                    overwrite: true,
-                },
-            ),
-            "gif" => gif_args(
-                &ffmpeg,
-                &GifRequest {
-                    input: self.source.clone(),
-                    output: output.clone(),
-                    range: self.edit.trim_range(),
-                    fps: self.gif_fps,
-                    width: self.gif_width,
-                    overwrite: true,
-                },
-            ),
             "webm" => webm_args(
                 &ffmpeg,
                 &WebmRequest {
                     input: self.source.clone(),
-                    output: output.clone(),
+                    output: self.output_path("edit", "webm"),
                     segments: self.edit.kept_segments(),
                     crop: self.edit.encoder_crop(),
                     volume: self.edit.volume,
                     muted: self.edit.muted,
                     speed: self.edit.speed,
-                    has_audio: self.reader.info.has_audio,
+                    has_audio: self.has_audio,
                     crf: 32,
                     overwrite: true,
                 },
             ),
-            "remux" => remux_args(
+            _ => remux_args(
                 &ffmpeg,
                 &RemuxRequest {
                     input: self.source.clone(),
-                    output: output.clone(),
+                    output: self.output_path("fragmented", "mp4"),
                     kind: RemuxKind::FragmentedMp4,
                     overwrite: true,
                 },
             ),
-            _ => reencode_mp4_args(
-                &ffmpeg,
-                &ReencodeRequest::from_edit(
-                    self.source.clone(),
-                    output,
-                    &self.edit,
-                    self.reader.info.has_audio,
-                ),
-            ),
         };
-        match result {
-            Ok(spec) => self.run_command(spec),
-            Err(error) => self.status = error.to_string(),
+        match spec {
+            Ok(spec) => self.run_ffmpeg_command(spec),
+            Err(error) => {
+                self.status = format!("{}: {error}", self.t("Export gagal", "Export failed"));
+            }
         }
+    }
+
+    fn go_back(&mut self, ctx: &egui::Context) {
+        let path = self.source.display().to_string();
+        if self.from_review {
+            if self.saved {
+                crate::app::windows::spawn_mode_args_list("--review", &[&path, "--saved"]);
+            } else {
+                crate::app::windows::spawn_mode_args_list("--review", &[&path]);
+            }
+        } else {
+            crate::app::windows::spawn_mode_args_list("--hub", &[]);
+        }
+        self.finished = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
+    fn go_home(&mut self, ctx: &egui::Context) {
+        crate::app::windows::spawn_mode_args_list("--hub", &[]);
+        self.finished = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+}
+
+impl VideoEditorApp {
+    fn time_to_x(&self, rect: egui::Rect, time: Duration) -> f32 {
+        let total = self.duration.as_secs_f64().max(0.001);
+        rect.left() + rect.width() * (time.as_secs_f64() / total) as f32
+    }
+
+    fn x_to_time(&self, rect: egui::Rect, x: f32) -> Duration {
+        let fraction = ((x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0) as f64;
+        self.duration.mul_f64(fraction)
+    }
+
+    fn header(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.horizontal(|ui| {
+            if ui
+                .button(format!("← {}", self.t("Kembali", "Back")))
+                .on_hover_text(self.t(
+                    "Kembali ke Review rekaman yang sama",
+                    "Back to the same recording Review",
+                ))
+                .clicked()
+            {
+                self.go_back(ctx);
+            }
+            if ui
+                .button(self.t("Menu Utama", "Main Menu"))
+                .on_hover_text(self.t(
+                    "Ke menu utama Luke Capture",
+                    "Go to the Luke Capture main menu",
+                ))
+                .clicked()
+            {
+                self.go_home(ctx);
+            }
+            let name = self
+                .source
+                .file_name()
+                .map(|value| value.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            ui.label(
+                egui::RichText::new(format!("{name}  ·  {}", format_mm_ss(self.duration))).strong(),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let export = egui::Button::new(
+                    egui::RichText::new(self.t("Export Video", "Export Video"))
+                        .strong()
+                        .color(egui::Color32::WHITE),
+                )
+                .fill(egui::Color32::from_rgb(0x0F, 0x76, 0x6E))
+                .min_size(egui::vec2(150.0, 36.0));
+                if ui
+                    .add_enabled(!self.exporting, export)
+                    .on_hover_text(self.t(
+                        "Simpan hasil edit sebagai MP4",
+                        "Save the edited result as MP4",
+                    ))
+                    .clicked()
+                {
+                    self.start_native_export(false);
+                }
+                if ui
+                    .add_enabled(
+                        !self.exporting,
+                        egui::Button::new(self.t("Export GIF", "Export GIF"))
+                            .min_size(egui::vec2(110.0, 36.0)),
+                    )
+                    .on_hover_text(self.t(
+                        "Simpan sebagai GIF animasi (maks 60 detik)",
+                        "Save as an animated GIF (max 60 seconds)",
+                    ))
+                    .clicked()
+                {
+                    self.start_native_export(true);
+                }
+                // Tombol teknis hanya bila FFmpeg ada; tanpa
+                // FFmpeg tidak ada teks developer sama sekali.
+                if self.ffmpeg.is_some() {
+                    ui.menu_button(self.t("Lainnya", "More"), |ui| {
+                        if ui
+                            .button(self.t("Trim lossless (cepat)", "Lossless trim (fast)"))
+                            .clicked()
+                        {
+                            ui.close();
+                            self.start_ffmpeg_export("lossless");
+                        }
+                        if ui.button(self.t("Export WebM", "Export WebM")).clicked() {
+                            ui.close();
+                            self.start_ffmpeg_export("webm");
+                        }
+                        if ui
+                            .button(self.t("Remux MP4 terfragmentasi", "Remux fragmented MP4"))
+                            .clicked()
+                        {
+                            ui.close();
+                            self.start_ffmpeg_export("remux");
+                        }
+                    });
+                }
+            });
+        });
+    }
+
+    fn preview(&mut self, ui: &mut egui::Ui) {
+        let available = ui.available_size();
+        let preview_height = (available.y - 56.0).max(160.0);
+        let (rect, response) = ui.allocate_exact_size(
+            egui::vec2(available.x, preview_height),
+            egui::Sense::click_and_drag(),
+        );
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, 8.0, egui::Color32::from_rgb(0x11, 0x18, 0x27));
+        let aspect = self.source_width as f32 / self.source_height.max(1) as f32;
+        let mut video_size = egui::vec2(rect.height() * aspect, rect.height());
+        if video_size.x > rect.width() {
+            video_size = egui::vec2(rect.width(), rect.width() / aspect);
+        }
+        let video_rect = egui::Rect::from_center_size(rect.center(), video_size);
+        if let Some(texture) = &self.texture {
+            painter.image(
+                texture.id(),
+                video_rect,
+                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                egui::Color32::WHITE,
+            );
+        } else if let Some(error) = &self.frame_error {
+            painter.text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                error,
+                egui::FontId::proportional(14.0),
+                egui::Color32::from_rgb(0xF8, 0x71, 0x71),
+            );
+        } else {
+            painter.text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                self.t("Memuat pratinjau...", "Loading preview..."),
+                egui::FontId::proportional(15.0),
+                egui::Color32::from_rgb(0x9C, 0xA3, 0xAF),
+            );
+        }
+        if self.crop_mode {
+            self.crop_overlay(ui, &response, video_rect);
+        } else if response.clicked() {
+            self.toggle_play();
+        }
+
+        // Baris transport: Play/Pause besar, waktu mm:ss,
+        // volume/mute hasil export.
+        ui.horizontal(|ui| {
+            let play_label = if self.playing { "⏸" } else { "▶" };
+            if ui
+                .add(
+                    egui::Button::new(egui::RichText::new(play_label).size(22.0))
+                        .min_size(egui::vec2(64.0, 44.0)),
+                )
+                .on_hover_text(if self.playing {
+                    self.t("Jeda", "Pause")
+                } else {
+                    self.t("Putar", "Play")
+                })
+                .clicked()
+            {
+                self.toggle_play();
+            }
+            let output_time = self
+                .edit
+                .source_to_output(self.playhead)
+                .unwrap_or_else(|| {
+                    if self.playhead <= self.edit.trim_start {
+                        Duration::ZERO
+                    } else {
+                        self.edit.output_duration()
+                    }
+                });
+            ui.label(
+                egui::RichText::new(format!(
+                    "{} / {}",
+                    format_mm_ss(output_time),
+                    format_mm_ss(self.edit.output_duration())
+                ))
+                .size(16.0)
+                .monospace(),
+            );
+            ui.label(
+                egui::RichText::new(format!(
+                    "({} {})",
+                    self.t("hasil", "result"),
+                    format_mm_ss(self.edit.output_duration())
+                ))
+                .weak(),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let volume_icon = if self.edit.muted || self.edit.volume <= 0.0 {
+                    "🔇"
+                } else {
+                    "🔊"
+                };
+                ui.menu_button(
+                    format!("{volume_icon} {:.0}%", self.edit.effective_volume() * 100.0),
+                    |ui| {
+                        ui.label(self.t(
+                            "Volume suara pada hasil export",
+                            "Audio volume in the exported result",
+                        ));
+                        let mut percent = (self.edit.volume * 100.0).round() as i32;
+                        let before = percent;
+                        ui.add(egui::Slider::new(&mut percent, 0..=200).suffix("%"));
+                        if percent != before {
+                            let _ = self.edit.set_volume(percent as f32 / 100.0);
+                        }
+                        let mut muted = self.edit.muted;
+                        if ui
+                            .checkbox(&mut muted, self.t("Bisukan suara", "Mute audio"))
+                            .changed()
+                        {
+                            self.push_undo();
+                            self.edit.muted = muted;
+                        }
+                    },
+                )
+                .response
+                .on_hover_text(self.t(
+                    "Atur volume/mute hasil export (pratinjau tanpa suara)",
+                    "Set export volume/mute (preview is silent)",
+                ));
+            });
+        });
+    }
+
+    fn toggle_play(&mut self) {
+        if self.playing {
+            self.playing = false;
+        } else {
+            if self.playhead >= self.edit.trim_end || self.playhead < self.edit.trim_start {
+                self.playhead = self.edit.trim_start;
+            }
+            self.playing = true;
+            self.last_tick = None;
+        }
+    }
+
+    fn crop_overlay(
+        &mut self,
+        ui: &mut egui::Ui,
+        response: &egui::Response,
+        video_rect: egui::Rect,
+    ) {
+        let crop = self.edit.crop.unwrap_or(SourceRect {
+            x: 0,
+            y: 0,
+            width: self.source_width,
+            height: self.source_height,
+        });
+        let to_screen = |x: i32, y: i32| {
+            egui::pos2(
+                video_rect.left() + video_rect.width() * x as f32 / self.source_width.max(1) as f32,
+                video_rect.top()
+                    + video_rect.height() * y as f32 / self.source_height.max(1) as f32,
+            )
+        };
+        let crop_rect = egui::Rect::from_min_max(
+            to_screen(crop.x, crop.y),
+            to_screen(crop.x + crop.width as i32, crop.y + crop.height as i32),
+        );
+        let painter = ui.painter_at(video_rect);
+        let dim = egui::Color32::from_black_alpha(140);
+        for area in [
+            egui::Rect::from_min_max(
+                video_rect.min,
+                egui::pos2(video_rect.right(), crop_rect.top()),
+            ),
+            egui::Rect::from_min_max(
+                egui::pos2(video_rect.left(), crop_rect.bottom()),
+                video_rect.max,
+            ),
+            egui::Rect::from_min_max(
+                egui::pos2(video_rect.left(), crop_rect.top()),
+                egui::pos2(crop_rect.left(), crop_rect.bottom()),
+            ),
+            egui::Rect::from_min_max(
+                egui::pos2(crop_rect.right(), crop_rect.top()),
+                egui::pos2(video_rect.right(), crop_rect.bottom()),
+            ),
+        ] {
+            if area.width() > 0.0 && area.height() > 0.0 {
+                painter.rect_filled(area, 0.0, dim);
+            }
+        }
+        painter.rect_stroke(
+            crop_rect,
+            0.0,
+            egui::Stroke::new(2.0, egui::Color32::WHITE),
+            egui::StrokeKind::Inside,
+        );
+        let handles = [
+            crop_rect.left_top(),
+            crop_rect.center_top(),
+            crop_rect.right_top(),
+            crop_rect.right_center(),
+            crop_rect.right_bottom(),
+            crop_rect.center_bottom(),
+            crop_rect.left_bottom(),
+            crop_rect.left_center(),
+        ];
+        for handle in handles {
+            painter.rect_filled(
+                egui::Rect::from_center_size(handle, egui::vec2(14.0, 14.0)),
+                3.0,
+                egui::Color32::WHITE,
+            );
+        }
+        painter.text(
+            crop_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            format!("{}×{}", crop.width, crop.height),
+            egui::FontId::proportional(14.0),
+            egui::Color32::WHITE,
+        );
+
+        if response.drag_started()
+            && let Some(pointer) = response.interact_pointer_pos()
+        {
+            let modes = [
+                CropDragMode::TopLeft,
+                CropDragMode::Top,
+                CropDragMode::TopRight,
+                CropDragMode::Right,
+                CropDragMode::BottomRight,
+                CropDragMode::Bottom,
+                CropDragMode::BottomLeft,
+                CropDragMode::Left,
+            ];
+            let mut mode = CropDragMode::Move;
+            for (handle, candidate) in handles.iter().zip(modes) {
+                if handle.distance(pointer) <= 16.0 {
+                    mode = candidate;
+                    break;
+                }
+            }
+            if mode == CropDragMode::Move && !crop_rect.contains(pointer) {
+                self.crop_drag = None;
+            } else {
+                self.push_undo();
+                self.crop_drag = Some(CropDrag {
+                    mode,
+                    start_pointer: pointer,
+                    start_crop: crop,
+                });
+            }
+        }
+        if response.dragged()
+            && let (Some(drag), Some(pointer)) = (&self.crop_drag, response.interact_pointer_pos())
+        {
+            let dx = ((pointer.x - drag.start_pointer.x) / video_rect.width().max(1.0)
+                * self.source_width as f32)
+                .round() as i32;
+            let dy = ((pointer.y - drag.start_pointer.y) / video_rect.height().max(1.0)
+                * self.source_height as f32)
+                .round() as i32;
+            let start = drag.start_crop;
+            let (mut left, mut top) = (start.x, start.y);
+            let (mut right, mut bottom) =
+                (start.x + start.width as i32, start.y + start.height as i32);
+            match drag.mode {
+                CropDragMode::Move => {
+                    left += dx;
+                    right += dx;
+                    top += dy;
+                    bottom += dy;
+                }
+                CropDragMode::Left => left += dx,
+                CropDragMode::Right => right += dx,
+                CropDragMode::Top => top += dy,
+                CropDragMode::Bottom => bottom += dy,
+                CropDragMode::TopLeft => {
+                    left += dx;
+                    top += dy;
+                }
+                CropDragMode::TopRight => {
+                    right += dx;
+                    top += dy;
+                }
+                CropDragMode::BottomLeft => {
+                    left += dx;
+                    bottom += dy;
+                }
+                CropDragMode::BottomRight => {
+                    right += dx;
+                    bottom += dy;
+                }
+            }
+            let width = (right - left).clamp(16, self.source_width as i32);
+            let height = (bottom - top).clamp(16, self.source_height as i32);
+            left = left.clamp(0, (self.source_width as i32 - width).max(0));
+            top = top.clamp(0, (self.source_height as i32 - height).max(0));
+            let _ = self.edit.set_crop(Some(SourceRect {
+                x: left,
+                y: top,
+                width: width as u32,
+                height: height as u32,
+            }));
+        }
+        if response.drag_stopped() {
+            self.crop_drag = None;
+        }
+    }
+
+    fn timeline(&mut self, ui: &mut egui::Ui) {
+        let width = ui.available_width();
+        let (rect, response) =
+            ui.allocate_exact_size(egui::vec2(width, 76.0), egui::Sense::click_and_drag());
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, 8.0, egui::Color32::from_rgb(0x1F, 0x29, 0x37));
+        // Strip thumbnail.
+        let thumb_width = rect.width() / THUMB_COUNT as f32;
+        for (index, thumb) in self.thumbs.iter().enumerate() {
+            let thumb_rect = egui::Rect::from_min_size(
+                egui::pos2(rect.left() + thumb_width * index as f32, rect.top() + 8.0),
+                egui::vec2(thumb_width - 2.0, rect.height() - 16.0),
+            );
+            match thumb {
+                Some(texture) => {
+                    painter.image(
+                        texture.id(),
+                        thumb_rect,
+                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                        egui::Color32::WHITE,
+                    );
+                }
+                None => {
+                    painter.rect_filled(thumb_rect, 4.0, egui::Color32::from_rgb(0x37, 0x47, 0x4F));
+                }
+            }
+        }
+        // Gelapkan di luar trim + bagian terhapus.
+        let dim = egui::Color32::from_black_alpha(170);
+        let trim_left = self.time_to_x(rect, self.edit.trim_start);
+        let trim_right = self.time_to_x(rect, self.edit.trim_end);
+        painter.rect_filled(
+            egui::Rect::from_min_max(rect.min, egui::pos2(trim_left, rect.bottom())),
+            0.0,
+            dim,
+        );
+        painter.rect_filled(
+            egui::Rect::from_min_max(egui::pos2(trim_right, rect.top()), rect.max),
+            0.0,
+            dim,
+        );
+        for range in &self.edit.removed_ranges {
+            let left = self.time_to_x(rect, range.start);
+            let right = self.time_to_x(rect, range.end);
+            painter.rect_filled(
+                egui::Rect::from_min_max(
+                    egui::pos2(left, rect.top()),
+                    egui::pos2(right, rect.bottom()),
+                ),
+                0.0,
+                egui::Color32::from_rgba_unmultiplied(0xDC, 0x26, 0x26, 120),
+            );
+        }
+        // Titik split.
+        for point in &self.split_points {
+            let x = self.time_to_x(rect, *point);
+            painter.line_segment(
+                [
+                    egui::pos2(x, rect.top() + 4.0),
+                    egui::pos2(x, rect.bottom() - 4.0),
+                ],
+                egui::Stroke::new(2.0, egui::Color32::from_rgb(0xF5, 0x9E, 0x0B)),
+            );
+        }
+        // Handle trim kiri/kanan.
+        for x in [trim_left, trim_right] {
+            let handle = egui::Rect::from_center_size(
+                egui::pos2(x, rect.center().y),
+                egui::vec2(14.0, rect.height() - 8.0),
+            );
+            painter.rect_filled(handle, 5.0, egui::Color32::WHITE);
+            painter.line_segment(
+                [
+                    egui::pos2(x, rect.center().y - 10.0),
+                    egui::pos2(x, rect.center().y + 10.0),
+                ],
+                egui::Stroke::new(2.0, egui::Color32::from_rgb(0x37, 0x47, 0x4F)),
+            );
+        }
+        // Playhead merah.
+        let playhead_x = self.time_to_x(rect, self.playhead);
+        painter.line_segment(
+            [
+                egui::pos2(playhead_x, rect.top()),
+                egui::pos2(playhead_x, rect.bottom()),
+            ],
+            egui::Stroke::new(3.0, egui::Color32::from_rgb(0xEF, 0x44, 0x44)),
+        );
+        painter.circle_filled(
+            egui::pos2(playhead_x, rect.top() + 7.0),
+            7.0,
+            egui::Color32::from_rgb(0xEF, 0x44, 0x44),
+        );
+
+        if response.drag_started()
+            && let Some(pointer) = response.interact_pointer_pos()
+        {
+            self.timeline_drag = Some(if (pointer.x - trim_left).abs() <= 12.0 {
+                self.push_undo();
+                TimelineDrag::TrimStart
+            } else if (pointer.x - trim_right).abs() <= 12.0 {
+                self.push_undo();
+                TimelineDrag::TrimEnd
+            } else {
+                TimelineDrag::Seek
+            });
+            self.playing = false;
+        }
+        if (response.dragged() || response.clicked())
+            && let Some(pointer) = response.interact_pointer_pos()
+        {
+            let time = self.x_to_time(rect, pointer.x);
+            match self.timeline_drag.unwrap_or(TimelineDrag::Seek) {
+                TimelineDrag::Seek => {
+                    self.playhead = time;
+                }
+                TimelineDrag::TrimStart => {
+                    let start = time.min(
+                        self.edit
+                            .trim_end
+                            .saturating_sub(Duration::from_millis(200)),
+                    );
+                    let _ = self.edit.set_trim(start, self.edit.trim_end);
+                    self.playhead = self.playhead.max(start);
+                }
+                TimelineDrag::TrimEnd => {
+                    let end = time.max(self.edit.trim_start + Duration::from_millis(200));
+                    let _ = self.edit.set_trim(self.edit.trim_start, end);
+                    self.playhead = self.playhead.min(end);
+                }
+            }
+            self.request_frame(true);
+        }
+        if response.drag_stopped() {
+            self.timeline_drag = None;
+        }
+    }
+
+    fn actions(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .button(format!("✂ {}", self.t("Split", "Split")))
+                .on_hover_text(self.t(
+                    "Bagi video di garis merah",
+                    "Split the video at the red line",
+                ))
+                .clicked()
+            {
+                if self.playhead > self.edit.trim_start
+                    && self.playhead < self.edit.trim_end
+                    && !self
+                        .split_points
+                        .iter()
+                        .any(|point| point.abs_diff(self.playhead) < Duration::from_millis(100))
+                {
+                    self.push_undo();
+                    self.split_points.push(self.playhead);
+                    self.split_points.sort();
+                    self.status = self
+                        .t(
+                            "Terbagi. Geser garis merah ke bagian yang mau dibuang, lalu Hapus Bagian.",
+                            "Split. Move the red line to the part to remove, then Delete Part.",
+                        )
+                        .to_string();
+                } else {
+                    self.status = self
+                        .t(
+                            "Geser garis merah ke tengah video dulu, lalu Split.",
+                            "Move the red line into the video first, then Split.",
+                        )
+                        .to_string();
+                }
+            }
+            if ui
+                .button(format!("🗑 {}", self.t("Hapus Bagian", "Delete Part")))
+                .on_hover_text(self.t(
+                    "Hapus bagian di garis merah (perlu Split dulu)",
+                    "Delete the part at the red line (Split first)",
+                ))
+                .clicked()
+            {
+                match segment_at(&self.edit, &self.split_points, self.playhead) {
+                    Some(segment) => {
+                        self.push_undo();
+                        if self.edit.add_cut(segment).is_ok() {
+                            self.status = format!(
+                                "{} {}–{} {}",
+                                self.t("Bagian", "Part"),
+                                format_mm_ss(segment.start),
+                                format_mm_ss(segment.end),
+                                self.t("dihapus dari hasil.", "removed from the result."),
+                            );
+                            self.playhead = segment.end.min(self.edit.trim_end);
+                            self.request_frame(true);
+                        }
+                    }
+                    None => {
+                        self.status = self
+                            .t(
+                                "Split dulu di dua sisi bagian yang mau dibuang, lalu letakkan garis merah di bagian itu.",
+                                "Split on both sides of the part to remove, then put the red line on that part.",
+                            )
+                            .to_string();
+                    }
+                }
+            }
+            ui.menu_button(
+                format!("⏩ {} {}", self.t("Kecepatan", "Speed"), self.edit.speed.label()),
+                |ui| {
+                    for speed in [
+                        PlaybackSpeed::Half,
+                        PlaybackSpeed::Normal,
+                        PlaybackSpeed::OneAndHalf,
+                        PlaybackSpeed::Double,
+                    ] {
+                        if ui
+                            .selectable_label(self.edit.speed == speed, speed.label())
+                            .clicked()
+                        {
+                            self.push_undo();
+                            self.edit.speed = speed;
+                            ui.close();
+                        }
+                    }
+                },
+            );
+            ui.menu_button(
+                format!(
+                    "🔊 {} {:.0}%",
+                    self.t("Audio", "Audio"),
+                    self.edit.effective_volume() * 100.0
+                ),
+                |ui| {
+                    ui.label(self.t(
+                        "Volume suara pada hasil export",
+                        "Audio volume in the exported result",
+                    ));
+                    let mut percent = (self.edit.volume * 100.0).round() as i32;
+                    let before = percent;
+                    ui.add(egui::Slider::new(&mut percent, 0..=200).suffix("%"));
+                    if percent != before {
+                        let _ = self.edit.set_volume(percent as f32 / 100.0);
+                    }
+                    let mut muted = self.edit.muted;
+                    if ui
+                        .checkbox(&mut muted, self.t("Bisukan suara", "Mute audio"))
+                        .changed()
+                    {
+                        self.push_undo();
+                        self.edit.muted = muted;
+                    }
+                },
+            );
+            let crop_label = if self.crop_mode {
+                format!("▣ {}", self.t("Crop: selesai", "Crop: done"))
+            } else if self.edit.crop.is_some() {
+                format!("▣ {}", self.t("Crop aktif", "Crop on"))
+            } else {
+                format!("▣ {}", self.t("Crop", "Crop"))
+            };
+            if ui
+                .selectable_label(self.crop_mode, crop_label)
+                .on_hover_text(self.t(
+                    "Seret sudut kotak di pratinjau untuk memotong gambar",
+                    "Drag the box corners on the preview to crop the picture",
+                ))
+                .clicked()
+            {
+                self.crop_mode = !self.crop_mode;
+                if self.crop_mode && self.edit.crop.is_none() {
+                    self.push_undo();
+                    let _ = self.edit.set_crop(Some(SourceRect {
+                        x: 0,
+                        y: 0,
+                        width: self.source_width,
+                        height: self.source_height,
+                    }));
+                }
+            }
+            if self.edit.crop.is_some()
+                && ui
+                    .button(self.t("Reset Crop", "Reset Crop"))
+                    .clicked()
+            {
+                self.push_undo();
+                let _ = self.edit.set_crop(None);
+                self.crop_mode = false;
+            }
+            ui.separator();
+            if ui
+                .add_enabled(!self.undo_stack.is_empty(), egui::Button::new("↩ Undo"))
+                .clicked()
+            {
+                self.undo();
+            }
+            if ui
+                .add_enabled(!self.redo_stack.is_empty(), egui::Button::new("↪ Redo"))
+                .clicked()
+            {
+                self.redo();
+            }
+        });
     }
 }
 
 impl eframe::App for VideoEditorApp {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        // Design + efek 4-state yang sama dengan Hub/Editor
-        // (master 3.4); F11 fullscreen (master 3.1).
+    fn ui(&mut self, root_ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx_owned = root_ui.ctx().clone();
+        let ctx = &ctx_owned;
         if !self.style_applied {
             self.style_applied = true;
-            let ctx = ui.ctx().clone();
-            let theme = crate::config::Config::load(&crate::config::default_config_path())
-                .map(|config| config.theme)
-                .unwrap_or_default();
-            let dark = theme.resolves_dark(ui.visuals().dark_mode);
-            crate::app::windows::apply_design(&ctx, dark);
-        }
-        if ui.input(|input| input.key_pressed(egui::Key::F11)) {
-            let fullscreen = ui.input(|input| input.viewport().fullscreen.unwrap_or(false));
-            ui.ctx()
-                .send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fullscreen));
-        }
-        if let Some(receiver) = &self.progress_rx {
-            while let Ok(line) = receiver.try_recv() {
-                if let Some(progress) =
-                    parse_ffmpeg_progress_line(&line, Some(self.edit.output_duration()))
-                    && let Some(percent) = progress.percent
-                {
-                    self.progress = (percent / 100.0) as f32;
-                }
-            }
-        }
-        if let Some(child) = &mut self.child
-            && let Ok(Some(status)) = child.try_wait()
-        {
-            self.status = if status.success() {
-                self.t(
-                    "Export selesai dan file output terverifikasi ada",
-                    "Export finished and the output file is verified present",
-                )
-                .to_string()
+            let dark = crate::app::windows::load_ui_prefs().theme != "light";
+            ctx.set_visuals(if dark {
+                egui::Visuals::dark()
             } else {
-                format!("{}: {status}", self.t("Export gagal", "Export failed"))
-            };
-            self.child = None;
-            self.progress = if status.success() { 1.0 } else { 0.0 };
+                egui::Visuals::light()
+            });
+            ctx.all_styles_mut(|style| {
+                style.spacing.button_padding = egui::vec2(14.0, 9.0);
+                style
+                    .text_styles
+                    .insert(egui::TextStyle::Button, egui::FontId::proportional(15.0));
+            });
         }
-        if self.playing {
-            let next = self.timeline.playhead + Duration::from_millis(100);
-            if next >= self.reader.info.duration {
-                self.playing = false;
-            } else {
-                self.timeline.scrub_to(next);
-                self.texture = None;
-            }
-            ui.ctx().request_repaint_after(Duration::from_millis(100));
+        self.poll_preview(ctx);
+        self.poll_export();
+        self.advance_playback();
+        self.request_frame(false);
+        // RC9 7: idle diam tanpa repaint continuous. Polling
+        // 250 ms hanya selama worker preview/thumbnail/FFmpeg
+        // belum selesai; playback/export tetap 33 ms.
+        let worker_pending = self.texture.is_none() && self.frame_error.is_none()
+            || self.thumbs.iter().any(|thumb| thumb.is_none())
+            || self.child_rx.is_some()
+            || self.export_rx.is_some();
+        if self.playing || self.exporting {
+            ctx.request_repaint_after(Duration::from_millis(33));
+        } else if worker_pending {
+            ctx.request_repaint_after(Duration::from_millis(250));
         }
 
-        egui::Panel::top("video-controls").show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                if ui
-                    .button(if self.playing { "Pause" } else { "Play" })
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .clicked()
-                {
-                    self.playing = !self.playing;
-                }
-                if ui
-                    .button("Frame -")
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .clicked()
-                {
-                    self.timeline.step_frames(-1);
-                    self.texture = None;
-                }
-                if ui
-                    .button("Frame +")
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .clicked()
-                {
-                    self.timeline.step_frames(1);
-                    self.texture = None;
-                }
-                let duration = self.reader.info.duration.as_secs_f64();
-                let mut playhead = self.timeline.playhead.as_secs_f64();
-                if ui
-                    .add(egui::Slider::new(&mut playhead, 0.0..=duration).text("Timeline"))
-                    .changed()
-                {
-                    self.timeline.scrub_to(Duration::from_secs_f64(playhead));
-                    self.texture = None;
-                }
-                if ui
-                    .button("Zoom +")
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .clicked()
-                {
-                    self.timeline.zoom_by(1.25);
-                }
-                if ui
-                    .button("Zoom -")
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .clicked()
-                {
-                    self.timeline.zoom_by(0.8);
-                }
+        egui::Panel::top("editor-header")
+            .exact_size(52.0)
+            .show(root_ui, |ui| {
+                ui.add_space(6.0);
+                self.header(ui, ctx);
             });
-            ui.horizontal_wrapped(|ui| {
-                ui.label("Trim");
-                ui.add(
-                    egui::DragValue::new(&mut self.trim_start)
-                        .speed(0.1)
-                        .prefix(crate::app::windows::tr("mulai ", "start ")),
-                );
-                ui.add(
-                    egui::DragValue::new(&mut self.trim_end)
-                        .speed(0.1)
-                        .prefix(crate::app::windows::tr("akhir ", "end ")),
-                );
-                ui.label(self.t("Potong tengah", "Cut middle"));
-                ui.add(
-                    egui::DragValue::new(&mut self.cut_start)
-                        .speed(0.1)
-                        .prefix(crate::app::windows::tr("mulai ", "start ")),
-                );
-                ui.add(
-                    egui::DragValue::new(&mut self.cut_end)
-                        .speed(0.1)
-                        .prefix(crate::app::windows::tr("akhir ", "end ")),
-                );
-            });
-            ui.horizontal_wrapped(|ui| {
-                ui.checkbox(&mut self.crop_enabled, "Crop")
-                    .on_hover_cursor(egui::CursorIcon::PointingHand);
-                for (index, label) in ["x", "y", "w", "h"].into_iter().enumerate() {
-                    ui.add(egui::DragValue::new(&mut self.crop[index]).prefix(format!("{label} ")));
-                }
-                ui.checkbox(&mut self.muted, "Mute")
-                    .on_hover_cursor(egui::CursorIcon::PointingHand);
-                ui.add(egui::Slider::new(&mut self.volume, 0.0..=2.0).text("Volume"));
-                egui::ComboBox::from_label(crate::app::windows::tr("Kecepatan", "Speed"))
-                    .selected_text(self.speed.label())
-                    .show_ui(ui, |ui| {
-                        for speed in [
-                            PlaybackSpeed::Half,
-                            PlaybackSpeed::Normal,
-                            PlaybackSpeed::OneAndHalf,
-                            PlaybackSpeed::Double,
-                        ] {
-                            ui.selectable_value(&mut self.speed, speed, speed.label());
-                        }
-                    });
-            });
+        egui::Panel::bottom("editor-bottom").show(root_ui, |ui| {
+            ui.add_space(6.0);
+            self.timeline(ui);
+            ui.add_space(6.0);
+            self.actions(ui);
+            ui.add_space(4.0);
+            if self.exporting {
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::ProgressBar::new(self.export_progress)
+                            .show_percentage()
+                            .desired_width(ui.available_width() - 130.0),
+                    );
+                    if self.export_cancel.is_some()
+                        && ui.button(self.t("Batalkan", "Cancel")).clicked()
+                        && let Some(cancel) = &self.export_cancel
+                    {
+                        cancel.store(true, Ordering::Relaxed);
+                        self.status = self
+                            .t("Membatalkan export...", "Cancelling export...")
+                            .to_string();
+                    }
+                });
+            }
+            ui.label(egui::RichText::new(&self.status).size(14.0));
+            ui.add_space(4.0);
         });
-        egui::Panel::bottom("video-export").show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                if ui
-                    .button("Export MP4")
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .clicked()
-                {
-                    self.export("mp4");
-                }
-                if ui
-                    .button("Lossless trim")
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .clicked()
-                {
-                    self.export("lossless");
-                }
-                ui.add(egui::Slider::new(&mut self.gif_fps, 5..=30).text("GIF FPS"));
-                ui.add(egui::Slider::new(&mut self.gif_width, 240..=1280).text(crate::app::windows::tr("GIF lebar", "GIF width")));
-                if ui
-                    .button("Export GIF")
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .clicked()
-                {
-                    self.export("gif");
-                }
-                if ui
-                    .button("Export WebM")
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .clicked()
-                {
-                    self.export("webm");
-                }
-                if ui
-                    .button("Remux fragmented MP4")
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .clicked()
-                {
-                    self.export("remux");
-                }
-                if self.child.is_some()
-                    && ui
-                        .button(self.t("Batalkan export", "Cancel export"))
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .clicked()
-                {
-                    if let Some(child) = &mut self.child {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                    }
-                    self.child = None;
-                    self.status = self.t("Export dibatalkan", "Export cancelled").to_string();
-                }
-            });
-            ui.add(egui::ProgressBar::new(self.progress).show_percentage());
-            ui.label(format!("{}: {}", self.t("Sumber", "Source"), self.source.display()));
-            ui.label(&self.status);
-            if let Some(error) = &self.frame_error {
-                ui.label(error);
-            }
-            ui.label(self.t(
-                "File sumber tidak ditimpa. Tanpa FFmpeg tidak ada klaim lossless trim.",
-                "The source file is never overwritten. Without FFmpeg there is no lossless-trim claim.",
-            ));
-        });
-        egui::CentralPanel::default().show(ui, |ui| {
-            if self.texture.is_none() {
-                match self.reader.frame_at(self.timeline.playhead) {
-                    Ok(frame) => {
-                        self.frame_error = None;
-                        let image = egui::ColorImage::from_rgba_unmultiplied(
-                            [frame.width as usize, frame.height as usize],
-                            &frame.rgba,
-                        );
-                        self.texture = Some(ui.ctx().load_texture(
-                            "luke-capture-video-preview",
-                            image,
-                            egui::TextureOptions::LINEAR,
-                        ));
-                    }
-                    Err(error) => {
-                        // Path lengkap + HRESULT, bukan diam-diam kosong.
-                        if self.frame_error.as_deref() != Some(error.as_str()) {
-                            crate::logging::log(&format!("Video editor preview gagal: {error}"));
-                        }
-                        self.frame_error = Some(error);
-                    }
-                }
-            }
-            if let Some(texture) = &self.texture {
-                let available = ui.available_size();
-                let scale = (available.x / self.reader.info.width as f32)
-                    .min(available.y / self.reader.info.height as f32)
-                    .min(1.0);
-                ui.image((
-                    texture.id(),
-                    egui::vec2(
-                        self.reader.info.width as f32 * scale,
-                        self.reader.info.height as f32 * scale,
-                    ),
-                ));
-            } else {
-                ui.label(format!(
-                    "{}: {}",
-                    self.t(
-                        "Preview frame tidak tersedia dari Media Foundation",
-                        "Preview frame unavailable from Media Foundation",
-                    ),
-                    self.source.display()
-                ));
-            }
+        egui::CentralPanel::default().show(root_ui, |ui| {
+            self.preview(ui);
         });
     }
 }

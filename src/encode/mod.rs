@@ -1109,16 +1109,19 @@ pub fn normalize_record_fps(requested_fps: u32) -> u32 {
     if requested_fps <= 24 { 24 } else { 30 }
 }
 
-/// Bitrate video wajar: 0 berarti estimasi 0,08 bit/piksel/frame; nilai
-/// eksplisit dijepit ke 300 kbit/s..=20 Mbit/s agar `MF_MT_AVG_BITRATE`
-/// tidak pernah nol/absurd (encoder MF menolak bitrate nol).
+/// Bitrate video wajar RC9: 0 berarti estimasi anti-burik
+/// (kurva sama dengan preset rekam: 720p30 ~5 Mbps); nilai
+/// eksplisit dijepit ke 300 kbit/s..=20 Mbit/s agar
+/// `MF_MT_AVG_BITRATE` tidak pernah nol/absurd.
 pub fn normalize_video_bitrate_bps(
     requested_bps: u32,
     dimensions: EncoderDimensions,
     fps: u32,
 ) -> u32 {
-    let estimate =
-        (dimensions.width as u64 * dimensions.height as u64 * fps.max(1) as u64 * 8 / 100) as u32;
+    let pixels = dimensions.width as f64 * dimensions.height as f64;
+    let estimate = (5_000_000.0
+        * (pixels / (1_280.0 * 720.0)).powf(0.55)
+        * (fps.clamp(1, 30) as f64 / 30.0).sqrt()) as u32;
     let chosen = if requested_bps == 0 {
         estimate
     } else {
@@ -1400,6 +1403,87 @@ pub fn scale_bgra_nearest_into(
     true
 }
 
+/// Downscale BGRA tajam RC9: rata-rata area (box filter dengan
+/// bobot pecahan tepi) bila mengecil, bilinear bila membesar.
+///
+/// Akar burik kedua RC8: nearest-neighbor 1366->1280 membuang
+/// piksel acak sehingga huruf teks patah/beralias. Area-average
+/// memakai semua piksel sumber; teks tetap terbaca sesudah
+/// downscale kecil. Biaya: satu lintasan atas piksel sumber,
+/// buffer tujuan dipakai ulang pemanggil.
+#[allow(clippy::too_many_arguments)]
+pub fn scale_bgra_sharp_into(
+    source: &[u8],
+    source_stride: usize,
+    source_width: u32,
+    source_height: u32,
+    target_width: u32,
+    target_height: u32,
+    out: &mut Vec<u8>,
+) -> bool {
+    if source_width == 0 || source_height == 0 || target_width == 0 || target_height == 0 {
+        return false;
+    }
+    let (sw, sh) = (source_width as usize, source_height as usize);
+    let (tw, th) = (target_width as usize, target_height as usize);
+    if source_stride < sw * 4 || source.len() < source_stride * (sh - 1) + sw * 4 {
+        return false;
+    }
+    out.resize(tw * th * 4, 0);
+    if tw == sw && th == sh {
+        for y in 0..sh {
+            out[y * tw * 4..(y + 1) * tw * 4]
+                .copy_from_slice(&source[y * source_stride..y * source_stride + sw * 4]);
+        }
+        return true;
+    }
+    let x_ratio = sw as f64 / tw as f64;
+    let y_ratio = sh as f64 / th as f64;
+    for ty in 0..th {
+        // Rentang sumber vertikal [y0, y1) untuk baris tujuan ini.
+        let y0 = ty as f64 * y_ratio;
+        let y1 = ((ty + 1) as f64 * y_ratio).min(sh as f64);
+        let sy_start = y0.floor() as usize;
+        let sy_end = (y1.ceil() as usize).min(sh).max(sy_start + 1);
+        for tx in 0..tw {
+            let x0 = tx as f64 * x_ratio;
+            let x1 = ((tx + 1) as f64 * x_ratio).min(sw as f64);
+            let sx_start = x0.floor() as usize;
+            let sx_end = (x1.ceil() as usize).min(sw).max(sx_start + 1);
+            let mut acc = [0.0f64; 4];
+            let mut weight_sum = 0.0f64;
+            for sy in sy_start..sy_end {
+                let wy = (y1.min((sy + 1) as f64) - y0.max(sy as f64)).max(0.0);
+                if wy <= 0.0 {
+                    continue;
+                }
+                let row = sy * source_stride;
+                for sx in sx_start..sx_end {
+                    let wx = (x1.min((sx + 1) as f64) - x0.max(sx as f64)).max(0.0);
+                    if wx <= 0.0 {
+                        continue;
+                    }
+                    let weight = wx * wy;
+                    let pixel = row + sx * 4;
+                    for channel in 0..4 {
+                        acc[channel] += source[pixel + channel] as f64 * weight;
+                    }
+                    weight_sum += weight;
+                }
+            }
+            let dst = (ty * tw + tx) * 4;
+            if weight_sum > 0.0 {
+                for channel in 0..4 {
+                    out[dst + channel] =
+                        (acc[channel] / weight_sum).round().clamp(0.0, 255.0) as u8;
+                }
+            }
+            out[dst + 3] = 255;
+        }
+    }
+    true
+}
+
 /// Kompatibilitas API lama. Input yang terlalu pendek atau dimensi tidak
 /// valid menghasilkan buffer hitam berukuran benar, bukan panic.
 pub fn rgba_to_nv12(rgba: &[u8], width: u32, height: u32) -> Vec<u8> {
@@ -1421,7 +1505,7 @@ pub fn rgba_to_nv12(rgba: &[u8], width: u32, height: u32) -> Vec<u8> {
 /// Frame baru dialokasikan sekali lalu dibagikan ke cache + antrean encoder.
 #[derive(Debug, Default)]
 pub struct Nv12FrameCache {
-    frame: Option<Arc<[u8]>>,
+    frame: Option<Arc<Vec<u8>>>,
     dimensions: Option<EncoderDimensions>,
     conversions: u64,
     reuses: u64,
@@ -1451,13 +1535,27 @@ impl Nv12FrameCache {
         source_stride: usize,
         width: u32,
         height: u32,
-    ) -> Option<Arc<[u8]>> {
+    ) -> Option<Arc<Vec<u8>>> {
         let dimensions = normalize_encoder_dimensions(width, height)?;
-        let mut buffer = vec![0u8; dimensions.nv12_len()];
+        // RC9: pakai ulang alokasi frame lama bila Arc-nya sudah
+        // unik (encoder selesai), kurangi alokasi per frame.
+        let mut buffer = match self.frame.take() {
+            Some(old) => match Arc::try_unwrap(old) {
+                Ok(mut vec) => {
+                    vec.resize(dimensions.nv12_len(), 0);
+                    vec
+                }
+                Err(shared) => {
+                    self.frame = Some(shared);
+                    vec![0u8; dimensions.nv12_len()]
+                }
+            },
+            None => vec![0u8; dimensions.nv12_len()],
+        };
         if !convert_to_nv12_into(bgra, source_stride, dimensions, 2, &mut buffer) {
             return None;
         }
-        let frame: Arc<[u8]> = Arc::from(buffer);
+        let frame: Arc<Vec<u8>> = Arc::new(buffer);
         self.frame = Some(frame.clone());
         self.dimensions = Some(dimensions);
         self.conversions = self.conversions.saturating_add(1);
@@ -1466,7 +1564,7 @@ impl Nv12FrameCache {
 
     /// Frame terakhir untuk slot idle; `None` bila belum ada frame sama
     /// sekali (pemanggil menunggu frame pertama, tidak menulis hitam).
-    pub fn reuse_idle(&mut self) -> Option<Arc<[u8]>> {
+    pub fn reuse_idle(&mut self) -> Option<Arc<Vec<u8>>> {
         let frame = self.frame.clone()?;
         self.reuses = self.reuses.saturating_add(1);
         Some(frame)
@@ -1904,7 +2002,7 @@ mod nv12_tests {
         assert_eq!(normalize_record_fps(0), 24);
 
         let dims = normalize_encoder_dimensions(1280, 720).unwrap();
-        assert_eq!(normalize_video_bitrate_bps(0, dims, 30), 2_211_840);
+        assert_eq!(normalize_video_bitrate_bps(0, dims, 30), 5_000_000);
         assert_eq!(normalize_video_bitrate_bps(10, dims, 30), 300_000);
         assert_eq!(
             normalize_video_bitrate_bps(99_000_000, dims, 30),
@@ -2177,5 +2275,23 @@ mod nv12_tests {
             0xC00D_36B3u32 as i32,
         );
         assert!(error.to_string().contains("0xC00D36B3"));
+    }
+    #[test]
+    fn scale_sharp_area_average_tidak_membuang_piksel() {
+        // 4x1 hitam-putih bergantian -> 2x1 harus abu-abu 128
+        // (area average), bukan hitam/putih nearest.
+        let mut source = Vec::new();
+        for value in [0u8, 255, 0, 255] {
+            source.extend_from_slice(&[value, value, value, 255]);
+        }
+        let mut out = Vec::new();
+        assert!(scale_bgra_sharp_into(&source, 16, 4, 1, 2, 1, &mut out));
+        assert_eq!(out[0], 128);
+        assert_eq!(out[4], 128);
+        // Identitas menyalin persis.
+        assert!(scale_bgra_sharp_into(&source, 16, 4, 1, 4, 1, &mut out));
+        assert_eq!(out, source);
+        // Buffer tidak valid gagal, bukan panic.
+        assert!(!scale_bgra_sharp_into(&source, 4, 4, 1, 2, 1, &mut out));
     }
 }

@@ -12,7 +12,7 @@ use super::windows::{
 };
 use crate::audio::windows::WasapiCapture;
 use crate::audio::{
-    SourceSettings, StereoSampleQueue, canonical_audio_timestamp_hns, f32_slice_to_i16,
+    MicAgc, SourceSettings, StereoSampleQueue, canonical_audio_timestamp_hns, f32_slice_to_i16,
     mix_system_and_microphone,
 };
 use crate::capture::windows::{VideoCaptureSession, windows_build_number};
@@ -22,7 +22,7 @@ use crate::encode::windows::{Mp4Writer, validate_mp4};
 use crate::encode::{
     DropCounterGate, Mp4FinalizeReport, Mp4ValidationError, Nv12FrameCache, PartialFileAction,
     classify_partial_file, drop_badge_visible, format_record_timer, remove_empty_review_files,
-    remove_file_if_empty, scale_bgra_nearest_into,
+    remove_file_if_empty, scale_bgra_sharp_into,
 };
 use crate::geometry::Rect;
 use std::path::{Path, PathBuf};
@@ -57,6 +57,12 @@ struct RecordState {
     /// Set when the countdown ends and recording actually starts; capture,
     /// audio, and the toolbar timer all share this instant as t=0.
     gate_open: Mutex<Option<Instant>>,
+    /// RC9: titik nol PTS dari QueryPerformanceCounter (jam
+    /// monotonik resolusi tinggi Windows). Timestamp frame
+    /// selalu waktu nyata sejak gate/frame pertama, bukan
+    /// hitungan frame x durasi tetap — akar slow-mo bila FPS
+    /// nyata di bawah target.
+    gate_qpc: Mutex<Option<i64>>,
     gate_unix_ms: AtomicU64,
     mic_peak: AtomicU32,
     system_peak: AtomicU32,
@@ -64,6 +70,36 @@ struct RecordState {
     /// Peringatan mikrofon kosong/akses ditolak (RC8 1.2),
     /// ditampilkan di Review sesudah Stop.
     mic_warning: Mutex<Option<String>>,
+    /// S065: badge toolbar saat mic aktif tetapi sinyal kosong
+    /// >2 detik, terlihat SAAT merekam (bukan hanya Review).
+    mic_silent: AtomicBool,
+    /// Peringatan capture fatal (ACCESS_LOST gagal reopen):
+    /// rekaman berhenti aman + finalize, pesan tampil di Review.
+    capture_warning: Mutex<Option<String>>,
+}
+
+/// Frekuensi QPC (tick/detik), dibaca sekali.
+fn qpc_frequency() -> i64 {
+    static FREQUENCY: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    *FREQUENCY.get_or_init(|| {
+        let mut frequency: i64 = 0;
+        // SAFETY: pointer lokal valid selama pemanggilan.
+        let ok = unsafe {
+            windows::Win32::System::Performance::QueryPerformanceFrequency(&mut frequency)
+        };
+        if ok.is_ok() && frequency > 0 {
+            frequency
+        } else {
+            10_000_000
+        }
+    })
+}
+
+fn qpc_now() -> i64 {
+    let mut counter: i64 = 0;
+    // SAFETY: pointer lokal valid selama pemanggilan.
+    let _ = unsafe { windows::Win32::System::Performance::QueryPerformanceCounter(&mut counter) };
+    counter
 }
 
 impl RecordState {
@@ -103,6 +139,17 @@ impl RecordState {
     }
 
     fn active_elapsed(&self, paused_total: Duration) -> Duration {
+        // PTS real-time QPC sejak gate dibuka; Instant hanya
+        // fallback bila QPC tidak tersedia.
+        if let Ok(gate) = self.gate_qpc.lock()
+            && let Some(started) = *gate
+        {
+            let ticks = qpc_now().saturating_sub(started).max(0) as u128;
+            let elapsed = Duration::from_nanos(
+                (ticks * 1_000_000_000 / qpc_frequency().max(1) as u128) as u64,
+            );
+            return elapsed.saturating_sub(paused_total);
+        }
         self.gate_open
             .lock()
             .ok()
@@ -116,7 +163,7 @@ enum Packet {
     /// NV12 frame shared with the idle cache: resending an idle frame
     /// is an `Arc` clone, never a frame copy or reconversion.
     Video {
-        nv12: Arc<[u8]>,
+        nv12: Arc<Vec<u8>>,
         timestamp_hns: i64,
     },
     Audio {
@@ -144,6 +191,7 @@ impl std::fmt::Display for EncodeFailure {
 
 /// `--record [x y width height] [--ask-save]`
 pub fn run_record(args: &[String]) -> Result<(), String> {
+    // SAFETY: objek kernel bernama Local\ milik sesi pengguna; handle ditutup pada jalur yang sama, tanpa berbagi pointer.
     unsafe {
         let event = CreateEventW(None, true, false, w!("Local\\LukeCapture.RecordStop"))
             .map_err(|error| error.to_string())?;
@@ -303,7 +351,7 @@ fn run_record_inner(args: &[String]) -> Result<(), String> {
     // default-nya OFF (penyebab kursor hilang di rekaman).
     let include_cursor = config.recording.show_cursor;
     let capture = std::thread::spawn(move || -> Result<(), String> {
-        let (session, _backend) =
+        let (mut session, _backend) =
             match VideoCaptureSession::open(rect, include_cursor, capture_gdi_cursor) {
                 Ok(opened) => opened,
                 Err(error) => {
@@ -350,11 +398,17 @@ fn run_record_inner(args: &[String]) -> Result<(), String> {
         }
         // Pacing dengan waitable timer presisi, bukan busy-spin/sleep
         // polling kasar. Bila timer gagal dibuat, fallback sleep singkat.
+        // SAFETY: objek kernel bernama Local\ milik sesi pengguna; handle ditutup pada jalur yang sama, tanpa berbagi pointer.
         let pace_timer = unsafe { CreateWaitableTimerW(None, false, None).ok() };
         let mut drop_armed_seen = false;
         let mut paused_total = Duration::ZERO;
         let mut pause_started: Option<Instant> = None;
         let mut capture_error_logged = false;
+        let mut consecutive_errors: u32 = 0;
+        // Epoch PTS: timestamp frame pertama yang benar-benar
+        // terkirim menjadi 0, sehingga stall inisialisasi tidak
+        // menggeser timeline/durasi hasil.
+        let mut epoch_hns: Option<i64> = None;
         while !capture_state.stop.load(Ordering::Relaxed) {
             if capture_state.paused.load(Ordering::Relaxed) {
                 if pause_started.is_none() {
@@ -390,9 +444,10 @@ fn run_record_inner(args: &[String]) -> Result<(), String> {
             if decision.skipped_slots > 0 {
                 capture_state.note_drops(decision.skipped_slots);
             }
-            let frame: Option<Arc<[u8]>> = match session.next_frame_bgra_into(&mut bgra) {
+            let frame: Option<Arc<Vec<u8>>> = match session.next_frame_bgra_into(&mut bgra) {
                 Ok(Some(info)) => {
                     capture_error_logged = false;
+                    consecutive_errors = 0;
                     convert_capture_frame(
                         &mut cache,
                         &bgra,
@@ -409,8 +464,12 @@ fn run_record_inner(args: &[String]) -> Result<(), String> {
                 // next slot retries instead of writing black.
                 Ok(None) => cache.reuse_idle(),
                 Err(error) => {
-                    // Monitor/device change: keep the timeline alive
-                    // with the cached frame instead of panicking.
+                    // ACCESS_LOST sudah dicoba reopen di sesi
+                    // capture; error di sini berarti reopen gagal
+                    // atau error beruntun. Berhenti aman +
+                    // finalize + pesan jelas, bukan freeze frame
+                    // selamanya (M1/S052).
+                    consecutive_errors += 1;
                     if !capture_error_logged {
                         crate::logging::log(&format!(
                             "Capture frame gagal, memakai frame terakhir: {error}"
@@ -418,6 +477,19 @@ fn run_record_inner(args: &[String]) -> Result<(), String> {
                         capture_error_logged = true;
                     }
                     capture_state.note_drops(1);
+                    if error.contains("gagal dibuka ulang") || consecutive_errors > 90 {
+                        if let Ok(mut slot) = capture_state.capture_warning.lock() {
+                            *slot = Some(format!(
+                                "{}: {error}",
+                                tr(
+                                    "Layar berhenti dapat ditangkap (perangkat berubah/layar terkunci); rekaman dihentikan aman dan hasil sampai titik ini dipertahankan",
+                                    "Screen capture stopped (device changed/screen locked); recording was stopped safely and the result up to this point was kept",
+                                )
+                            ));
+                        }
+                        capture_state.stop.store(true, Ordering::Relaxed);
+                        break;
+                    }
                     cache.reuse_idle()
                 }
             };
@@ -430,9 +502,10 @@ fn run_record_inner(args: &[String]) -> Result<(), String> {
                 }
                 continue;
             };
+            let epoch = *epoch_hns.get_or_insert(decision.timestamp_hns);
             let packet = Packet::Video {
                 nv12,
-                timestamp_hns: decision.timestamp_hns,
+                timestamp_hns: decision.timestamp_hns - epoch,
             };
             match capture_sender.try_send(packet) {
                 Ok(()) => {
@@ -445,6 +518,7 @@ fn run_record_inner(args: &[String]) -> Result<(), String> {
             }
         }
         if let Some(timer) = pace_timer {
+            // SAFETY: WASAPI: interface COM dimiliki thread audio ini; buffer perangkat hanya diakses antara GetBuffer/ReleaseBuffer.
             unsafe {
                 let _ = CloseHandle(timer);
             }
@@ -461,18 +535,19 @@ fn run_record_inner(args: &[String]) -> Result<(), String> {
 
     let audio_state = state.clone();
     let audio_sender = sender.clone();
-    // RC7 Tahap 2: gain slider volume Pre-Record (0-150% + mute)
-    // diterapkan ke PCM WASAPI di mixer, sebelum masuk encoder.
+    // Gain slider Pre-Record: sistem 0-150%, mic 0-300% RC9,
+    // diterapkan ke PCM WASAPI di mixer sebelum encoder.
     let system_settings = SourceSettings::from_volume_percent(
         config.recording.system_volume_percent,
         config.recording.system_muted,
     );
-    let microphone_settings = SourceSettings::from_volume_percent(
+    let microphone_settings = SourceSettings::from_mic_volume_percent(
         config.recording.microphone_volume_percent,
         config.recording.microphone_muted,
     );
+    let microphone_agc_enabled = config.recording.microphone_agc;
     crate::logging::log(&format!(
-        "record: volume sistem {}%{} mikrofon {}%{}",
+        "record: volume sistem {}%{} mikrofon {}%{} agc={}",
         config.recording.system_volume_percent,
         if config.recording.system_muted {
             " (mute)"
@@ -485,6 +560,7 @@ fn run_record_inner(args: &[String]) -> Result<(), String> {
         } else {
             ""
         },
+        microphone_agc_enabled,
     ));
     let loopback_device_id = config.recording.loopback_device_id.clone();
     let microphone_device_id = config.recording.microphone_device_id.clone();
@@ -500,12 +576,47 @@ fn run_record_inner(args: &[String]) -> Result<(), String> {
                 None
             }
         };
-        let microphone = match WasapiCapture::microphone_device(&microphone_device_id) {
+        // M6: mic terpilih dicabut/tidak tersedia -> fallback ke
+        // mikrofon default Windows + notifikasi, bukan diam
+        // tanpa suara mic.
+        let mut microphone = match WasapiCapture::microphone_device(&microphone_device_id) {
             Ok(capture) => Some(capture),
             Err(error) => {
                 crate::logging::log(&format!("record: mikrofon gagal dibuka: {error}"));
-                if audio_state.microphone.load(Ordering::Relaxed)
+                let fallback = if microphone_device_id.trim().is_empty() {
+                    None
+                } else {
+                    match WasapiCapture::microphone_device("") {
+                        Ok(capture) => {
+                            crate::logging::log(
+                                "record: memakai mikrofon default Windows sebagai fallback",
+                            );
+                            if audio_state.microphone.load(Ordering::Relaxed)
+                                && let Ok(mut slot) = audio_state.mic_warning.lock()
+                                && slot.is_none()
+                            {
+                                *slot = Some(
+                                    tr(
+                                        "Mikrofon terpilih tidak tersedia (mungkin dicabut); memakai mikrofon default Windows",
+                                        "The selected microphone is unavailable (possibly unplugged); using the Windows default microphone",
+                                    )
+                                    .to_string(),
+                                );
+                            }
+                            Some(capture)
+                        }
+                        Err(fallback_error) => {
+                            crate::logging::log(&format!(
+                                "record: fallback mikrofon default juga gagal: {fallback_error}"
+                            ));
+                            None
+                        }
+                    }
+                };
+                if fallback.is_none()
+                    && audio_state.microphone.load(Ordering::Relaxed)
                     && let Ok(mut slot) = audio_state.mic_warning.lock()
+                    && slot.is_none()
                 {
                     *slot = Some(format!(
                         "{}: {error}",
@@ -515,9 +626,11 @@ fn run_record_inner(args: &[String]) -> Result<(), String> {
                         )
                     ));
                 }
-                None
+                fallback
             }
         };
+        let mut mic_fallback_tried = microphone_device_id.trim().is_empty();
+        let mut mic_agc = MicAgc::new();
         if !audio_state.wait_for_gate() {
             return;
         }
@@ -556,14 +669,72 @@ fn run_record_inner(args: &[String]) -> Result<(), String> {
             } else {
                 Vec::new()
             };
-            let mic_samples = if audio_state.microphone.load(Ordering::Relaxed) {
-                microphone
-                    .as_ref()
-                    .and_then(|capture| capture.read_normalized().ok())
-                    .unwrap_or_default()
+            let mut mic_samples = if audio_state.microphone.load(Ordering::Relaxed) {
+                match microphone.as_ref().map(|capture| capture.read_normalized()) {
+                    Some(Ok(samples)) => samples,
+                    Some(Err(error)) => {
+                        // M6 tengah rekam: device dicabut
+                        // (AUDCLNT_E_DEVICE_INVALIDATED). Coba
+                        // default Windows sekali + notifikasi
+                        // badge/Review, timeline tetap jalan.
+                        crate::logging::log(&format!(
+                            "record: baca mikrofon gagal ({error}), mencoba fallback default"
+                        ));
+                        microphone = None;
+                        if !mic_fallback_tried {
+                            mic_fallback_tried = true;
+                            match WasapiCapture::microphone_device("") {
+                                Ok(capture) => {
+                                    microphone = Some(capture);
+                                    if let Ok(mut slot) = audio_state.mic_warning.lock()
+                                        && slot.is_none()
+                                    {
+                                        *slot = Some(
+                                            tr(
+                                                "Mikrofon terputus di tengah rekaman; beralih ke mikrofon default Windows",
+                                                "The microphone disconnected during recording; switched to the Windows default microphone",
+                                            )
+                                            .to_string(),
+                                        );
+                                    }
+                                    toast(
+                                        "Luke Capture",
+                                        tr(
+                                            "Mikrofon terputus; memakai mikrofon default Windows",
+                                            "Microphone disconnected; using the Windows default microphone",
+                                        ),
+                                    );
+                                }
+                                Err(fallback_error) => {
+                                    crate::logging::log(&format!(
+                                        "record: fallback mikrofon default gagal: {fallback_error}"
+                                    ));
+                                    if let Ok(mut slot) = audio_state.mic_warning.lock()
+                                        && slot.is_none()
+                                    {
+                                        *slot = Some(format!(
+                                            "{}: {error}",
+                                            tr(
+                                                "Mikrofon terputus di tengah rekaman dan mikrofon default tidak tersedia; sisa rekaman tanpa suara mikrofon",
+                                                "The microphone disconnected during recording and no default microphone is available; the rest has no microphone audio",
+                                            )
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        Vec::new()
+                    }
+                    None => Vec::new(),
+                }
             } else {
                 Vec::new()
             };
+            // AGC ringan RC9 sebelum mixer (total gain dibatasi
+            // 300% bersama slider; soft limiter di mixer).
+            if microphone_agc_enabled && !microphone_settings.muted {
+                mic_agc.process(&mut mic_samples, microphone_settings.effective_gain());
+            }
             // Peak toolbar menunjukkan level sesudah gain/mute,
             // sama dengan yang benar-benar masuk encoder.
             audio_state.system_peak.store(
@@ -578,27 +749,40 @@ fn run_record_inner(args: &[String]) -> Result<(), String> {
                     .to_bits(),
                 Ordering::Relaxed,
             );
-            // Deteksi mikrofon kosong: aktif tetapi sinyal nol
-            // terus >2 detik (perangkat virtual/salah pilih).
+            // S065: mikrofon aktif tetapi sinyal kosong >2 detik
+            // -> badge toolbar SAAT merekam + peringatan Review.
+            // Berlaku juga sesudah sinyal pernah ada (mic dicabut
+            // di tengah), bukan hanya sejak awal.
             if audio_state.microphone.load(Ordering::Relaxed) && microphone.is_some() {
-                if peak_of(&mic_samples) > 0.0 {
+                if peak_of(&mic_samples) > 0.000_1 {
                     mic_signal_seen = true;
                     mic_silent_since = None;
-                } else if !mic_signal_seen {
+                    audio_state.mic_silent.store(false, Ordering::Relaxed);
+                } else {
                     let since = *mic_silent_since.get_or_insert_with(Instant::now);
-                    if since.elapsed() > Duration::from_secs(2)
-                        && let Ok(mut slot) = audio_state.mic_warning.lock()
-                        && slot.is_none()
-                    {
-                        *slot = Some(
-                            tr(
-                                "Mikrofon aktif tetapi sinyalnya kosong selama rekaman (mungkin perangkat virtual/salah pilih); periksa pilihan mikrofon di layar sebelum rekam",
-                                "The microphone was on but its signal stayed empty during recording (possibly a virtual/wrong device); check the microphone choice on the pre-record screen",
-                            )
-                            .to_string(),
-                        );
+                    if since.elapsed() > Duration::from_secs(2) {
+                        if !audio_state.mic_silent.swap(true, Ordering::Relaxed) {
+                            crate::logging::log(
+                                "record: sinyal mikrofon kosong >2 detik, badge toolbar ditampilkan",
+                            );
+                        }
+                        if !mic_signal_seen
+                            && let Ok(mut slot) = audio_state.mic_warning.lock()
+                            && slot.is_none()
+                        {
+                            *slot = Some(
+                                tr(
+                                    "Mikrofon aktif tetapi sinyalnya kosong selama rekaman (mungkin perangkat virtual/salah pilih); periksa pilihan mikrofon di layar sebelum rekam",
+                                    "The microphone was on but its signal stayed empty during recording (possibly a virtual/wrong device); check the microphone choice on the pre-record screen",
+                                )
+                                .to_string(),
+                            );
+                        }
                     }
                 }
+            } else {
+                audio_state.mic_silent.store(false, Ordering::Relaxed);
+                mic_silent_since = None;
             }
             // Mix SEMUA sampel yang tiba lalu antrekan; iterasi
             // ini mengambil tepat sebanyak frame yang dibutuhkan
@@ -643,6 +827,7 @@ fn run_record_inner(args: &[String]) -> Result<(), String> {
     });
 
     let stop_event_state = state.clone();
+    // SAFETY: thread baru memiliki data yang dipindah ke dalamnya; COM/Win32 diinisialisasi dan dilepas di thread itu sendiri.
     std::thread::spawn(move || unsafe {
         if let Ok(event) = OpenEventW(EVENT_ALL_ACCESS, false, w!("Local\\LukeCapture.RecordStop"))
         {
@@ -747,9 +932,21 @@ fn run_record_inner(args: &[String]) -> Result<(), String> {
     let toolbar = std::thread::spawn(move || run_toolbar(toolbar_state));
     // Open the gate: recording starts now for every thread at once.
     state.gate_unix_ms.store(unix_ms_now(), Ordering::Relaxed);
+    if let Ok(mut gate) = state.gate_qpc.lock() {
+        *gate = Some(qpc_now());
+    }
     if let Ok(mut gate) = state.gate_open.lock() {
         *gate = Some(Instant::now());
     }
+    crate::logging::log(&format!(
+        "record: gate dibuka, PTS QPC freq={} preset={} {}x{} fps={} bitrate={}",
+        qpc_frequency(),
+        preset.name(),
+        resolved.width,
+        resolved.height,
+        resolved.fps,
+        resolved.video_bitrate_bps
+    ));
 
     drop(sender);
     let capture_result = capture
@@ -876,7 +1073,19 @@ fn run_record_inner(args: &[String]) -> Result<(), String> {
         ));
     }
     let _ = remove_empty_review_files(&crate::paths::review_temp_dir());
-    let mic_warning = state.mic_warning.lock().ok().and_then(|slot| slot.clone());
+    let mic_warning = {
+        let capture_warning = state
+            .capture_warning
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone());
+        let mic_warning = state.mic_warning.lock().ok().and_then(|slot| slot.clone());
+        match (capture_warning, mic_warning) {
+            (Some(capture), Some(mic)) => Some(format!("{capture}\n{mic}")),
+            (Some(capture), None) => Some(capture),
+            (None, mic) => mic,
+        }
+    };
     review_recording(
         review_path,
         final_path,
@@ -886,12 +1095,14 @@ fn run_record_inner(args: &[String]) -> Result<(), String> {
         &report,
         mic_warning,
         true,
+        None,
     );
     Ok(())
 }
 
-/// Konversi satu frame BGRA capture ke NV12 cache, dengan scaling
-/// nearest sekali bila ukuran capture != ukuran encoder (preset).
+/// Konversi satu frame BGRA capture ke NV12 cache, dengan
+/// downscale area-average tajam RC9 bila ukuran capture !=
+/// ukuran encoder (nearest lama membuat teks patah/burik).
 #[allow(clippy::too_many_arguments)]
 fn convert_capture_frame(
     cache: &mut Nv12FrameCache,
@@ -902,10 +1113,10 @@ fn convert_capture_frame(
     stride: usize,
     target_width: u32,
     target_height: u32,
-) -> Option<Arc<[u8]>> {
+) -> Option<Arc<Vec<u8>>> {
     if width == target_width && height == target_height {
         cache.convert_bgra(bgra, stride, width, height)
-    } else if scale_bgra_nearest_into(
+    } else if scale_bgra_sharp_into(
         bgra,
         stride,
         width,
@@ -934,6 +1145,7 @@ fn pace_wait(timer: Option<HANDLE>, wait: Duration) {
     }
     if let Some(timer) = timer {
         let due_hns = -((wait.as_nanos() / 100).max(1) as i64);
+        // SAFETY: objek kernel bernama Local\ milik sesi pengguna; handle ditutup pada jalur yang sama, tanpa berbagi pointer.
         let set = unsafe { SetWaitableTimer(timer, &due_hns, 0, None, None, false) };
         if set.is_ok() {
             let timeout_ms = (wait.as_millis() as u32).saturating_add(100);
@@ -1125,14 +1337,25 @@ pub fn run_trim_test(mp4: PathBuf) -> Result<(), String> {
 /// dijalankan ulang dari berkasnya, jadi ringkasan/thumbnail sama
 /// seperti pasca-Stop. Berkas sumber tidak diubah sampai pengguna
 /// memilih Simpan/Simpan Sebagai/Buang di layar Review.
-pub fn run_review_file(path: PathBuf) -> Result<(), String> {
+pub fn run_review_file(path: PathBuf, saved: bool) -> Result<(), String> {
     if !path.is_file() {
         return Err(format!(
-            "Berkas rekaman tidak ditemukan: {}",
+            "{}: {}",
+            tr("Berkas rekaman tidak ditemukan", "Recording file not found"),
             path.display()
         ));
     }
-    let validation = validate_mp4(&path).map_err(|error| error.to_string())?;
+    // S145b: galat validasi selalu memuat path lengkap berkas.
+    let validation = validate_mp4(&path).map_err(|error| {
+        format!(
+            "{}: {}\n{error}",
+            tr(
+                "Berkas rekaman tidak dapat dibuka",
+                "Could not open recording file"
+            ),
+            path.display()
+        )
+    })?;
     let report = Mp4FinalizeReport {
         validation,
         encoder_mode: crate::encode::EncoderMode::Software,
@@ -1148,12 +1371,19 @@ pub fn run_review_file(path: PathBuf) -> Result<(), String> {
         .file_stem()
         .map(|value| value.to_string_lossy().into_owned())
         .unwrap_or_else(|| "recording".to_string());
-    let default_path = output_dir.join(format!("{stem}.mp4"));
+    // Berkas tersimpan (kembali dari editor): Review tahu file
+    // sudah tersimpan, Buang nonaktif, tidak menghapus file user.
+    let default_path = if saved {
+        path.clone()
+    } else {
+        output_dir.join(format!("{stem}.mp4"))
+    };
     let telemetry = crate::telemetry::Telemetry {
         width: report.validation.video_width,
         height: report.validation.video_height,
         events: Vec::new(),
     };
+    let initial_saved = saved.then(|| path.clone());
     review_recording(
         path,
         default_path,
@@ -1164,6 +1394,7 @@ pub fn run_review_file(path: PathBuf) -> Result<(), String> {
         None,
         // --review: statistik frame sintetis 0 tidak ditampilkan.
         false,
+        initial_saved,
     );
     Ok(())
 }
@@ -1183,6 +1414,7 @@ fn review_recording(
     report: &Mp4FinalizeReport,
     mic_warning: Option<String>,
     show_frame_stats: bool,
+    initial_saved: Option<PathBuf>,
 ) {
     let validation = &report.validation;
     let summary = format!(
@@ -1271,7 +1503,7 @@ fn review_recording(
         summary,
         thumbnail,
         texture: None,
-        saved_path: None,
+        saved_path: initial_saved,
         mic_warning: mic_warning.clone(),
         status: String::new(),
         play_error: None,
@@ -1495,7 +1727,11 @@ impl ReviewApp {
 
     fn edit_trim(&mut self) {
         let path = self.current_path().display().to_string();
-        spawn_mode_args_list("--video-editor", &[&path]);
+        if self.saved_path.is_some() {
+            spawn_mode_args_list("--video-editor", &[&path, "--from-review", "--saved"]);
+        } else {
+            spawn_mode_args_list("--video-editor", &[&path, "--from-review"]);
+        }
         self.finished = true;
     }
 
@@ -1891,6 +2127,7 @@ fn review_fallback_dialog(
 /// kode <= 32 pada kegagalan dan dapat ditangani.
 fn play_video(path: &Path) -> Result<(), String> {
     let wide: Vec<u16> = path.to_string_lossy().encode_utf16().chain([0]).collect();
+    // SAFETY: Win32 UI/shell: handle milik proses ini atau diterima dari OS selama pemanggilan; string UTF-16 null-terminated dan hidup selama pemanggilan sinkron.
     let result = unsafe {
         ShellExecuteW(
             None,
@@ -2146,7 +2383,7 @@ static TOOLBAR_PRESSED: AtomicI32 = AtomicI32::new(-1);
 /// Sampel laju drop untuk badge: (waktu sampel, total drop, terlihat).
 static DROP_BADGE: Mutex<Option<(Instant, u64, bool)>> = Mutex::new(None);
 
-/// RC8 3.1: toolbar minimalis pill 408x48 (sebelumnya 880x56),
+/// RC8 3.1: toolbar minimalis pill 420x48 (sebelumnya 880x56),
 /// semi-transparan, auto-dim, tanpa tombol Zoom.
 const TOOLBAR_WIDTH: i32 = 420;
 const TOOLBAR_HEIGHT: i32 = 48;
@@ -2160,7 +2397,7 @@ enum ToolbarButton {
     SystemAudio,
 }
 
-/// (button, x, width) piksel logis, pill 408x48:
+/// (button, x, width) piksel logis, pill 420x48:
 /// [REC 00:00:01] | [Jeda] [Stop] [Buang] [Mic] [Suara]
 /// Ikon + label kecil; area non-tombol dapat diseret.
 const TOOLBAR_BUTTONS: [(ToolbarButton, i32, i32); 5] = [
@@ -2175,6 +2412,7 @@ static TOOLBAR_LAST_HOVER_MS: AtomicU64 = AtomicU64::new(0);
 
 fn run_toolbar(state: Arc<RecordState>) {
     let _ = TOOLBAR_STATE.set(state.clone());
+    // SAFETY: GDI: handle dibuat dan dibebaskan berpasangan di jalur ini; pointer piksel/DIB valid selama pemanggilan sinkron dan ukuran buffer sesuai dimensi bitmap.
     unsafe {
         let instance = GetModuleHandleW(None).unwrap_or_default();
         let class_name = w!("LukeCaptureRecordToolbar");
@@ -2266,6 +2504,7 @@ unsafe extern "system" fn toolbar_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    // SAFETY: Win32 UI/shell: handle milik proses ini atau diterima dari OS selama pemanggilan; string UTF-16 null-terminated dan hidup selama pemanggilan sinkron.
     unsafe {
         match message {
             WM_MOUSEMOVE => {
@@ -2374,6 +2613,7 @@ unsafe extern "system" fn toolbar_proc(
 }
 
 fn paint_toolbar(hwnd: HWND) {
+    // SAFETY: GDI: handle dibuat dan dibebaskan berpasangan di jalur ini; pointer piksel/DIB valid selama pemanggilan sinkron dan ukuran buffer sesuai dimensi bitmap.
     unsafe {
         let mut paint = PAINTSTRUCT::default();
         let hdc = BeginPaint(hwnd, &mut paint);
@@ -2688,6 +2928,14 @@ fn paint_toolbar(hwnd: HWND) {
         };
         if badge_visible {
             let text = format!("drop {dropped}");
+            let wide: Vec<u16> = text.encode_utf16().collect();
+            let _ = TextOutW(hdc, s(44), s(30), &wide);
+        }
+        // S065: badge mic kosong amber di bawah timer, terlihat
+        // saat merekam tanpa menunggu Review.
+        if mic_on && state.mic_silent.load(Ordering::Relaxed) {
+            let _ = SetTextColor(hdc, COLORREF(0x000B_9EF5)); // amber #F59E0B
+            let text = tr("Mic kosong!", "Mic silent!");
             let wide: Vec<u16> = text.encode_utf16().collect();
             let _ = TextOutW(hdc, s(44), s(30), &wide);
         }

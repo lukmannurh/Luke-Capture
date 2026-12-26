@@ -843,6 +843,40 @@ impl EditorDocument {
         copy.render(base)
     }
 
+    /// RC9 1.3 eyedropper: warna piksel akurat 1:1 dari buffer
+    /// gambar ASLI pada titik ruang dokumen. Crop, rotasi, dan
+    /// flip diperhitungkan lewat transform yang sama dengan
+    /// render; objek vektor, padding, dan skala ekspor tidak
+    /// ikut (yang diambil warna gambarnya, bukan overlay).
+    /// `None` bila titik di luar dokumen.
+    pub fn sample_base_pixel(&self, base: &ImageBuffer, point: Point) -> Option<Color> {
+        if base.width != self.base_width || base.height != self.base_height {
+            return None;
+        }
+        let (doc_w, doc_h) = self.document_dimensions();
+        if point.x < 0.0 || point.y < 0.0 || point.x >= doc_w as f32 || point.y >= doc_h as f32 {
+            return None;
+        }
+        let crop = self
+            .state
+            .crop
+            .unwrap_or_else(|| Rect::new(0, 0, base.width, base.height));
+        let (cx, cy) = self.document_to_crop(
+            point.x.floor() as u32,
+            point.y.floor() as u32,
+            crop.width,
+            crop.height,
+        );
+        let sx = crop.x.checked_add_unsigned(cx)?;
+        let sy = crop.y.checked_add_unsigned(cy)?;
+        if sx < 0 || sy < 0 || sx >= base.width as i32 || sy >= base.height as i32 {
+            return None;
+        }
+        let idx = (sy as usize * base.width as usize + sx as usize) * 4;
+        let pixel = base.rgba.get(idx..idx + 4)?;
+        Some(Color::rgba(pixel[0], pixel[1], pixel[2], pixel[3]))
+    }
+
     /// Ada objek Blur/Pixelate? Preview-nya dihitung worker latar
     /// (master 1.5/S7), bukan di thread UI.
     pub fn has_censor_objects(&self) -> bool {
@@ -1939,7 +1973,9 @@ impl CropSession {
                     CropHandle::Bottom => {
                         height = (to.y - r.y).clamp(min, self.bounds_height - r.y)
                     }
-                    _ => unreachable!("corners handled above"),
+                    // Sudut ditangani cabang di atas; fallback aman
+                    // tanpa panic bila enum bertambah (RC9).
+                    _ => {}
                 }
                 if matches!(handle, CropHandle::Left | CropHandle::Right) {
                     height = width / ratio;
@@ -2275,18 +2311,29 @@ pub fn format_bytes_id(bytes: u64) -> String {
 ///   Ctrl+S/Z/Y/C editor diblokir; hanya Ctrl+Enter/Esc yang
 ///   menyelesaikan sesi. Ketikan huruf adalah teks, bukan alat.
 /// - Klik di dalam kotak edit tidak pernah menutup sesi; hanya
-///   klik di luar kotak yang menyelesaikannya.
+///   klik primer eksplisit di luar kotak yang menyelesaikannya,
+///   dan itu pun ditekan 3 frame pertama sesi (RC9 1.1).
+/// - `lost_focus()` semata tidak pernah menutup sesi (RC9 1.1):
+///   kedip fokus di perangkat fisik bukan perintah selesai.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InlineTextPolicy {
     focus_requested: bool,
     had_focus: bool,
+    /// RC9 1.1: frame awal sesi di mana klik luar diabaikan.
+    /// Klik yang menempatkan teks (press yang sama) dan gema
+    /// fokus frame pertama tidak boleh langsung menutup sesi.
+    suppress_outside_click_frames: u8,
 }
 
 impl InlineTextPolicy {
+    /// Jumlah frame penekanan klik-luar di awal sesi (2-3 frame).
+    pub const SUPPRESS_OUTSIDE_CLICK_FRAMES: u8 = 3;
+
     pub fn new() -> Self {
         Self {
             focus_requested: false,
             had_focus: false,
+            suppress_outside_click_frames: Self::SUPPRESS_OUTSIDE_CLICK_FRAMES,
         }
     }
 
@@ -2300,16 +2347,46 @@ impl InlineTextPolicy {
         }
     }
 
+    /// Minta fokus lagi pada frame berikutnya (mis. Enter polos di
+    /// TextEdit singleline menyerahkan fokus; sesi tetap lanjut).
+    pub fn request_focus_again(&mut self) {
+        self.focus_requested = false;
+    }
+
     pub fn note_focus(&mut self, has_focus: bool) {
         if has_focus {
             self.had_focus = true;
         }
     }
 
-    /// Sesi selesai karena fokus hilang hanya bila fokus pernah
-    /// benar-benar dimiliki (frame pertama tidak menutup sesi).
-    pub fn should_finish_on_focus_loss(&self, lost_focus: bool) -> bool {
-        lost_focus && self.had_focus
+    pub fn had_focus(&self) -> bool {
+        self.had_focus
+    }
+
+    /// Panggil sekali per frame overlay digambar: hitung mundur
+    /// penekanan klik-luar awal sesi.
+    pub fn tick_frame(&mut self) {
+        self.suppress_outside_click_frames = self.suppress_outside_click_frames.saturating_sub(1);
+    }
+
+    pub fn suppressing_outside_click(&self) -> bool {
+        self.suppress_outside_click_frames > 0
+    }
+
+    /// RC9 1.1: `lost_focus()` semata TIDAK pernah menutup sesi.
+    /// Di perangkat fisik fokus egui bisa berkedip (Id berubah,
+    /// klik penempatan, repaint) dan menutup sesi karena itu
+    /// membuat kotak muncul-hilang. Sesi hanya selesai lewat
+    /// klik primer eksplisit di luar kotak (setelah masa
+    /// penekanan), Ctrl+Enter/Esc, ganti alat, Simpan, atau Salin.
+    pub fn should_finish_on_focus_loss(&self, _lost_focus: bool) -> bool {
+        false
+    }
+
+    /// Klik primer eksplisit di luar kotak menyelesaikan sesi,
+    /// kecuali masih dalam frame penekanan awal sesi.
+    pub fn should_finish_on_outside_click(&self, inside_edit_box: bool) -> bool {
+        !inside_edit_box && !self.suppressing_outside_click()
     }
 
     /// Klik pointer pada posisi (x, y) terhadap kotak edit
@@ -2910,6 +2987,39 @@ mod tests {
     }
 
     #[test]
+    fn eyedropper_samples_original_pixel_through_crop_and_rotation() {
+        // Buffer 4x2: tiap piksel warna unik (r = x*40, g = y*100).
+        let mut rgba = Vec::new();
+        for y in 0..2u8 {
+            for x in 0..4u8 {
+                rgba.extend_from_slice(&[x * 40, y * 100, 7, 255]);
+            }
+        }
+        let base = ImageBuffer::new(4, 2, rgba).unwrap();
+        let mut doc = EditorDocument::new(4, 2);
+        // Tanpa crop: titik dokumen = piksel asli persis.
+        assert_eq!(
+            doc.sample_base_pixel(&base, Point::new(2.9, 1.1)),
+            Some(Color::rgba(80, 100, 7, 255))
+        );
+        assert_eq!(doc.sample_base_pixel(&base, Point::new(4.0, 0.0)), None);
+        assert_eq!(doc.sample_base_pixel(&base, Point::new(-0.5, 0.0)), None);
+        // Crop x=1..3: dokumen (0,0) adalah piksel asli (1,0).
+        doc.set_crop(Some(Rect::new(1, 0, 2, 2)));
+        assert_eq!(
+            doc.sample_base_pixel(&base, Point::new(0.0, 0.0)),
+            Some(Color::rgba(40, 0, 7, 255))
+        );
+        // Rotasi 90 CW: dokumen (0,0) = crop (0, crop_h-1) =
+        // piksel asli (1,1).
+        doc.rotate_cw();
+        assert_eq!(
+            doc.sample_base_pixel(&base, Point::new(0.0, 0.0)),
+            Some(Color::rgba(40, 100, 7, 255))
+        );
+    }
+
+    #[test]
     fn inline_text_focus_retention_multi_frame_dan_blokir_shortcut() {
         let mut policy = InlineTextPolicy::new();
         // Fokus diminta tepat sekali, lalu ditahan antar-frame.
@@ -2917,11 +3027,23 @@ mod tests {
         for _ in 0..60 {
             assert!(!policy.should_request_focus());
         }
-        // Fokus hilang sebelum pernah fokus: sesi tidak ditutup.
+        // RC9: fokus hilang tidak pernah menutup sesi, sebelum
+        // maupun sesudah pernah fokus (kedip fokus fisik).
         assert!(!policy.should_finish_on_focus_loss(true));
         policy.note_focus(true);
-        assert!(policy.should_finish_on_focus_loss(true));
+        assert!(policy.had_focus());
+        assert!(!policy.should_finish_on_focus_loss(true));
         assert!(!policy.should_finish_on_focus_loss(false));
+        // Klik luar ditekan 3 frame pertama, lalu menyelesaikan.
+        assert!(policy.suppressing_outside_click());
+        assert!(!policy.should_finish_on_outside_click(false));
+        for _ in 0..InlineTextPolicy::SUPPRESS_OUTSIDE_CLICK_FRAMES {
+            policy.tick_frame();
+        }
+        assert!(!policy.suppressing_outside_click());
+        assert!(policy.should_finish_on_outside_click(false));
+        // Klik di dalam tidak pernah menyelesaikan.
+        assert!(!policy.should_finish_on_outside_click(true));
         // Klik di dalam kotak tidak menutup; di luar menutup.
         let rect = (100.0, 50.0, 300.0, 90.0);
         assert!(InlineTextPolicy::click_inside_edit_box(rect, 150.0, 70.0));

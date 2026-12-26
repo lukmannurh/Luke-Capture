@@ -19,6 +19,9 @@ fn main() -> ExitCode {
 /// GUI yang menggantung saat dipakai dari skrip/CI.
 const KNOWN_MODES: &[&str] = &[
     "--hub",
+    // RC9 M2: --settings berdiri sendiri langsung membuka
+    // Pengaturan (sama seperti --hub --settings).
+    "--settings",
     "--tray",
     "--toast",
     "--overlay",
@@ -43,6 +46,7 @@ const KNOWN_MODES: &[&str] = &[
     "--encode-test-video-audio",
     "--thumbnail-test",
     "--trim-test",
+    "--export-test",
 ];
 
 pub fn validate_cli(args: &[String]) -> Result<(), String> {
@@ -78,6 +82,9 @@ pub fn validate_cli(args: &[String]) -> Result<(), String> {
     if mode == "--trim-test" && args.get(1).is_none() {
         return Err("--trim-test membutuhkan <file.mp4>".to_string());
     }
+    if mode == "--export-test" && args.get(1).is_none() {
+        return Err("--export-test membutuhkan <out.mp4>".to_string());
+    }
     if mode == "--hub"
         && let Some(extra) = args.get(1)
         && !matches!(extra.as_str(), "--settings" | "--record")
@@ -89,6 +96,10 @@ pub fn validate_cli(args: &[String]) -> Result<(), String> {
 
 fn run(args: &[String]) -> Result<(), String> {
     validate_cli(args)?;
+    // RC9 M4: helper pembaruan lama di %TEMP% dibersihkan pada
+    // start berikutnya (helper berjalan tidak bisa menghapus
+    // dirinya sendiri di Windows). Best-effort, satu stat+unlink.
+    luke_capture::updater::cleanup_stale_update_helper();
     // Mode updater ditangani di sini (lintas platform) sebelum delegasi
     // ke app Windows, agar helper tidak membuka tray/hub.
     match args.first().map(String::as_str) {
@@ -229,8 +240,12 @@ mod tests {
         assert!(validate_cli(&args(&["--list-windows"])).is_ok());
         assert!(validate_cli(&args(&["--window", "0"])).is_ok());
         assert!(validate_cli(&args(&["--hub", "--settings"])).is_ok());
+        // RC9 M2: --settings sendiri sah, membuka Pengaturan.
+        assert!(validate_cli(&args(&["--settings"])).is_ok());
         assert!(validate_cli(&args(&["--check-update", "stable"])).is_ok());
         assert!(validate_cli(&args(&["--review", "hasil.mp4"])).is_ok());
+        assert!(validate_cli(&args(&["--export-test", "hasil.mp4"])).is_ok());
+        assert!(validate_cli(&args(&["--export-test"])).is_err());
         assert!(validate_cli(&args(&["--review"])).is_err());
     }
 }

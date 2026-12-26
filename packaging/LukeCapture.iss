@@ -1,11 +1,11 @@
 #ifndef AppVersion
-  #define AppVersion "2.0.0-rc8"
+  #define AppVersion "2.0.0-rc9"
 #endif
 ; Versi numerik x.x.x.x untuk VersionInfoVersion (AppVersion boleh
 ; mengandung suffix -rcN). build-release-assets.ps1 menghitungnya:
-; 2.0.0-rc8 -> 2.0.0.8.
+; 2.0.0-rc9 -> 2.0.0.9.
 #ifndef AppVersionNumeric
-  #define AppVersionNumeric "2.0.0.8"
+  #define AppVersionNumeric "2.0.0.9"
 #endif
 #ifndef SourceDir
   #define SourceDir "..\dist"
@@ -41,7 +41,17 @@ UsePreviousTasks=yes
 ; manual), pengguna tetap bebas mengubahnya.
 DisableDirPage=no
 DisableProgramGroupPage=yes
-LicenseFile={#SourceDir}\LICENSE
+; RC9 (master 4): urutan wizard rapi bahasa -> selamat datang ->
+; lokasi instalasi -> lokasi media -> tugas tambahan -> ringkasan
+; (Ready) -> progress -> selesai. Halaman lisensi/grup dimatikan
+; agar urutan itu persis; LICENSE tetap dikirim sebagai berkas.
+DisableWelcomePage=no
+DisableReadyPage=no
+DisableFinishedPage=no
+; Bahasa wizard dipilih pengguna sejak awal (bukan auto): dialog
+; Bahasa Indonesia / English selalu tampil pada instalasi manual.
+ShowLanguageDialog=yes
+SetupIconFile=..\assets\luke-capture.ico
 OutputDir={#OutputDir}
 OutputBaseFilename=LukeCapture-v{#AppVersion}-windows-x64-setup
 Compression=lzma2/ultra64
@@ -70,19 +80,30 @@ UninstallDisplayIcon={app}\{#AppExeName}
 UninstallDisplayName={#AppName}
 
 [Languages]
-; RC8 3.3: pilihan bahasa Indonesia/English ada di halaman
-; khusus wizard (bahasa antarmuka aplikasi), ditulis ke
-; config.toml pada instalasi pertama. Indonesian.isl tidak
-; dibundel Inno Setup resmi, jadi tidak dirujuk di sini agar
-; ISCC tidak gagal di mesin tanpa berkas itu.
+; RC9 (master 4, audit S071/R5): Indonesian.isl DIBUNDEL di repo
+; (packaging/Indonesian.isl, terjemahan lengkap wizard) karena
+; Inno Setup resmi tidak menyertakannya. Bahasa terpilih menjadi
+; bahasa wizard DAN bahasa antarmuka aplikasi: ditulis ke
+; config.toml hanya pada instalasi baru (upgrade tidak menimpa).
+; Indonesia pertama: instalasi senyap tanpa /LANG memakai
+; Indonesia, sama seperti default aplikasi.
+Name: "indonesian"; MessagesFile: "Indonesian.isl"
 Name: "english"; MessagesFile: "compiler:Default.isl"
+
+[CustomMessages]
+indonesian.DesktopIcon=Buat pintasan di Desktop
+english.DesktopIcon=Create a desktop shortcut
+indonesian.AdditionalShortcuts=Pintasan tambahan:
+english.AdditionalShortcuts=Additional shortcuts:
+indonesian.LaunchApp=Jalankan Luke Capture sekarang
+english.LaunchApp=Launch Luke Capture now
 
 ; RC6 anti-background: installer TIDAK membuat entri Startup/Run,
 ; Scheduled Task, atau Windows Service. Opsi "Jalankan saat Windows
 ; menyala" default OFF dan hanya dibuat aplikasi bila pengguna
 ; mengaktifkannya sendiri di Pengaturan.
 [Tasks]
-Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Additional shortcuts:"; Flags: unchecked
+Name: "desktopicon"; Description: "{cm:DesktopIcon}"; GroupDescription: "{cm:AdditionalShortcuts}"; Flags: unchecked
 
 [Files]
 Source: "{#SourceDir}\LukeCapture.exe"; DestDir: "{app}"; Flags: ignoreversion
@@ -107,7 +128,7 @@ Name: "{userprograms}\Luke Capture\Luke Capture"; Filename: "{app}\{#AppExeName}
 Name: "{userdesktop}\Luke Capture"; Filename: "{app}\{#AppExeName}"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\{#AppExeName}"; Description: "Launch Luke Capture"; Flags: nowait postinstall skipifsilent unchecked
+Filename: "{app}\{#AppExeName}"; Description: "{cm:LaunchApp}"; Flags: nowait postinstall skipifsilent unchecked
 
 ; RC7 Tahap 1 (audit RC6 1.1): cabut nilai Run\LukeCapture saat
 ; uninstall, termasuk bila pengguna pernah mengaktifkan "Jalankan
@@ -122,25 +143,32 @@ Filename: "{app}\{#AppExeName}"; Description: "Launch Luke Capture"; Flags: nowa
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "LukeCapture"; Flags: uninsdeletevalue noerror
 
 [Messages]
-FinishedLabel=Luke Capture terpasang. Buka dari Start Menu atau ikon Luke Capture di system tray (^). Klik kiri ikon tray membuka Control Hub.
+indonesian.FinishedLabel=Luke Capture terpasang. Buka dari Start Menu, atau centang "Jalankan Luke Capture sekarang" di bawah. Hasil screenshot/rekaman tidak dihapus saat pencopotan.
+english.FinishedLabel=Luke Capture is installed. Open it from the Start Menu, or tick "Launch Luke Capture now" below. Screenshots and recordings are kept when uninstalling.
 
-; RC7 Tahap 4 (master 3.7): opsi folder media default di wizard.
-; Default Pictures\Luke Capture (FOLDERID_Pictures via konstanta
-; {userpictures}, mengikuti pengalihan Known Folder/OneDrive);
-; alternatif FolderInstalasi\Captures hanya bila writable tanpa
-; Admin (diuji tulis nyata saat Next). Pilihan ditulis ke
-; config.toml HANYA pada instalasi baru tanpa config.toml —
-; upgrade tidak pernah menimpa output_directory pengguna, dan
-; halaman ini dilewati pada upgrade.
+; RC9 (master 4): halaman lokasi media setelah lokasi instalasi.
+; Default ter-select mengikuti folder instalasi: bila folder
+; instalasi dapat ditulis tanpa Admin dan bukan Program Files
+; (mis. D:\Luke Capture atau folder per-user), opsi pertama
+; <InstallDir>\Captures ter-select; Pictures\Luke Capture
+; (FOLDERID_Pictures aplikasi) adalah opsi kedua dan menjadi
+; default bila folder instalasi tidak writable / Program Files.
+; Pilihan + bahasa wizard ditulis ke config.toml HANYA pada
+; instalasi baru tanpa config.toml; upgrade tidak pernah menimpa
+; config pengguna dan halaman media dilewati pada upgrade.
+; Uninstall tidak menghapus media (tidak ada [UninstallDelete]).
 [Code]
 var
-  LanguagePage: TInputOptionWizardPage;
   MediaPage: TInputOptionWizardPage;
   { Ditangkap di InitializeSetup SEBELUM installer menulis entri
     uninstall-nya sendiri; memeriksa registry di ssPostInstall
     akan selalu terlihat seperti upgrade. }
   WasUpgradeInstall: Boolean;
   PreviousInstallLocation: String;
+  { Folder instalasi saat pilihan media terakhir di-auto-select;
+    kembali ke halaman media tanpa mengubah folder tidak menimpa
+    pilihan manual pengguna. }
+  MediaAutoDir: String;
 
 function IsUpgradeInstall: Boolean;
 begin
@@ -155,33 +183,85 @@ begin
   Result := True;
 end;
 
+function PickText(const Indonesian, English: String): String;
+begin
+  if ActiveLanguage = 'indonesian' then
+    Result := Indonesian
+  else
+    Result := English;
+end;
+
 procedure InitializeWizard;
 begin
-  { RC8 3.3: bahasa antarmuka dipilih di installer dan ditulis
-    ke config.toml instalasi pertama (language = "id"/"en"). }
-  LanguagePage := CreateInputOptionPage(wpWelcome,
-    'Bahasa / Language',
-    'Pilih bahasa Luke Capture / Choose the Luke Capture language',
-    'Pilihan disimpan di config.toml dan dapat diubah kapan pun di Pengaturan. / Saved to config.toml; change it anytime in Settings.',
-    True, False);
-  LanguagePage.Add('Indonesia');
-  LanguagePage.Add('English');
-  LanguagePage.SelectedValueIndex := 0;
   MediaPage := CreateInputOptionPage(wpSelectDir,
-    'Folder media / Media folder',
-    'Di mana hasil screenshot dan rekaman disimpan secara default? / Where are screenshots and recordings saved by default?',
-    'Pilihan ini hanya menulis output_directory awal di config.toml dan dapat diubah kapan pun di Pengaturan. / This only writes the initial output_directory in config.toml.',
+    PickText('Lokasi Penyimpanan Hasil', 'Where Results Are Saved'),
+    PickText('Di mana hasil screenshot dan rekaman disimpan?',
+      'Where are screenshots and recordings saved?'),
+    PickText('Pilihan ini hanya menulis folder hasil awal dan dapat diubah kapan pun di Pengaturan. Mencopot Luke Capture tidak menghapus hasil Anda.',
+      'This only sets the initial results folder and can be changed anytime in Settings. Uninstalling Luke Capture never deletes your results.'),
     True, False);
-  MediaPage.Add('Pictures\Luke Capture (default, mengikuti folder Pictures Windows / follows the Windows Pictures folder)');
-  MediaPage.Add('Folder instalasi\Captures (hanya bila dapat ditulis tanpa Admin / only if writable without Admin)');
-  MediaPage.SelectedValueIndex := 0;
+  MediaPage.Add(PickText('Folder instalasi\Captures (disarankan bila folder instalasi dapat ditulis)',
+    'Install folder\Captures (recommended when the install folder is writable)'));
+  MediaPage.Add(PickText('Pictures\Luke Capture (folder Pictures Windows)',
+    'Pictures\Luke Capture (the Windows Pictures folder)'));
+  MediaPage.SelectedValueIndex := 1;
 end;
 
 function ShouldSkipPage(PageID: Integer): Boolean;
 begin
-  Result := WasUpgradeInstall and
-    (((MediaPage <> nil) and (PageID = MediaPage.ID)) or
-     ((LanguagePage <> nil) and (PageID = LanguagePage.ID)));
+  Result := WasUpgradeInstall and (MediaPage <> nil) and
+    (PageID = MediaPage.ID);
+end;
+
+function IsProgramFilesPath(const Path: String): Boolean;
+var
+  Lower: String;
+begin
+  Lower := Lowercase(Path);
+  Result := (Pos('\program files\', Lower) > 0) or
+    (Pos('\program files (x86)\', Lower) > 0) or
+    (Copy(Lower, Length(Lower) - 13, 14) = '\program files') or
+    (Copy(Lower, Length(Lower) - 19, 20) = '\program files (x86)');
+end;
+
+{ Uji tulis nyata pada leluhur terdekat yang sudah ada (folder
+  instalasi sendiri mungkin belum dibuat pada instalasi baru). }
+function InstallDirWritable(const Path: String): Boolean;
+var
+  Dir: String;
+  ProbeFile: String;
+begin
+  Dir := RemoveBackslashUnlessRoot(Path);
+  while (Dir <> '') and (not DirExists(Dir)) do
+    Dir := ExtractFileDir(Dir);
+  Result := False;
+  if Dir = '' then
+    Exit;
+  ProbeFile := AddBackslash(Dir) + '.luke-capture-write-probe';
+  Result := SaveStringToFile(ProbeFile, 'probe', False);
+  if Result then
+    DeleteFile(ProbeFile);
+end;
+
+procedure CurPageChanged(CurPageID: Integer);
+begin
+  if (MediaPage = nil) or (CurPageID <> MediaPage.ID) then
+    Exit;
+  { Tampilkan path Captures yang sebenarnya sesuai folder
+    instalasi yang baru dipilih pengguna. }
+  MediaPage.CheckListBox.Items[0] :=
+    AddBackslash(WizardDirValue) + 'Captures' +
+    PickText(' (folder instalasi)', ' (install folder)');
+  if MediaAutoDir = WizardDirValue then
+    Exit;
+  MediaAutoDir := WizardDirValue;
+  if (not IsProgramFilesPath(WizardDirValue)) and
+     InstallDirWritable(WizardDirValue) then
+    MediaPage.SelectedValueIndex := 0
+  else
+    MediaPage.SelectedValueIndex := 1;
+  Log('LukeCapture media default: dir=' + WizardDirValue +
+    ' selected=' + IntToStr(MediaPage.SelectedValueIndex));
 end;
 
 function NextButtonClick(CurPageID: Integer): Boolean;
@@ -190,20 +270,51 @@ var
   ProbeFile: String;
 begin
   Result := True;
-  if (MediaPage <> nil) and (CurPageID = MediaPage.ID) and (MediaPage.SelectedValueIndex = 1) then
+  if (MediaPage <> nil) and (CurPageID = MediaPage.ID) and
+     (MediaPage.SelectedValueIndex = 0) then
   begin
     CapturesDir := AddBackslash(WizardDirValue) + 'Captures';
     ProbeFile := CapturesDir + '\.luke-capture-write-probe';
     if (not ForceDirectories(CapturesDir)) or
        (not SaveStringToFile(ProbeFile, 'probe', False)) then
     begin
-      MsgBox('Folder instalasi tidak dapat ditulis tanpa Admin, jadi Captures di folder instalasi tidak dapat dipakai. Pilih Pictures\Luke Capture atau ubah lokasi instalasi.',
+      MsgBox(PickText(
+        'Folder instalasi tidak dapat ditulis tanpa Admin, jadi Captures di folder instalasi tidak dapat dipakai. Pilih Pictures\Luke Capture atau ubah lokasi instalasi.',
+        'The install folder is not writable without Admin, so Captures inside it cannot be used. Choose Pictures\Luke Capture or change the install location.'),
         mbError, MB_OK);
       Result := False;
       Exit;
     end;
     DeleteFile(ProbeFile);
   end;
+end;
+
+{ Ringkasan halaman Ready: memo bawaan + bahasa + folder hasil,
+  agar pengguna melihat semua pilihan sebelum memasang. }
+function UpdateReadyMemo(Space, NewLine, MemoUserInfoInfo, MemoDirInfo,
+  MemoTypeInfo, MemoComponentsInfo, MemoGroupInfo,
+  MemoTasksInfo: String): String;
+var
+  Memo: String;
+  MediaText: String;
+begin
+  Memo := '';
+  if MemoDirInfo <> '' then
+    Memo := Memo + MemoDirInfo + NewLine + NewLine;
+  if not WasUpgradeInstall then
+  begin
+    if (MediaPage <> nil) and (MediaPage.SelectedValueIndex = 0) then
+      MediaText := AddBackslash(WizardDirValue) + 'Captures'
+    else
+      MediaText := 'Pictures\Luke Capture';
+    Memo := Memo + PickText('Folder hasil:', 'Results folder:') + NewLine +
+      Space + MediaText + NewLine + NewLine;
+    Memo := Memo + PickText('Bahasa:', 'Language:') + NewLine + Space +
+      PickText('Bahasa Indonesia', 'English') + NewLine + NewLine;
+  end;
+  if MemoTasksInfo <> '' then
+    Memo := Memo + MemoTasksInfo + NewLine;
+  Result := Memo;
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
@@ -228,15 +339,16 @@ begin
      (CompareText(RemoveBackslashUnlessRoot(PreviousInstallLocation),
         RemoveBackslashUnlessRoot(ExpandConstant('{app}'))) = 0) then
     Exit;
-  { Bahasa pilihan installer (silent = Indonesia, default
-    aplikasi). Ditulis hanya pada instalasi pertama ini. }
-  if (not WizardSilent) and (LanguagePage <> nil) and
-     (LanguagePage.SelectedValueIndex = 1) then
+  { Bahasa wizard terpilih (dialog bahasa awal, atau /LANG= pada
+    instalasi senyap; tanpa itu Indonesia) menjadi bahasa
+    antarmuka aplikasi. Hanya instalasi pertama ini. }
+  if ActiveLanguage = 'english' then
     LanguageCode := 'en'
   else
     LanguageCode := 'id';
   ConfigText := 'language = "' + LanguageCode + '"' + #13#10;
-  if (not WizardSilent) and (MediaPage <> nil) and (MediaPage.SelectedValueIndex = 1) then
+  if (not WizardSilent) and (MediaPage <> nil) and
+     (MediaPage.SelectedValueIndex = 0) then
   begin
     MediaDir := ExpandConstant('{app}\Captures');
     ForceDirectories(MediaDir);
@@ -245,10 +357,10 @@ begin
     ConfigText := ConfigText + 'output_directory = "' + EscapedDir + '"' + #13#10;
   end
   else
-    { RC8 3.3: pilihan default TIDAK menulis output_directory
-      hardcode USERPROFILE\Pictures. Aplikasi me-resolve
-      FOLDERID_Pictures sendiri via SHGetKnownFolderPath,
-      mengikuti pengalihan Known Folder/OneDrive. }
+    { Pilihan Pictures TIDAK menulis output_directory hardcode
+      USERPROFILE\Pictures. Aplikasi me-resolve FOLDERID_Pictures
+      sendiri via SHGetKnownFolderPath, mengikuti pengalihan
+      Known Folder/OneDrive. }
     Log('LukeCapture media config: output default diserahkan ke FOLDERID_Pictures aplikasi');
   Log('LukeCapture media config: menulis ' + ConfigPath +
     ' language=' + LanguageCode);

@@ -45,8 +45,10 @@ fps = 30
 system_audio = true
 microphone = false
 countdown_seconds = 0
-# Volume Pre-Record 0-150% (100 normal, di atas 100 boost) + mute.
+# Volume Pre-Record: mic 0-300%, sistem 0-150% (100 normal) + mute.
 microphone_volume_percent = 100
+# RC9: AGC/auto-boost mic ringan (default true).
+microphone_agc = true
 system_volume_percent = 100
 microphone_muted = false
 system_muted = false

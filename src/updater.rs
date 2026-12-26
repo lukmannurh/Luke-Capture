@@ -588,7 +588,10 @@ pub fn download_and_apply(release: &Release) -> Result<InstallKind, UpdateError>
 
     // Helper adalah salinan exe berjalan di %TEMP% agar CloseApplications
     // / penukaran portable tidak membunuh proses yang menerapkan update.
-    let helper = std::env::temp_dir().join("LukeCapture-updater.exe");
+    // RC9 M4: helper lama dari pembaruan sebelumnya dibersihkan dulu
+    // (salinan yang masih terkunci akan gagal copy dengan error jelas).
+    cleanup_stale_update_helper();
+    let helper = update_helper_path();
     std::fs::copy(&exe, &helper)?;
     let mut command = std::process::Command::new(&helper);
     match kind {
@@ -605,8 +608,114 @@ pub fn download_and_apply(release: &Release) -> Result<InstallKind, UpdateError>
     Ok(kind)
 }
 
+/// Path helper pembaruan di %TEMP% (salinan exe berjalan).
+fn update_helper_path() -> PathBuf {
+    std::env::temp_dir().join("LukeCapture-updater.exe")
+}
+
+/// RC9 M4 (audit S078): bersihkan helper lama di %TEMP% setelah
+/// pembaruan sukses. Helper yang sedang berjalan tidak dapat
+/// menghapus dirinya sendiri di Windows, jadi pembersihan nyata
+/// terjadi pada start aplikasi berikutnya / pembaruan berikutnya;
+/// fungsi ini aman dipanggil kapan pun (best-effort, tidak pernah
+/// menghapus exe yang sedang berjalan).
+pub fn cleanup_stale_update_helper() {
+    let helper = update_helper_path();
+    if let Ok(current) = std::env::current_exe()
+        && current == helper
+    {
+        return;
+    }
+    let _ = std::fs::remove_file(&helper);
+}
+
+/// Validasi satu path argumen helper (RC9 M4): wajib absolut,
+/// berekstensi .exe (atau .exe.new untuk berkas staged portable),
+/// bukan folder, folder induknya ada, dan berkasnya ada. Path
+/// relatif / ekstensi lain / lokasi tidak valid ditolak sebelum
+/// apa pun dieksekusi atau ditukar.
+fn validate_helper_exe_path(
+    path: &Path,
+    label_id: &'static str,
+    label_en: &'static str,
+    allow_exe_new: bool,
+) -> Result<(), String> {
+    let label = pick(label_id, label_en);
+    let invalid = |reason_id: &'static str, reason_en: &'static str| {
+        format!(
+            "{} {}: {} ({})",
+            pick("Path", "Path"),
+            label,
+            pick(reason_id, reason_en),
+            path.display()
+        )
+    };
+    if !path.is_absolute() {
+        return Err(invalid("harus absolut", "must be absolute"));
+    }
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    let extension_ok = name.ends_with(".exe") || (allow_exe_new && name.ends_with(".exe.new"));
+    if !extension_ok {
+        return Err(invalid("harus berkas .exe", "must be an .exe file"));
+    }
+    match path.parent() {
+        Some(parent) if parent.is_dir() => {}
+        _ => {
+            return Err(invalid(
+                "folder lokasinya tidak ada",
+                "its folder does not exist",
+            ));
+        }
+    }
+    if !path.is_file() {
+        return Err(invalid("berkasnya tidak ada", "the file does not exist"));
+    }
+    Ok(())
+}
+
+/// Validasi pasangan argumen --update-helper (setup + aplikasi).
+pub fn validate_update_helper_paths(setup: &Path, app_exe: &Path) -> Result<(), String> {
+    validate_helper_exe_path(setup, "setup pembaruan", "update setup", false)?;
+    validate_helper_exe_path(app_exe, "aplikasi", "application", false)?;
+    if setup == app_exe {
+        return Err(pick(
+            "Path setup dan aplikasi tidak boleh sama.",
+            "Setup and application paths must differ.",
+        )
+        .to_string());
+    }
+    Ok(())
+}
+
+/// Validasi pasangan argumen --portable-swap (exe baru staged
+/// .exe.new/.exe + aplikasi). Keduanya wajib satu folder: swap
+/// adalah rename di folder yang sama, bukan pindah lintas folder.
+pub fn validate_portable_swap_paths(staged_new: &Path, app_exe: &Path) -> Result<(), String> {
+    validate_helper_exe_path(staged_new, "exe baru", "new exe", true)?;
+    validate_helper_exe_path(app_exe, "aplikasi", "application", false)?;
+    if staged_new == app_exe {
+        return Err(pick(
+            "Path exe baru dan aplikasi tidak boleh sama.",
+            "New exe and application paths must differ.",
+        )
+        .to_string());
+    }
+    if staged_new.parent() != app_exe.parent() {
+        return Err(pick(
+            "Exe baru harus berada di folder yang sama dengan aplikasi.",
+            "The new exe must be in the same folder as the application.",
+        )
+        .to_string());
+    }
+    Ok(())
+}
+
 /// Mode helper installer: jalankan setup senyap, tunggu selesai, buka lagi.
 pub fn run_update_helper(setup: &Path, app_exe: &Path) -> Result<(), String> {
+    validate_update_helper_paths(setup, app_exe)?;
     // Beri proses utama waktu keluar agar AppMutex/CloseApplications
     // tidak bentrok dengan aplikasi yang masih menutup.
     std::thread::sleep(std::time::Duration::from_millis(800));
@@ -628,6 +737,11 @@ pub fn run_update_helper(setup: &Path, app_exe: &Path) -> Result<(), String> {
     std::process::Command::new(app_exe)
         .spawn()
         .map_err(|error| format!("aplikasi tidak dapat dibuka lagi: {error}"))?;
+    // RC9 M4: setup unduhan di %TEMP%\LukeCapture-update dan
+    // helper lama dibersihkan setelah sukses (best-effort;
+    // helper berjalan dibersihkan start aplikasi berikutnya).
+    let _ = std::fs::remove_file(setup);
+    cleanup_stale_update_helper();
     Ok(())
 }
 
@@ -635,6 +749,7 @@ pub fn run_update_helper(setup: &Path, app_exe: &Path) -> Result<(), String> {
 /// selama penukaran, lalu buka lagi. `.old` dibersihkan start berikutnya
 /// atau langsung bila sudah tidak terkunci.
 pub fn run_portable_swap(staged_new: &Path, app_exe: &Path) -> Result<(), String> {
+    validate_portable_swap_paths(staged_new, app_exe)?;
     let old = app_exe.with_extension("exe.old");
     let mut last_error = String::new();
     for _ in 0..50 {
@@ -647,6 +762,7 @@ pub fn run_portable_swap(staged_new: &Path, app_exe: &Path) -> Result<(), String
                         .spawn()
                         .map_err(|error| format!("aplikasi tidak dapat dibuka lagi: {error}"))?;
                     let _ = std::fs::remove_file(&old);
+                    cleanup_stale_update_helper();
                     return Ok(());
                 }
                 Err(error) => {
@@ -1455,5 +1571,35 @@ mod tests {
             numeric_version(),
             numeric_version_of(env!("CARGO_PKG_VERSION"))
         );
+    }
+
+    #[test]
+    fn helper_path_validation_rejects_bad_paths() {
+        let dir = std::env::temp_dir().join(format!(
+            "luke-capture-helper-validation-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let setup = dir.join("LukeCapture-setup.exe");
+        let app = dir.join("LukeCapture.exe");
+        let staged = dir.join("LukeCapture.exe.new");
+        for path in [&setup, &app, &staged] {
+            std::fs::write(path, b"MZ").unwrap();
+        }
+        assert!(validate_update_helper_paths(&setup, &app).is_ok());
+        assert!(validate_portable_swap_paths(&staged, &app).is_ok());
+        // Relatif, ekstensi salah, tidak ada, sama, lintas folder.
+        assert!(validate_update_helper_paths(Path::new("setup.exe"), &app).is_err());
+        let text_file = dir.join("setup.txt");
+        std::fs::write(&text_file, b"x").unwrap();
+        assert!(validate_update_helper_paths(&text_file, &app).is_err());
+        assert!(validate_update_helper_paths(&dir.join("hilang.exe"), &app).is_err());
+        assert!(validate_update_helper_paths(&app, &app).is_err());
+        assert!(validate_portable_swap_paths(&setup, &app).is_ok());
+        let other_dir = std::env::temp_dir();
+        assert!(
+            validate_portable_swap_paths(&other_dir.join("LukeCapture.exe.new"), &app).is_err()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

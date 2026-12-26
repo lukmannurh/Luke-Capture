@@ -267,6 +267,8 @@ impl DeviceProfile {
 }
 
 fn detect_facts() -> DeviceFacts {
+    // mut hanya dipakai fill() di Windows.
+    #[cfg_attr(not(windows), allow(unused_mut))]
     let mut facts = DeviceFacts {
         logical_cores: std::thread::available_parallelism()
             .map(|cores| cores.get() as u32)
@@ -362,6 +364,7 @@ mod windows_detect {
     }
 
     #[link(name = "kernel32")]
+    // SAFETY: deklarasi FFI Win32; tanda tangan sesuai dokumentasi OS, pemanggil wajib memenuhi invariant tiap fungsi.
     unsafe extern "system" {
         fn GlobalMemoryStatusEx(buffer: *mut MemoryStatusEx) -> i32;
     }

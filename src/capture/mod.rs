@@ -245,24 +245,35 @@ pub fn fit_even_dimensions(
     (width, height)
 }
 
-/// Screen-content bitrate estimate. Hemat favours small files, Tajam keeps
-/// text edges cleaner. Values are clamped to practical H.264 ranges.
+/// Screen-content bitrate estimate RC9 (anti-burik).
+///
+/// Akar burik RC8: Hemat 720p30 hanya 0,055 bit/piksel =
+/// ~1,5 Mbps; teks desktop hancur oleh kuantisasi H.264.
+/// Target RC9: 720p30 ~4-6 Mbps, native 1366x768/1080p30
+/// ~6-8 Mbps. Kurva pangkat 0,55 terhadap jumlah piksel
+/// (relatif 720p) memberi kenaikan melandai: resolusi besar
+/// tidak butuh bitrate linear penuh untuk teks yang sama.
+/// FPS di atas 30 tidak menaikkan bitrate linear penuh karena
+/// pipeline encoder menjepit ke 30 fps.
 pub fn estimate_video_bitrate_bps(
     preset: RecordingPreset,
     width: u32,
     height: u32,
     fps: u32,
 ) -> u32 {
-    let bits_per_pixel = match preset {
-        RecordingPreset::Hemat => 0.055,
-        RecordingPreset::Seimbang => 0.075,
-        RecordingPreset::Tajam => 0.100,
+    let base_720p30 = match preset {
+        RecordingPreset::Hemat => 4_600_000.0,
+        RecordingPreset::Seimbang => 5_400_000.0,
+        RecordingPreset::Tajam => 6_200_000.0,
     };
-    let estimate = width as f64 * height as f64 * fps.max(1) as f64 * bits_per_pixel;
+    let pixels = width.max(1) as f64 * height.max(1) as f64;
+    let pixel_factor = (pixels / (1_280.0 * 720.0)).powf(0.55);
+    let fps_factor = (fps.clamp(1, 30) as f64 / 30.0).sqrt();
+    let estimate = base_720p30 * pixel_factor * fps_factor;
     let (minimum, maximum) = match preset {
-        RecordingPreset::Hemat => (600_000, 3_500_000),
-        RecordingPreset::Seimbang => (1_200_000, 8_000_000),
-        RecordingPreset::Tajam => (2_500_000, 20_000_000),
+        RecordingPreset::Hemat => (1_200_000, 6_000_000),
+        RecordingPreset::Seimbang => (1_800_000, 8_500_000),
+        RecordingPreset::Tajam => (2_500_000, 16_000_000),
     };
     (estimate.round() as u32).clamp(minimum, maximum)
 }
@@ -529,6 +540,32 @@ mod tests {
 
         let small = RecordingPreset::Seimbang.resolve(801, 601, None);
         assert_eq!((small.width, small.height), (800, 600));
+    }
+
+    #[test]
+    fn bitrate_rc9_tidak_burik_720p_dan_native() {
+        // Hemat 720p30 harus di rentang 4-6 Mbps (RC8: 1,5 Mbps).
+        let hemat = RecordingPreset::Hemat.resolve(1_366, 768, Some(30));
+        assert!(
+            (4_000_000..=6_000_000).contains(&hemat.video_bitrate_bps),
+            "hemat {} bps",
+            hemat.video_bitrate_bps
+        );
+        // Native 1366x768 (Seimbang tidak downscale) 6-8 Mbps.
+        let native = RecordingPreset::Seimbang.resolve(1_366, 768, Some(30));
+        assert_eq!((native.width, native.height), (1_366, 768));
+        assert!(
+            (5_500_000..=8_000_000).contains(&native.video_bitrate_bps),
+            "native {} bps",
+            native.video_bitrate_bps
+        );
+        // 1080p30 Seimbang 6-8,5 Mbps.
+        let full_hd = RecordingPreset::Seimbang.resolve(1_920, 1_080, Some(30));
+        assert!(
+            (6_000_000..=8_500_000).contains(&full_hd.video_bitrate_bps),
+            "1080p {} bps",
+            full_hd.video_bitrate_bps
+        );
     }
 
     #[test]

@@ -86,3 +86,22 @@ CI `windows-latest` run 51746501975 (25 Des 2026), commit
 - In-place upgrade RC7 -> RC8: config utuh, 1 entri uninstall.
 - Fresh install: config.toml hanya `language = "id"`.
 Uji fisik Windows 10 LTSC / i3 Gen 2: MENUNGGU.
+
+## v2.0.0-rc9
+
+Status: MENUNGGU UJI FISIK Windows 10 LTSC / Core i3 Gen 2.
+Angka final diisi koordinator rilis dari aset resmi rc9;
+placeholder di bawah BUKAN angka rilis dan jangan dipakai
+untuk checksum.
+
+- Exe: PLACEHOLDER — ukuran byte/MiB final menyusul koordinator
+  (pembanding rc8: 4,957 MiB menurut master prompt rc9).
+- SHA-256 exe: PLACEHOLDER — menyusul `SHA256SUMS` aset rilis
+  final rc9.
+- Perubahan performa rc9: repaint egui tidak continuous saat
+  idle (Hub/Video Editor hanya repaint berkala saat ada kerja
+  latar: cek update, meter level, toast, playback, export,
+  thumbnail/preview belum selesai); paint overlay tidak lagi
+  meng-clone buffer background/dimmed/clean layar-penuh tiap
+  WM_PAINT; tekstur Editor Gambar/Video tetap di-cache dan
+  hanya diperbarui saat dokumen/frame berubah.

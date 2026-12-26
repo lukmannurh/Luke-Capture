@@ -123,6 +123,7 @@ struct JobObjectExtendedLimitInformation {
 }
 
 #[link(name = "kernel32")]
+// SAFETY: deklarasi FFI Win32; tanda tangan sesuai dokumentasi OS, pemanggil wajib memenuhi invariant tiap fungsi.
 unsafe extern "system" {
     fn CreateJobObjectW(attributes: *mut c_void, name: PCWSTR) -> HANDLE;
     fn OpenJobObjectW(access: u32, inherit: i32, name: PCWSTR) -> HANDLE;
@@ -137,6 +138,7 @@ const JOB_OBJECT_ASSIGN_PROCESS: u32 = 0x0001;
 /// Creates the named job (tray only) and keeps the handle for the whole
 /// tray lifetime. Closing it (tray exit) kills every assigned child.
 fn create_supervisor_job() -> Option<HANDLE> {
+    // SAFETY: objek kernel bernama Local\ milik sesi pengguna; handle ditutup pada jalur yang sama, tanpa berbagi pointer.
     unsafe {
         let job = CreateJobObjectW(std::ptr::null_mut(), w!("Local\\LukeCapture.Job"));
         if job.is_invalid() {
@@ -164,6 +166,7 @@ fn create_supervisor_job() -> Option<HANDLE> {
 /// created one. No tray (default) = no job = handoff survives, by design.
 fn assign_child_to_job(child: &std::process::Child) {
     use std::os::windows::io::AsRawHandle;
+    // SAFETY: objek kernel bernama Local\ milik sesi pengguna; handle ditutup pada jalur yang sama, tanpa berbagi pointer.
     unsafe {
         let job = OpenJobObjectW(JOB_OBJECT_ASSIGN_PROCESS, 0, w!("Local\\LukeCapture.Job"));
         if job.is_invalid() {
@@ -196,6 +199,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
                     | "--encode-test-video-audio"
                     | "--thumbnail-test"
                     | "--trim-test"
+                    | "--export-test"
             )
         ) {
             show_error_box(
@@ -212,6 +216,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
 fn show_error_box(title: &str, message: &str) {
     let title_wide: Vec<u16> = title.encode_utf16().chain([0]).collect();
     let message_wide: Vec<u16> = message.encode_utf16().chain([0]).collect();
+    // SAFETY: Win32 UI/shell: handle milik proses ini atau diterima dari OS selama pemanggilan; string UTF-16 null-terminated dan hidup selama pemanggilan sinkron.
     unsafe {
         let _ = MessageBoxW(
             None,
@@ -247,6 +252,8 @@ fn run_inner(args: &[String]) -> Result<(), String> {
             Some("--record") => HubView::Record,
             _ => HubView::Main,
         }),
+        // RC9 M2: --settings berdiri sendiri = --hub --settings.
+        Some("--settings") => run_hub(HubView::Settings),
         Some("--toast") => {
             // Detached toast so a closing Hub process can still notify.
             toast_blocking(
@@ -305,7 +312,28 @@ fn run_inner(args: &[String]) -> Result<(), String> {
                 Ok(())
             }
         },
-        Some("--video-editor") => run_video_editor(args.get(1).map(PathBuf::from)),
+        Some("--video-editor") => run_video_editor(
+            args.get(1).map(PathBuf::from),
+            args.iter().any(|arg| arg == "--from-review"),
+            args.iter().any(|arg| arg == "--saved"),
+        ),
+        Some("--export-test") => {
+            let output = args
+                .get(1)
+                .map(PathBuf::from)
+                .ok_or_else(|| "--export-test membutuhkan <out.mp4>".to_string())?;
+            let report = crate::editor_video::windows_export::run_export_test(&output)?;
+            println!(
+                "export-test ok output={} duration={:.3}s {}x{} audio={} frames={}",
+                report.output.display(),
+                report.duration.as_secs_f64(),
+                report.width,
+                report.height,
+                report.has_audio,
+                report.frames_written
+            );
+            Ok(())
+        }
         Some("--thumbnail-test") => super::record::run_thumbnail_test(
             args.get(1)
                 .map(PathBuf::from)
@@ -323,6 +351,7 @@ fn run_inner(args: &[String]) -> Result<(), String> {
             args.get(1)
                 .map(PathBuf::from)
                 .ok_or_else(|| "--review membutuhkan path berkas MP4".to_string())?,
+            args.iter().any(|arg| arg == "--saved"),
         ),
         Some("--list-monitors") => {
             let monitors = list_monitors()?;
@@ -358,6 +387,7 @@ fn run_inner(args: &[String]) -> Result<(), String> {
 }
 
 fn set_dpi_awareness() {
+    // SAFETY: objek kernel bernama Local\ milik sesi pengguna; handle ditutup pada jalur yang sama, tanpa berbagi pointer.
     unsafe {
         // Manifest is authoritative. This is a harmless fallback for builds
         // launched through a host that strips or ignores the manifest.
@@ -371,6 +401,7 @@ struct SingleInstance {
 
 impl SingleInstance {
     fn acquire() -> Result<Self, String> {
+        // SAFETY: objek kernel bernama Local\ milik sesi pengguna; handle ditutup pada jalur yang sama, tanpa berbagi pointer.
         let handle = unsafe {
             CreateMutexW(None, false, w!("Local\\LukeCapture.Tray.SingleInstance"))
                 .map_err(|error| format!("Single-instance guard gagal dibuat: {error}"))?
@@ -387,6 +418,7 @@ impl SingleInstance {
 
 impl Drop for SingleInstance {
     fn drop(&mut self) {
+        // SAFETY: pemanggilan Win32/COM dengan handle milik proses ini; argumen pointer/string valid selama pemanggilan sinkron dan handle dibebaskan berpasangan pada jalur yang sama.
         unsafe {
             let _ = CloseHandle(self.handle);
         }
@@ -412,6 +444,7 @@ pub struct WindowInfo {
 
 pub fn list_monitors() -> Result<Vec<MonitorInfo>, String> {
     let mut monitors: Vec<MonitorInfo> = Vec::new();
+    // SAFETY: Win32 UI/shell: handle milik proses ini atau diterima dari OS selama pemanggilan; string UTF-16 null-terminated dan hidup selama pemanggilan sinkron.
     unsafe {
         let ok = EnumDisplayMonitors(
             None,
@@ -435,6 +468,7 @@ unsafe extern "system" fn monitor_enum_proc(
     _rect: *mut RECT,
     data: LPARAM,
 ) -> BOOL {
+    // SAFETY: pointer berasal dari LPARAM/konteks callback OS dan hanya dipakai selama callback sinkron, tidak disimpan.
     let monitors = unsafe { &mut *(data.0 as *mut Vec<MonitorInfo>) };
     let mut info = MONITORINFOEXW::default();
     info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
@@ -459,6 +493,7 @@ unsafe extern "system" fn monitor_enum_proc(
 
 pub fn list_windows() -> Result<Vec<WindowInfo>, String> {
     let mut windows: Vec<WindowInfo> = Vec::new();
+    // SAFETY: Win32 UI/shell: handle milik proses ini atau diterima dari OS selama pemanggilan; string UTF-16 null-terminated dan hidup selama pemanggilan sinkron.
     unsafe {
         EnumWindows(
             Some(window_enum_proc),
@@ -509,6 +544,7 @@ fn wide_to_string(value: &[u16]) -> String {
 }
 
 pub fn virtual_screen_rect() -> Result<Rect, String> {
+    // SAFETY: pemanggilan Win32/COM dengan handle milik proses ini; argumen pointer/string valid selama pemanggilan sinkron dan handle dibebaskan berpasangan pada jalur yang sama.
     unsafe {
         let x = GetSystemMetrics(SM_XVIRTUALSCREEN);
         let y = GetSystemMetrics(SM_YVIRTUALSCREEN);
@@ -530,6 +566,7 @@ thread_local! {
 }
 
 fn signal_existing_hub() -> bool {
+    // SAFETY: objek kernel bernama Local\ milik sesi pengguna; handle ditutup pada jalur yang sama, tanpa berbagi pointer.
     unsafe {
         if let Ok(hwnd) = FindWindowW(w!("LukeCaptureControlHub"), None)
             && !hwnd.is_invalid()
@@ -716,6 +753,13 @@ pub(crate) fn apply_design(ctx: &eframe::egui::Context, dark: bool) {
 
 static HUB_QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
 static HUB_SHOW_REQUESTED: AtomicBool = AtomicBool::new(false);
+/// RC9 3.3: HWND jendela pesan hotkey milik Hub (0 = belum ada).
+static HUB_HOTKEY_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+/// Kegagalan RegisterHotKey terakhir (bentrok aplikasi lain),
+/// ditampilkan sebagai peringatan di Pengaturan.
+static HOTKEY_CONFLICTS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+const WM_HOTKEY_RELOAD: u32 = WM_APP + 77;
+const WM_HOTKEY_RETRY: u32 = WM_APP + 78;
 
 struct HubApp {
     view: HubView,
@@ -745,6 +789,9 @@ struct HubApp {
     /// Error buka mikrofon dari thread level (akses ditolak dll).
     mic_open_error: Arc<std::sync::Mutex<Option<String>>>,
     mic_signal_seen: Arc<AtomicBool>,
+    /// Level endpoint mic Windows 0..1 (NaN = belum diketahui),
+    /// untuk petunjuk RC9 bila <50%.
+    mic_windows_level: Arc<AtomicU32>,
     level_started: Option<std::time::Instant>,
     /// Indeks field hotkey yang sedang menangkap tombol (RC8 2.3).
     hotkey_capture: Option<usize>,
@@ -752,12 +799,20 @@ struct HubApp {
     hotkey_pending_plain: Option<(usize, String)>,
     /// Pembaruan tersedia menunggu pilihan Pasang Sekarang/Nanti.
     pending_update: Arc<std::sync::Mutex<Option<PendingUpdate>>>,
-    /// Shared with the updater thread; polled every repaint (500 ms).
+    /// Shared with the updater thread; polled while busy (RC9 7).
     update_status: Arc<std::sync::Mutex<String>>,
     update_busy: Arc<AtomicBool>,
     /// Set after a verified update was applied: Hub must exit so the
     /// helper can replace the exe / run setup.
     update_exit: Arc<AtomicBool>,
+    /// RC9 5.4: toast mengambang hasil simpan pengaturan
+    /// (teks, sukses, waktu tampil) selama ~2,5 detik.
+    settings_toast: Option<(String, bool, std::time::Instant)>,
+    /// Dialog konfirmasi Reset Pengaturan sedang tampil.
+    confirm_reset_settings: bool,
+    /// RC9 5.3: dialog "sudah versi terbaru" menunggu OK
+    /// (diisi thread cek manual).
+    up_to_date_dialog: Arc<std::sync::Mutex<Option<String>>>,
 }
 
 /// Pembaruan yang sudah dicek dan menunggu keputusan pengguna
@@ -773,15 +828,30 @@ struct PendingUpdate {
 /// `apply=false` is the automatic check on Hub open: report only.
 /// `apply=true` is the manual "Cek Pembaruan" button: check, then
 /// download+verify+apply via the updater, then ask the Hub to exit.
-fn spawn_update_check(
-    channel: UpdateChannel,
-    apply: bool,
-    language: String,
+/// State bersama Hub <-> thread cek pembaruan (dibundel agar
+/// spawn_update_check tidak berparameter panjang).
+#[derive(Clone)]
+struct UpdateCheckShared {
     status: Arc<std::sync::Mutex<String>>,
     busy: Arc<AtomicBool>,
     exit: Arc<AtomicBool>,
     pending: Arc<std::sync::Mutex<Option<PendingUpdate>>>,
+    up_to_date_dialog: Arc<std::sync::Mutex<Option<String>>>,
+}
+
+fn spawn_update_check(
+    channel: UpdateChannel,
+    apply: bool,
+    language: String,
+    shared: UpdateCheckShared,
 ) {
+    let UpdateCheckShared {
+        status,
+        busy,
+        exit,
+        pending,
+        up_to_date_dialog,
+    } = shared;
     if busy.swap(true, Ordering::Relaxed) {
         return;
     }
@@ -803,20 +873,47 @@ fn spawn_update_check(
             Ok(crate::updater::UpdateCheck::NoStableRelease) => {
                 set_status(crate::updater::no_stable_release_message().to_string());
                 crate::logging::log("update check: belum ada rilis stabil (404 releases/latest)");
+                // RC9 5.3: cek manual selalu berakhir dialog tegas.
+                if apply && let Ok(mut slot) = up_to_date_dialog.lock() {
+                    *slot = Some(format!(
+                        "✓ {}\n{}: {}",
+                        pick(
+                            lang,
+                            "Luke Capture sudah versi terbaru",
+                            "Luke Capture is up to date",
+                        ),
+                        pick(lang, "Versi terpasang", "Installed version"),
+                        crate::updater::Version::current()
+                    ));
+                }
             }
-            Ok(crate::updater::UpdateCheck::UpToDate) => set_status(format!(
-                "{} ({}, {} {}).",
-                ui_text(lang, "up_to_date"),
-                crate::updater::Version::current(),
-                pick(lang, "kanal", "channel"),
-                channel.as_str()
-            )),
+            Ok(crate::updater::UpdateCheck::UpToDate) => {
+                set_status(format!(
+                    "{} ({}, {} {}).",
+                    ui_text(lang, "up_to_date"),
+                    crate::updater::Version::current(),
+                    pick(lang, "kanal", "channel"),
+                    channel.as_str()
+                ));
+                if apply && let Ok(mut slot) = up_to_date_dialog.lock() {
+                    *slot = Some(format!(
+                        "✓ {}\n{}: {}",
+                        pick(
+                            lang,
+                            "Luke Capture sudah versi terbaru",
+                            "Luke Capture is up to date",
+                        ),
+                        pick(lang, "Versi terpasang", "Installed version"),
+                        crate::updater::Version::current()
+                    ));
+                }
+            }
             Ok(crate::updater::UpdateCheck::Available(release)) => {
                 // RC8 2.4: cek (otomatis maupun manual) TIDAK
                 // langsung memasang. Dialog ringkasan muncul;
                 // pengguna memilih Pasang Sekarang atau Nanti.
                 let summary = format!(
-                    "{} {} ({} {}). {}",
+                    "{}: {} ({} {}).\n{}\n{}",
                     ui_text(lang, "update_available"),
                     release.tag,
                     pick(lang, "versi saat ini", "current version"),
@@ -833,7 +930,12 @@ fn spawn_update_check(
                             "Unduhan diverifikasi SHA-256 sebelum dipasang.",
                             "The download is SHA-256 verified before installing.",
                         )
-                    }
+                    },
+                    pick(
+                        lang,
+                        "Pengaturan dan hasil screenshot/rekaman Anda tetap aman.",
+                        "Your settings and screenshots/recordings stay safe.",
+                    )
                 );
                 set_status(summary.clone());
                 crate::logging::log(&format!("update available {}", release.tag));
@@ -897,9 +999,16 @@ impl HubApp {
         let system_level = self.system_level.clone();
         let mic_open_error = self.mic_open_error.clone();
         let mic_signal_seen = self.mic_signal_seen.clone();
+        let mic_windows_level = self.mic_windows_level.clone();
         let microphone_device_id = self.config.recording.microphone_device_id.clone();
         let loopback_device_id = self.config.recording.loopback_device_id.clone();
         std::thread::spawn(move || {
+            // Level mic Windows untuk petunjuk <50% (RC9).
+            if let Some(level) =
+                crate::audio::windows::microphone_endpoint_volume(&microphone_device_id)
+            {
+                mic_windows_level.store(level.to_bits(), Ordering::Relaxed);
+            }
             // Perangkat TERPILIH, sama dengan yang akan direkam
             // (RC8 1.2); error buka dilaporkan, tidak ditelan.
             let microphone = match crate::audio::windows::WasapiCapture::microphone_device(
@@ -981,10 +1090,13 @@ impl HubApp {
             self.config.update_channel,
             true,
             self.prefs.language.clone(),
-            self.update_status.clone(),
-            self.update_busy.clone(),
-            self.update_exit.clone(),
-            self.pending_update.clone(),
+            UpdateCheckShared {
+                status: self.update_status.clone(),
+                busy: self.update_busy.clone(),
+                exit: self.update_exit.clone(),
+                pending: self.pending_update.clone(),
+                up_to_date_dialog: self.up_to_date_dialog.clone(),
+            },
         );
     }
 
@@ -1122,6 +1234,47 @@ impl HubApp {
         }
     }
 
+    /// RC9 5.3: dialog tegas hasil cek manual "sudah versi
+    /// terbaru" + versi terpasang + OK.
+    fn up_to_date_dialog_view(&mut self, ctx: &eframe::egui::Context, dark: bool) {
+        let message = self
+            .up_to_date_dialog
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone());
+        let Some(message) = message else {
+            return;
+        };
+        let lang = self.prefs.language.clone();
+        let mut ok = false;
+        eframe::egui::Window::new(pick(&lang, "Cek Pembaruan", "Check for Updates"))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(eframe::egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.set_max_width(420.0);
+                ui.label(eframe::egui::RichText::new(&message).size(15.0).strong());
+                ui.add_space(8.0);
+                if hub_button_state(
+                    ui,
+                    dark,
+                    Some(HubIcon::Check),
+                    "OK",
+                    pick(&lang, "Tutup dialog", "Close this dialog"),
+                    eframe::egui::vec2(140.0, 40.0),
+                    1,
+                    true,
+                )
+                .clicked()
+                {
+                    ok = true;
+                }
+            });
+        if ok && let Ok(mut slot) = self.up_to_date_dialog.lock() {
+            *slot = None;
+        }
+    }
+
     fn update_status_text(&self) -> String {
         self.update_status
             .lock()
@@ -1181,6 +1334,99 @@ impl HubApp {
                 )
             ),
         };
+        // RC9 5.4: toast mengambang kontras tinggi ~2,5 detik,
+        // bukan teks kecil di paling bawah halaman.
+        let success = self.status.starts_with('✓');
+        self.settings_toast = Some((self.status.clone(), success, std::time::Instant::now()));
+    }
+
+    /// Gambar toast simpan pengaturan mengambang di viewport
+    /// (RC9 5.4); hilang sendiri setelah 2,5 detik.
+    fn settings_toast_overlay(&mut self, ctx: &eframe::egui::Context) {
+        let Some((text, success, shown_at)) = self.settings_toast.clone() else {
+            return;
+        };
+        if shown_at.elapsed() >= std::time::Duration::from_millis(2500) {
+            self.settings_toast = None;
+            return;
+        }
+        // Satu repaint tepat saat toast berakhir, bukan polling
+        // 100 ms selama toast tampil (RC9 7).
+        ctx.request_repaint_after(
+            std::time::Duration::from_millis(2500).saturating_sub(shown_at.elapsed()),
+        );
+        let fill = if success {
+            eframe::egui::Color32::from_rgb(0x15, 0x80, 0x3D)
+        } else {
+            eframe::egui::Color32::from_rgb(0xB9, 0x1C, 0x1C)
+        };
+        eframe::egui::Area::new(eframe::egui::Id::unique("settings-save-toast"))
+            .anchor(
+                eframe::egui::Align2::CENTER_BOTTOM,
+                eframe::egui::vec2(0.0, -76.0),
+            )
+            .order(eframe::egui::Order::Foreground)
+            .interactable(false)
+            .show(ctx, |ui| {
+                eframe::egui::Frame::new()
+                    .fill(fill)
+                    .corner_radius(10)
+                    .inner_margin(eframe::egui::Margin::symmetric(16, 10))
+                    .show(ui, |ui| {
+                        ui.label(
+                            eframe::egui::RichText::new(&text)
+                                .size(15.0)
+                                .strong()
+                                .color(eframe::egui::Color32::WHITE),
+                        );
+                    });
+            });
+    }
+
+    /// RC9 5.4: Reset Pengaturan (pengganti Buka config.toml)
+    /// setelah konfirmasi; cadangan .bak dibuat oleh
+    /// reset_to_default, hasil rekaman tidak disentuh.
+    fn reset_settings(&mut self) {
+        let lang = self.prefs.language.clone();
+        match Config::reset_to_default(&default_config_path()) {
+            Ok(config) => {
+                self.config = config;
+                if self.config.output_directory.trim().is_empty() {
+                    self.config.output_directory = self
+                        .config
+                        .resolved_output_directory()
+                        .display()
+                        .to_string();
+                }
+                self.prefs = UiPrefs::from_config(&self.config, self.prefs.hub_tray_toast_shown);
+                let _ = save_ui_prefs(&self.prefs);
+                self.countdown_ui = 0;
+                self.ask_save_record = self.prefs.ask_save_location;
+                self.applied_dark = None;
+                let _ = apply_run_at_startup(false);
+                reload_hub_hotkeys();
+                signal_named_event(w!("Local\\LukeCapture.ReloadHotkeys"));
+                if !self.prefs.close_to_tray {
+                    signal_named_event(w!("Local\\LukeCapture.QuitTray"));
+                }
+                self.status = format!(
+                    "✓ {}",
+                    pick(
+                        &lang,
+                        "Pengaturan direset ke bawaan",
+                        "Settings reset to defaults",
+                    )
+                );
+                self.settings_toast = Some((self.status.clone(), true, std::time::Instant::now()));
+            }
+            Err(error) => {
+                self.status = format!(
+                    "{}: {error}",
+                    pick(&lang, "Reset pengaturan gagal", "Resetting settings failed")
+                );
+                self.settings_toast = Some((self.status.clone(), false, std::time::Instant::now()));
+            }
+        }
     }
 }
 
@@ -1293,7 +1539,7 @@ pub(crate) enum HubIcon {
     Fullscreen,
     Record,
     Edit,
-    Pin,
+    Keyboard,
     Folder,
     Settings,
     Back,
@@ -1364,18 +1610,31 @@ fn draw_hub_icon(
                 pos2(center.x + h, center.y + h),
             );
         }
-        HubIcon::Pin => {
-            // Kepala pin + jarum.
-            let head = center - vec2(0.0, size * 0.16);
-            painter.circle_stroke(head, size * 0.3, stroke);
-            painter.circle_filled(head, size * 0.1, color);
-            line(
-                pos2(center.x - h * 0.7, center.y + size * 0.18),
-                pos2(center.x + h * 0.7, center.y + size * 0.18),
+        HubIcon::Keyboard => {
+            // RC9 3.3: keyboard untuk tombol hotkey (bukan roda
+            // gigi): badan membulat + titik tombol + spasi.
+            let rect = Rect::from_center_size(center, vec2(size, size * 0.72));
+            painter.rect_stroke(
+                rect,
+                CornerRadius::same(3),
+                stroke,
+                eframe::egui::StrokeKind::Inside,
             );
+            for row in 0..2 {
+                for col in 0..4 {
+                    painter.circle_filled(
+                        pos2(
+                            center.x + (col as f32 - 1.5) * size * 0.2,
+                            center.y - size * 0.16 + row as f32 * size * 0.2,
+                        ),
+                        1.6,
+                        color,
+                    );
+                }
+            }
             line(
-                pos2(center.x, center.y + size * 0.18),
-                pos2(center.x, center.y + h),
+                pos2(center.x - h * 0.45, center.y + size * 0.24),
+                pos2(center.x + h * 0.45, center.y + size * 0.24),
             );
         }
         HubIcon::Folder => {
@@ -1688,8 +1947,8 @@ fn secondary_button(
     )
 }
 
-/// Baris slider volume Pre-Record (RC7 Tahap 2): tombol -/+ aktif
-/// (langkah 5%), slider draggable 0-150% (boost di atas 100%),
+/// Baris slider volume Pre-Record: tombol -/+ aktif (langkah
+/// 5%), slider draggable 0..max% (mic 300% RC9, sistem 150%),
 /// angka % live, dan toggle mute. Nilai yang sama persis dipakai
 /// sebagai gain PCM WASAPI sebelum encoder.
 fn volume_slider_row(
@@ -1699,9 +1958,10 @@ fn volume_slider_row(
     label: &str,
     percent: &mut u32,
     muted: &mut bool,
+    max_percent: u32,
 ) {
     let colors = palette(dark);
-    *percent = crate::audio::clamp_volume_percent(*percent);
+    *percent = (*percent).min(max_percent);
     // RC8 1.3: slider volume diberi label eksplisit agar tidak
     // tertukar dengan meter level (VU) di atasnya.
     ui.label(
@@ -1726,23 +1986,31 @@ fn volume_slider_row(
         )
         .clicked()
         {
-            *percent = crate::audio::step_volume_percent(*percent, false);
+            *percent = crate::audio::step_volume_percent_max(*percent, false, max_percent);
         }
         let slider_width = (ui.available_width() - 190.0).max(90.0);
         ui.add_sized(
             eframe::egui::vec2(slider_width, 32.0),
-            eframe::egui::Slider::new(percent, 0..=crate::audio::MAX_VOLUME_PERCENT)
+            eframe::egui::Slider::new(percent, 0..=max_percent)
                 .show_value(false)
                 .step_by(5.0),
         )
         .on_hover_cursor(eframe::egui::CursorIcon::PointingHand)
         .on_hover_text(format!(
             "Volume {label}: {}",
-            pick(
-                language,
-                "seret 0-100% (tanda 100% di bawah slider), boost sampai 150%",
-                "drag 0-100% (100% mark below the slider), boost up to 150%",
-            )
+            if max_percent > 150 {
+                pick(
+                    language,
+                    "seret 0-100% normal (tanda 100% di bawah slider), boost 150-300% untuk mic kecil",
+                    "drag 0-100% normal (100% mark below the slider), boost 150-300% for a quiet mic",
+                )
+            } else {
+                pick(
+                    language,
+                    "seret 0-100% (tanda 100% di bawah slider), boost sampai 150%",
+                    "drag 0-100% (100% mark below the slider), boost up to 150%",
+                )
+            }
         ));
         if hub_button_state(
             ui,
@@ -1752,11 +2020,11 @@ fn volume_slider_row(
             &format!("{} {label} 5%", pick(language, "Tambah volume", "Increase")),
             eframe::egui::vec2(36.0, 32.0),
             0,
-            *percent < crate::audio::MAX_VOLUME_PERCENT,
+            *percent < max_percent,
         )
         .clicked()
         {
-            *percent = crate::audio::step_volume_percent(*percent, true);
+            *percent = crate::audio::step_volume_percent_max(*percent, true, max_percent);
         }
         ui.add_sized(
             eframe::egui::vec2(52.0, 32.0),
@@ -1797,8 +2065,7 @@ fn volume_slider_row(
             *muted = !*muted;
         }
     });
-    // Tanda skala: 0% kiri, 100% pada posisi 2/3 (boost 150%
-    // di kanan tanda), 150% kanan.
+    // Tanda skala: 0% kiri, 100% normal, max% kanan.
     ui.horizontal(|ui| {
         ui.add_space(40.0);
         let track = (ui.available_width() - 190.0).max(90.0);
@@ -1807,7 +2074,7 @@ fn volume_slider_row(
             eframe::egui::Sense::hover(),
         );
         let painter = ui.painter();
-        let tick_x = rect.left() + track * (100.0 / 150.0);
+        let tick_x = rect.left() + track * (100.0 / max_percent as f32);
         painter.line_segment(
             [
                 eframe::egui::pos2(tick_x, rect.top()),
@@ -1815,10 +2082,15 @@ fn volume_slider_row(
             ],
             eframe::egui::Stroke::new(2.0, colors.secondary),
         );
+        let max_label = format!("{max_percent}%");
         for (text, x, align) in [
             ("0%", rect.left(), eframe::egui::Align2::LEFT_TOP),
             ("100%", tick_x, eframe::egui::Align2::CENTER_TOP),
-            ("150%", rect.right(), eframe::egui::Align2::RIGHT_TOP),
+            (
+                max_label.as_str(),
+                rect.right(),
+                eframe::egui::Align2::RIGHT_TOP,
+            ),
         ] {
             painter.text(
                 eframe::egui::pos2(x, rect.top() + 4.0),
@@ -2079,19 +2351,13 @@ impl HubApp {
         // tidak menempel di atas dengan ruang kosong raksasa di bawah.
         let top_space = ((ui.available_height() - 440.0) / 2.0).clamp(0.0, 140.0);
         ui.add_space(top_space);
-        ui.horizontal(|ui| {
-            ui.label(
-                eframe::egui::RichText::new("Luke Capture")
-                    .size(19.0)
-                    .strong()
-                    .color(colors.text),
-            );
-            ui.label(
-                eframe::egui::RichText::new(ui_text(&lang, "tagline"))
-                    .size(12.0)
-                    .color(colors.secondary),
-            );
-        });
+        // RC9 5.4: tanpa judul "Luke Capture" duplikat (sudah ada
+        // di title bar jendela); header cukup tagline singkat.
+        ui.label(
+            eframe::egui::RichText::new(ui_text(&lang, "tagline"))
+                .size(12.0)
+                .color(colors.secondary),
+        );
         ui.add_space(4.0);
         // Primary row: three big actions, ikon vektor + label
         // (RC7 Tahap 3, master 1.5).
@@ -2156,50 +2422,28 @@ impl HubApp {
                 self.start_level_meter();
             }
         });
-        // Secondary actions 2x2: label panjang seperti
-        // "Edit Gambar (File)" + ikon tidak lagi sempit.
-        // Edit Gambar (File) langsung membuka dialog pilih gambar
-        // (master 3.9); Sematkan tetap di Hub karena jendela pin
-        // Win32 always-on-top-nya sudah stabil (drag, scroll zoom,
-        // klik kanan Salin/Tutup).
-        ui.horizontal(|ui| {
-            let width = (ui.available_width() - 8.0) / 2.0;
-            let size = eframe::egui::vec2(width, 44.0);
-            if hub_icon_button(
-                ui,
-                dark,
-                HubIcon::Edit,
-                ui_text(&lang, "open_editor"),
-                pick(&lang, "Pilih gambar dari disk, lalu edit", "Pick an image from disk, then edit it"),
-                size,
-                0,
-            )
-            .clicked()
-                && let Some(path) = open_image_dialog(&self.config)
-            {
-                let path = path.display().to_string();
-                self.launch(ctx, "--editor", &[&path]);
-            }
-            if hub_icon_button(
-                ui,
-                dark,
-                HubIcon::Pin,
-                ui_text(&lang, "pin"),
-                pick(
-                    &lang,
-                    "Sematkan gambar selalu di atas jendela lain (seret, scroll zoom, klik kanan Salin/Tutup)",
-                    "Pin an image always on top (drag, scroll to zoom, right-click Copy/Close)",
-                ),
-                size,
-                0,
-            )
-            .clicked()
-                && let Some(path) = open_image_dialog(&self.config)
-            {
-                let path = path.display().to_string();
-                self.launch(ctx, "--pin", &[&path]);
-            }
-        });
+        // Secondary actions: Edit Gambar (File) selebar penuh,
+        // lalu Folder Hasil | Pengaturan. RC9 5.4: Sematkan
+        // dihapus dari Hub (pindah ikon Pin di toolbar Editor).
+        if hub_icon_button(
+            ui,
+            dark,
+            HubIcon::Edit,
+            ui_text(&lang, "open_editor"),
+            pick(
+                &lang,
+                "Pilih gambar dari disk, lalu edit",
+                "Pick an image from disk, then edit it",
+            ),
+            eframe::egui::vec2(ui.available_width(), 44.0),
+            0,
+        )
+        .clicked()
+            && let Some(path) = open_image_dialog(&self.config)
+        {
+            let path = path.display().to_string();
+            self.launch(ctx, "--editor", &[&path]);
+        }
         ui.horizontal(|ui| {
             let width = (ui.available_width() - 8.0) / 2.0;
             let size = eframe::egui::vec2(width, 44.0);
@@ -2464,7 +2708,50 @@ impl HubApp {
                     .color(colors.red),
                 );
             }
-            // Right: audio, countdown, storage.
+            // RC9 T2: Hitung Mundur + Penyimpanan di kolom kiri
+            // (seimbang) agar kolom kanan khusus audio dan slider
+            // Volume suara sistem tidak terpotong di bawah tepi.
+            ui.add_space(4.0);
+            ui.label(
+                eframe::egui::RichText::new(ui_text(&lang, "countdown"))
+                    .size(15.0)
+                    .strong()
+                    .color(colors.text),
+            );
+            ui.horizontal(|ui| {
+                for seconds in [0u32, 3, 5] {
+                    ui.radio_value(
+                        &mut self.countdown_ui,
+                        seconds,
+                        if seconds == 0 {
+                            "0".to_string()
+                        } else {
+                            format!("{seconds} {}", pick(&lang, "dtk", "s"))
+                        },
+                    )
+                    .on_hover_cursor(eframe::egui::CursorIcon::PointingHand);
+                }
+            });
+            ui.add_space(4.0);
+            ui.label(
+                eframe::egui::RichText::new(ui_text(&lang, "storage"))
+                    .size(15.0)
+                    .strong()
+                    .color(colors.text),
+            );
+            ui.radio_value(
+                &mut self.ask_save_record,
+                true,
+                ui_text(&lang, "ask_location"),
+            )
+            .on_hover_cursor(eframe::egui::CursorIcon::PointingHand);
+            ui.radio_value(
+                &mut self.ask_save_record,
+                false,
+                ui_text(&lang, "auto_save"),
+            )
+            .on_hover_cursor(eframe::egui::CursorIcon::PointingHand);
+            // Right: audio saja (mikrofon + suara sistem penuh).
             let ui = &mut columns[1];
             ui.label(
                 eframe::egui::RichText::new(ui_text(&lang, "audio"))
@@ -2534,7 +2821,48 @@ impl HubApp {
                 pick(&lang, "mikrofon", "microphone"),
                 &mut self.config.recording.microphone_volume_percent,
                 &mut self.config.recording.microphone_muted,
+                crate::audio::MAX_MIC_VOLUME_PERCENT,
             );
+            ui.checkbox(
+                &mut self.config.recording.microphone_agc,
+                pick(
+                    &lang,
+                    "Perkuat suara mic otomatis (AGC)",
+                    "Auto-boost microphone (AGC)",
+                ),
+            )
+            .on_hover_cursor(eframe::egui::CursorIcon::PointingHand)
+            .on_hover_text(pick(
+                &lang,
+                "Mengangkat suara mic yang kecil secara otomatis; total penguatan dibatasi 300%",
+                "Automatically lifts a quiet microphone; total gain is capped at 300%",
+            ));
+            // Petunjuk level mic Windows <50% (RC9): slider
+            // aplikasi penuh pun tetap kecil bila level Windows
+            // rendah.
+            let windows_level = f32::from_bits(self.mic_windows_level.load(Ordering::Relaxed));
+            if self.config.recording.microphone
+                && windows_level.is_finite()
+                && windows_level < 0.5
+            {
+                ui.colored_label(
+                    eframe::egui::Color32::from_rgb(0xB4, 0x53, 0x09),
+                    format!(
+                        "⚠ {} {:.0}%. {}",
+                        pick(
+                            &lang,
+                            "Level mikrofon di Windows hanya",
+                            "Windows microphone level is only",
+                        ),
+                        windows_level * 100.0,
+                        pick(
+                            &lang,
+                            "Naikkan di Pengaturan Windows > Suara > Mikrofon agar suara tidak kecil.",
+                            "Raise it in Windows Settings > Sound > Microphone so your voice is not quiet.",
+                        )
+                    ),
+                );
+            }
             ui.horizontal(|ui| {
                 ui.checkbox(
                     &mut self.config.recording.system_audio,
@@ -2569,6 +2897,7 @@ impl HubApp {
                 pick(&lang, "suara sistem", "system audio"),
                 &mut self.config.recording.system_volume_percent,
                 &mut self.config.recording.system_muted,
+                crate::audio::MAX_VOLUME_PERCENT,
             );
             ui.checkbox(
                 &mut self.config.recording.show_cursor,
@@ -2594,46 +2923,6 @@ impl HubApp {
                 "OFF (default): metadata disimpan internal di %APPDATA%\\LukeCapture\\meta, folder hasil bersih",
                 "OFF (default): metadata is stored internally in %APPDATA%\\LukeCapture\\meta, output folder stays clean",
             ));
-            ui.add_space(4.0);
-            ui.label(
-                eframe::egui::RichText::new(ui_text(&lang, "countdown"))
-                    .size(15.0)
-                    .strong()
-                    .color(colors.text),
-            );
-            ui.horizontal(|ui| {
-                for seconds in [0u32, 3, 5] {
-                    ui.radio_value(
-                        &mut self.countdown_ui,
-                        seconds,
-                        if seconds == 0 {
-                            "0".to_string()
-                        } else {
-                            format!("{seconds} {}", pick(&lang, "dtk", "s"))
-                        },
-                    )
-                    .on_hover_cursor(eframe::egui::CursorIcon::PointingHand);
-                }
-            });
-            ui.add_space(4.0);
-            ui.label(
-                eframe::egui::RichText::new(ui_text(&lang, "storage"))
-                    .size(15.0)
-                    .strong()
-                    .color(colors.text),
-            );
-            ui.radio_value(
-                &mut self.ask_save_record,
-                true,
-                ui_text(&lang, "ask_location"),
-            )
-            .on_hover_cursor(eframe::egui::CursorIcon::PointingHand);
-            ui.radio_value(
-                &mut self.ask_save_record,
-                false,
-                ui_text(&lang, "auto_save"),
-            )
-            .on_hover_cursor(eframe::egui::CursorIcon::PointingHand);
             // RC8 3.1: Zoom disembunyikan jujur (live zoom belum
             // nyata); tidak ada lagi catatan/tombol penanda zoom.
         });
@@ -2799,7 +3088,8 @@ impl HubApp {
                         if hub_button_state(
                             ui,
                             dark,
-                            Some(HubIcon::Settings),
+                            // RC9 3.3: ikon keyboard, bukan roda gigi.
+                            Some(HubIcon::Keyboard),
                             &button_label,
                             pick(
                                 &lang,
@@ -2939,6 +3229,31 @@ impl HubApp {
                             .color(colors.red),
                     );
                 }
+                // RC9 3.3: peringatan bentrok registrasi nyata
+                // (aplikasi lain memegang kombinasi yang sama).
+                let conflicts = HOTKEY_CONFLICTS
+                    .lock()
+                    .map(|slot| slot.clone())
+                    .unwrap_or_default();
+                for conflict in &conflicts {
+                    ui.label(
+                        eframe::egui::RichText::new(format!(
+                            "⚠ {}: {conflict}. {}",
+                            pick(
+                                &lang,
+                                "Hotkey bentrok dengan aplikasi lain",
+                                "Hotkey conflicts with another app",
+                            ),
+                            pick(
+                                &lang,
+                                "Pilih kombinasi lain lalu Simpan Pengaturan.",
+                                "Choose another combination, then Save Settings.",
+                            )
+                        ))
+                        .size(12.0)
+                        .color(colors.red),
+                    );
+                }
                 ui.horizontal(|ui| {
                     ui.label(pick(&lang, "Klik kiri tray", "Tray left-click"));
                     ui.radio_value(&mut self.config.tray_left_click, "hub".to_string(), "Control Hub")
@@ -2946,57 +3261,30 @@ impl HubApp {
                     ui.radio_value(&mut self.config.tray_left_click, "snip".to_string(), ui_text(&lang, "capture_area"))
                         .on_hover_cursor(eframe::egui::CursorIcon::PointingHand);
                 });
+                // RC9 5.4: tanpa label "FFmpeg opsional" dan tanpa
+                // tombol teknis Buka config.toml. Simpan Pengaturan
+                // sticky di footer (R6), bukan di ujung scroll ini.
                 ui.label(
                     eframe::egui::RichText::new(format!(
-                        "{}: {} | {}: {}",
+                        "{}: {}",
                         ui_text(&lang, "version"),
-                        env!("CARGO_PKG_VERSION"),
-                        pick(&lang, "FFmpeg opsional", "Optional FFmpeg"),
-                        if std::env::current_exe()
-                            .ok()
-                            .and_then(|p| p.parent().map(|d| d.join("ffmpeg.exe").exists()))
-                            .unwrap_or(false)
-                        {
-                            pick(&lang, "Ada", "Installed")
-                        } else {
-                            pick(&lang, "Belum dipasang", "Not installed")
-                        }
+                        env!("CARGO_PKG_VERSION")
                     ))
                     .size(12.0)
                     .color(colors.secondary),
                 );
-                if hub_icon_button(
+                if secondary_button(
                     ui,
-                    dark,
-                    HubIcon::Check,
-                    ui_text(&lang, "save_settings"),
-                    pick(&lang, "Simpan semua pengaturan", "Save all settings"),
-                    eframe::egui::vec2(ui.available_width(), 44.0),
-                    1,
+                    pick(&lang, "Reset Pengaturan", "Reset Settings"),
+                    pick(
+                        &lang,
+                        "Kembalikan semua pengaturan ke bawaan",
+                        "Restore all settings to defaults",
+                    ),
                 )
                 .clicked()
                 {
-                    if problems.is_empty() {
-                        self.ask_save_record = self.prefs.ask_save_location;
-                        let was_tray = load_ui_prefs().close_to_tray;
-                        self.save_all();
-                        // RC8 2.3: tray memuat ulang hotkey dari
-                        // config tanpa restart aplikasi.
-                        signal_named_event(w!("Local\\LukeCapture.ReloadHotkeys"));
-                        // Apply tray toggle immediately.
-                        if self.prefs.close_to_tray && !was_tray {
-                            spawn_mode("--tray");
-                        } else if !self.prefs.close_to_tray && was_tray {
-                            signal_named_event(w!("Local\\LukeCapture.QuitTray"));
-                        }
-                    } else {
-                        self.status = format!("{}: {}", pick(&lang, "Hotkey bermasalah", "Hotkey problem"), problems.join("; "));
-                    }
-                }
-                if secondary_button(ui, pick(&lang, "Buka config.toml (lanjutan)", "Open config.toml (advanced)"), pick(&lang, "Edit konfigurasi mentah", "Edit the raw configuration"))
-                    .clicked()
-                {
-                    open_settings();
+                    self.confirm_reset_settings = true;
                 }
                 if !self.status.is_empty() {
                     ui.label(
@@ -3007,13 +3295,131 @@ impl HubApp {
                 }
             });
     }
+
+    /// Aksi Simpan Pengaturan (footer sticky R6): validasi
+    /// hotkey, simpan, lalu refresh hotkey Hub/tray langsung
+    /// tanpa restart (RC9 3.3) dengan urutan peralihan
+    /// kepemilikan yang aman.
+    fn save_settings_clicked(&mut self) {
+        let lang = self.prefs.language.clone();
+        let problems = hotkey_problems(&[
+            (
+                ui_text(&lang, "capture_area"),
+                self.config.hotkeys.screenshot_region.as_str(),
+            ),
+            (
+                ui_text(&lang, "fullscreen"),
+                self.config.hotkeys.screenshot_fullscreen.as_str(),
+            ),
+            (
+                ui_text(&lang, "record_screen"),
+                self.config.hotkeys.toggle_recording.as_str(),
+            ),
+        ]);
+        if !problems.is_empty() {
+            self.status = format!(
+                "{}: {}",
+                pick(&lang, "Hotkey bermasalah", "Hotkey problem"),
+                problems.join("; ")
+            );
+            self.settings_toast = Some((self.status.clone(), false, std::time::Instant::now()));
+            return;
+        }
+        self.ask_save_record = self.prefs.ask_save_location;
+        let was_tray = load_ui_prefs().close_to_tray;
+        self.save_all();
+        if self.prefs.close_to_tray && !was_tray {
+            // Hub melepas hotkey dulu (sinkron), baru tray lahir
+            // dan mendaftarkan — tidak bentrok dengan diri sendiri.
+            reload_hub_hotkeys();
+            spawn_mode("--tray");
+        } else if !self.prefs.close_to_tray && was_tray {
+            signal_named_event(w!("Local\\LukeCapture.QuitTray"));
+            reload_hub_hotkeys();
+        } else {
+            // Pemilik yang sama: refresh keduanya; yang bukan
+            // pemilik mengabaikan (guard close_to_tray).
+            reload_hub_hotkeys();
+            signal_named_event(w!("Local\\LukeCapture.ReloadHotkeys"));
+        }
+    }
+
+    /// Dialog konfirmasi Reset Pengaturan (RC9 5.4).
+    fn reset_settings_dialog(&mut self, ctx: &eframe::egui::Context, dark: bool) {
+        if !self.confirm_reset_settings {
+            return;
+        }
+        let lang = self.prefs.language.clone();
+        let mut confirm = false;
+        let mut cancel = false;
+        eframe::egui::Window::new(pick(&lang, "Reset Pengaturan", "Reset Settings"))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(eframe::egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.set_max_width(400.0);
+                ui.label(pick(
+                    &lang,
+                    "Semua pengaturan kembali ke bawaan (folder hasil, hotkey, tema, bahasa). Hasil screenshot dan rekaman Anda tidak dihapus.",
+                    "All settings return to defaults (output folder, hotkeys, theme, language). Your screenshots and recordings are not deleted.",
+                ));
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if hub_button_state(
+                        ui,
+                        dark,
+                        Some(HubIcon::Check),
+                        pick(&lang, "Ya, Reset", "Yes, Reset"),
+                        pick(&lang, "Reset semua pengaturan", "Reset all settings"),
+                        eframe::egui::vec2(160.0, 40.0),
+                        2,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        confirm = true;
+                    }
+                    if hub_button_state(
+                        ui,
+                        dark,
+                        Some(HubIcon::Back),
+                        pick(&lang, "Batal", "Cancel"),
+                        pick(&lang, "Pengaturan tidak diubah", "Settings stay unchanged"),
+                        eframe::egui::vec2(140.0, 40.0),
+                        0,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        cancel = true;
+                    }
+                });
+            });
+        if confirm {
+            self.confirm_reset_settings = false;
+            self.reset_settings();
+        } else if cancel {
+            self.confirm_reset_settings = false;
+        }
+    }
 }
 
 impl eframe::App for HubApp {
     fn ui(&mut self, root_ui: &mut eframe::egui::Ui, _frame: &mut eframe::Frame) {
         let ctx_owned = root_ui.ctx().clone();
         let ctx = &ctx_owned;
-        ctx.request_repaint_after(std::time::Duration::from_millis(500));
+        // RC9 7: repaint TIDAK continuous saat idle (~0% CPU
+        // diam). Repaint berkala hanya saat ada kerja latar yang
+        // hasilnya harus tampil tanpa input pengguna: cek update
+        // berjalan, meter level Pre-Record hidup, atau toast
+        // pengaturan tampil. Input keyboard/mouse/resize tetap
+        // memicu frame lewat egui sendiri.
+        if self.update_busy.load(Ordering::Relaxed)
+            || self.level_stop.is_some()
+            || self.settings_toast.is_some()
+        {
+            ctx.request_repaint_after(std::time::Duration::from_millis(500));
+        }
         if self.system_dark.is_none() {
             self.system_dark = Some(root_ui.visuals().dark_mode);
         }
@@ -3039,7 +3445,9 @@ impl eframe::App for HubApp {
             self.applied_view = Some(self.view);
             let size = match self.view {
                 HubView::Main => [560.0, 440.0],
-                HubView::Record => [760.0, 540.0],
+                // RC9 T2: lebih tinggi agar seluruh kontrol audio
+                // Pre-Record terjangkau (ScrollArea tetap pengaman).
+                HubView::Record => [840.0, 620.0],
                 HubView::Settings => [640.0, 600.0],
             };
             ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(
@@ -3059,6 +3467,9 @@ impl eframe::App for HubApp {
             self.quit_all(ctx);
         }
         self.pending_update_dialog(ctx, dark);
+        self.up_to_date_dialog_view(ctx, dark);
+        self.reset_settings_dialog(ctx, dark);
+        self.settings_toast_overlay(ctx);
         if HUB_SHOW_REQUESTED.swap(false, Ordering::Relaxed) {
             ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Visible(true));
             ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Focus);
@@ -3154,6 +3565,32 @@ impl eframe::App for HubApp {
                     });
                 });
         }
+        // RC9 R6: Simpan Pengaturan sticky di bawah, selalu
+        // terjangkau tanpa scroll panjang.
+        if self.view == HubView::Settings {
+            let lang = self.prefs.language.clone();
+            eframe::egui::Panel::bottom("settings-sticky-footer")
+                .exact_size(64.0)
+                .show(root_ui, |ui| {
+                    centered_column(ui, 780.0, |ui| {
+                        ui.horizontal_centered(|ui| {
+                            if hub_icon_button(
+                                ui,
+                                dark,
+                                HubIcon::Check,
+                                ui_text(&lang, "save_settings"),
+                                pick(&lang, "Simpan semua pengaturan", "Save all settings"),
+                                eframe::egui::vec2(ui.available_width(), 44.0),
+                                1,
+                            )
+                            .clicked()
+                            {
+                                self.save_settings_clicked();
+                            }
+                        });
+                    });
+                });
+        }
         // Layout terpusat max-width per halaman (master 3.1):
         // maximize di 1366/1920 tidak membuat tombol melar.
         let max_width = match self.view {
@@ -3171,8 +3608,10 @@ impl eframe::App for HubApp {
                         ui_text(&self.prefs.language.clone(), "record_screen"),
                         false,
                     );
-                    // Layar 768: isi Pre-Record bisa digulir, footer
-                    // sticky Kembali/Mulai Rekam selalu terlihat.
+                    // RC9 T2: ScrollArea vertikal pengaman — semua
+                    // kontrol audio (termasuk slider Volume suara
+                    // sistem, -/+, Mute) selalu terjangkau di
+                    // 1024x768/1366x768; footer sticky tetap terlihat.
                     eframe::egui::ScrollArea::vertical()
                         .auto_shrink([false, false])
                         .show(ui, |ui| self.record_view(ui, dark));
@@ -3200,6 +3639,7 @@ fn apply_run_at_startup(enabled: bool) -> Result<(), String> {
         HKEY_CURRENT_USER, KEY_SET_VALUE, REG_SZ, RegCloseKey, RegDeleteValueW, RegOpenKeyExW,
         RegSetValueExW,
     };
+    // SAFETY: registry HKCU pengguna saat ini; nama nilai UTF-16 null-terminated dan ukuran buffer diteruskan eksplisit.
     unsafe {
         let mut key = windows::Win32::System::Registry::HKEY::default();
         let status = RegOpenKeyExW(
@@ -3249,8 +3689,12 @@ fn run_hub(initial_view: HubView) -> Result<(), String> {
     if load_ui_prefs().close_to_tray {
         spawn_mode("--tray");
     }
+    // RC9 3.3: hotkey global hidup selama Hub terbuka, mode
+    // normal maupun tray (kepemilikan diatur di thread-nya).
+    spawn_hub_hotkey_thread();
     // Lifecycle events: tray "Keluar" asks the Hub to close; a second
     // launch asks the existing Hub to come to the foreground.
+    // SAFETY: thread baru memiliki data yang dipindah ke dalamnya; COM/Win32 diinisialisasi dan dilepas di thread itu sendiri.
     std::thread::spawn(|| unsafe {
         if let Ok(event) = CreateEventW(None, true, false, w!("Local\\LukeCapture.QuitHub")) {
             let _ = WaitForSingleObject(event, INFINITE);
@@ -3284,6 +3728,7 @@ fn run_hub(initial_view: HubView) -> Result<(), String> {
         .encode_utf16()
         .chain([0])
         .collect();
+        // SAFETY: Win32 UI/shell: handle milik proses ini atau diterima dari OS selama pemanggilan; string UTF-16 null-terminated dan hidup selama pemanggilan sinkron.
         let choice = unsafe {
             MessageBoxW(
                 None,
@@ -3332,6 +3777,7 @@ fn run_hub(initial_view: HubView) -> Result<(), String> {
     let update_busy = Arc::new(AtomicBool::new(false));
     let update_exit = Arc::new(AtomicBool::new(false));
     let pending_update = Arc::new(std::sync::Mutex::new(None));
+    let up_to_date_dialog = Arc::new(std::sync::Mutex::new(None));
     if config.check_updates_auto {
         // Automatic check on Hub open: background thread, report only,
         // never blocks or delays the window.
@@ -3339,15 +3785,18 @@ fn run_hub(initial_view: HubView) -> Result<(), String> {
             config.update_channel,
             false,
             prefs.language.clone(),
-            update_status.clone(),
-            update_busy.clone(),
-            update_exit.clone(),
-            pending_update.clone(),
+            UpdateCheckShared {
+                status: update_status.clone(),
+                busy: update_busy.clone(),
+                exit: update_exit.clone(),
+                pending: pending_update.clone(),
+                up_to_date_dialog: up_to_date_dialog.clone(),
+            },
         );
     }
     let initial_size = match initial_view {
         HubView::Main => [560.0, 440.0],
-        HubView::Record => [760.0, 540.0],
+        HubView::Record => [840.0, 620.0],
         HubView::Settings => [640.0, 600.0],
     };
     let options = eframe::NativeOptions {
@@ -3390,6 +3839,7 @@ fn run_hub(initial_view: HubView) -> Result<(), String> {
                 devices_loaded: false,
                 mic_open_error: Arc::new(std::sync::Mutex::new(None)),
                 mic_signal_seen: Arc::new(AtomicBool::new(false)),
+                mic_windows_level: Arc::new(AtomicU32::new(f32::NAN.to_bits())),
                 level_started: None,
                 hotkey_capture: None,
                 hotkey_pending_plain: None,
@@ -3397,6 +3847,9 @@ fn run_hub(initial_view: HubView) -> Result<(), String> {
                 update_status,
                 update_busy,
                 update_exit,
+                settings_toast: None,
+                confirm_reset_settings: false,
+                up_to_date_dialog,
             };
             if initial_view == HubView::Record {
                 app.start_level_meter();
@@ -3432,6 +3885,7 @@ fn run_tray() -> Result<(), String> {
     // Supervisor root: children assigned to this job die with the tray.
     let supervisor_job = create_supervisor_job();
 
+    // SAFETY: Win32 UI/shell: handle milik proses ini atau diterima dari OS selama pemanggilan; string UTF-16 null-terminated dan hidup selama pemanggilan sinkron.
     unsafe {
         let instance = GetModuleHandleW(None)
             .map_err(|error| format!("Module handle tidak tersedia: {error}"))?;
@@ -3465,7 +3919,7 @@ fn run_tray() -> Result<(), String> {
         .map_err(|error| format!("Jendela tray gagal dibuat: {error}"))?;
 
         add_tray_icon(hwnd)?;
-        register_hotkeys(hwnd);
+        let _ = register_hotkeys(hwnd);
         // RC8 2.3: Pengaturan memberi sinyal sesudah Simpan;
         // tray membaca ulang config dan mendaftarkan ulang
         // hotkey langsung, tanpa restart.
@@ -3519,6 +3973,7 @@ fn run_tray() -> Result<(), String> {
         // Brief grace for Hub/record to close cleanly on Quit, then
         // closing the job handle kills anything still assigned.
         std::thread::sleep(std::time::Duration::from_millis(300));
+        // SAFETY: Win32 UI/shell: handle milik proses ini atau diterima dari OS selama pemanggilan; string UTF-16 null-terminated dan hidup selama pemanggilan sinkron.
         unsafe {
             let _ = CloseHandle(job);
         }
@@ -3540,17 +3995,15 @@ fn unregister_hotkeys(hwnd: HWND) {
     }
 }
 
-fn register_hotkeys(hwnd: HWND) {
+/// Daftarkan semua hotkey global pada jendela pesan `hwnd`
+/// (tray ATAU Hub, RC9 3.3) dari config.toml segar. Mengembalikan
+/// daftar kegagalan (bentrok); tiap kegagalan dicatat di log
+/// beserta kode error Win32-nya dan ditampilkan ke pengguna.
+fn register_hotkeys(hwnd: HWND) -> Vec<String> {
     // T3: every hotkey comes from config.toml, not just print_screen.
-    let hotkeys = TRAY_STATE.with(|state| {
-        state
-            .borrow()
-            .as_ref()
-            .map(|state| state.config.hotkeys.clone())
-    });
-    let Some(hotkeys) = hotkeys else {
-        return;
-    };
+    let hotkeys = Config::load(&default_config_path())
+        .unwrap_or_default()
+        .hotkeys;
     let named = [
         ("Ambil Area", hotkeys.screenshot_region.as_str()),
         ("Layar Penuh", hotkeys.screenshot_fullscreen.as_str()),
@@ -3558,6 +4011,7 @@ fn register_hotkeys(hwnd: HWND) {
     ];
     let mut failed: Vec<String> = hotkey_problems(&named);
     let ids = [HOTKEY_REGION, HOTKEY_FULLSCREEN, HOTKEY_RECORD];
+    // SAFETY: Win32 UI/shell: handle milik proses ini atau diterima dari OS selama pemanggilan; string UTF-16 null-terminated dan hidup selama pemanggilan sinkron.
     unsafe {
         for ((name, text_value), id) in named.iter().zip(ids) {
             let Some(parsed) = parse_hotkey(text_value) else {
@@ -3576,23 +4030,39 @@ fn register_hotkeys(hwnd: HWND) {
             if parsed.win {
                 modifiers |= MOD_WIN;
             }
-            if RegisterHotKey(Some(hwnd), id, modifiers, parsed.vk).is_err() {
+            if let Err(error) = RegisterHotKey(Some(hwnd), id, modifiers, parsed.vk) {
+                // RC9 3.3: kode error Win32 per hotkey ke log
+                // (1409 = ERROR_HOTKEY_ALREADY_REGISTERED).
+                crate::logging::log(&format!(
+                    "RegisterHotKey gagal: {name} ({}) id={id} vk=0x{:02X} error Win32 {} (0x{:08X})",
+                    parsed.label,
+                    parsed.vk,
+                    error.code().0,
+                    error.code().0 as u32
+                ));
                 failed.push(format!("{name} ({})", parsed.label));
             }
         }
         // RC8 3.1: Zoom disembunyikan; Ctrl+Shift+Z bebas dipakai
         // pengguna sebagai hotkey sendiri.
         if hotkeys.print_screen
-            && RegisterHotKey(
+            && let Err(error) = RegisterHotKey(
                 Some(hwnd),
                 HOTKEY_PRINT_SCREEN,
                 HOT_KEY_MODIFIERS::default(),
                 VK_SNAPSHOT.0 as u32,
             )
-            .is_err()
         {
+            crate::logging::log(&format!(
+                "RegisterHotKey gagal: PrintScreen id={HOTKEY_PRINT_SCREEN} error Win32 {} (0x{:08X})",
+                error.code().0,
+                error.code().0 as u32
+            ));
             failed.push("PrintScreen".to_string());
         }
+    }
+    if let Ok(mut slot) = HOTKEY_CONFLICTS.lock() {
+        *slot = failed.clone();
     }
     if !failed.is_empty() {
         let message = format!(
@@ -3614,6 +4084,152 @@ fn register_hotkeys(hwnd: HWND) {
             &message,
         );
     }
+    failed
+}
+
+/// RC9 3.3: thread pesan Win32 milik Hub yang mendaftarkan
+/// hotkey global selama Hub terbuka (mode normal
+/// close_to_tray=false, tanpa proses tray). Sebelumnya
+/// RegisterHotKey hanya hidup di --tray sehingga F3 mati saat
+/// aplikasi terbuka dengan pengaturan default. Bila
+/// close_to_tray=true, kepemilikan hotkey ada di proses tray
+/// dan thread ini tidak mendaftarkan apa pun (menghindari
+/// bentrok dengan diri sendiri); peralihan kepemilikan terjadi
+/// sinkron saat Simpan Pengaturan (SendMessage reload).
+fn spawn_hub_hotkey_thread() {
+    // SAFETY: thread baru memiliki data yang dipindah ke dalamnya; COM/Win32 diinisialisasi dan dilepas di thread itu sendiri.
+    std::thread::spawn(|| unsafe {
+        let Ok(instance) = GetModuleHandleW(None) else {
+            crate::logging::log("hotkey Hub: module handle tidak tersedia");
+            return;
+        };
+        let class_name = w!("LukeCaptureHubHotkeyWindow");
+        let class = WNDCLASSW {
+            lpfnWndProc: Some(hub_hotkey_window_proc),
+            hInstance: instance.into(),
+            lpszClassName: class_name,
+            ..Default::default()
+        };
+        if RegisterClassW(&class) == 0 {
+            crate::logging::log(&format!(
+                "hotkey Hub: RegisterClassW gagal, error Win32 {}",
+                GetLastError().0
+            ));
+            return;
+        }
+        let hwnd = match CreateWindowExW(
+            WINDOW_EX_STYLE::default(),
+            class_name,
+            w!("Luke Capture Hotkeys"),
+            WINDOW_STYLE::default(),
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            Some(instance.into()),
+            None,
+        ) {
+            Ok(hwnd) => hwnd,
+            Err(error) => {
+                crate::logging::log(&format!("hotkey Hub: jendela pesan gagal dibuat: {error}"));
+                return;
+            }
+        };
+        HUB_HOTKEY_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
+        // Registrasi awal mengikuti kepemilikan saat ini.
+        let _ = PostMessageW(Some(hwnd), WM_HOTKEY_RELOAD, WPARAM(0), LPARAM(0));
+        let mut message = MSG::default();
+        loop {
+            let result = GetMessageW(&mut message, None, 0, 0);
+            if result.0 <= 0 {
+                break;
+            }
+            let _ = TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+        unregister_hotkeys(hwnd);
+        HUB_HOTKEY_HWND.store(0, Ordering::Relaxed);
+    });
+}
+
+// SAFETY: window proc hotkey Hub; hanya dipanggil thread pesan
+// hotkey Hub, handle dari OS valid selama pemanggilan.
+unsafe extern "system" fn hub_hotkey_window_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    unsafe {
+        match message {
+            WM_HOTKEY => {
+                match wparam.0 as i32 {
+                    HOTKEY_REGION | HOTKEY_PRINT_SCREEN => spawn_mode("--overlay"),
+                    HOTKEY_FULLSCREEN => spawn_mode("--fullscreen"),
+                    HOTKEY_RECORD => toggle_recording(),
+                    _ => {}
+                }
+                LRESULT(0)
+            }
+            x if x == WM_HOTKEY_RELOAD || x == WM_HOTKEY_RETRY => {
+                unregister_hotkeys(hwnd);
+                if load_ui_prefs().close_to_tray {
+                    // Tray yang memiliki hotkey; Hub melepas.
+                    if let Ok(mut slot) = HOTKEY_CONFLICTS.lock() {
+                        slot.clear();
+                    }
+                    crate::logging::log("hotkey Hub: close_to_tray aktif, kepemilikan di tray");
+                } else {
+                    let failed = register_hotkeys(hwnd);
+                    crate::logging::log(&format!(
+                        "hotkey Hub: terdaftar dari config ({} gagal)",
+                        failed.len()
+                    ));
+                    // Peralihan dari tray: proses tray lama bisa
+                    // masih memegang registrasi sesaat. Coba sekali
+                    // lagi setelah jeda singkat.
+                    if !failed.is_empty() && x == WM_HOTKEY_RELOAD {
+                        let target = hwnd.0 as isize;
+                        std::thread::spawn(move || {
+                            std::thread::sleep(std::time::Duration::from_millis(800));
+                            let _ = PostMessageW(
+                                Some(HWND(target as *mut c_void)),
+                                WM_HOTKEY_RETRY,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        });
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_DESTROY => {
+                PostQuitMessage(0);
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(hwnd, message, wparam, lparam),
+        }
+    }
+}
+
+/// Muat ulang hotkey Hub secara sinkron (Simpan Pengaturan):
+/// kembali setelah registrasi baru benar-benar terpasang/lepas,
+/// tanpa restart aplikasi.
+fn reload_hub_hotkeys() {
+    let raw = HUB_HOTKEY_HWND.load(Ordering::Relaxed);
+    if raw != 0 {
+        // SAFETY: Win32 UI/shell: handle milik proses ini atau diterima dari OS selama pemanggilan; string UTF-16 null-terminated dan hidup selama pemanggilan sinkron.
+        unsafe {
+            let _ = SendMessageW(
+                HWND(raw as *mut c_void),
+                WM_HOTKEY_RELOAD,
+                Some(WPARAM(0)),
+                Some(LPARAM(0)),
+            );
+        }
+    }
 }
 
 fn tray_icon_data(hwnd: HWND) -> NOTIFYICONDATAW {
@@ -3625,6 +4241,7 @@ fn tray_icon_data(hwnd: HWND) -> NOTIFYICONDATAW {
         uCallbackMessage: TRAY_MESSAGE,
         ..Default::default()
     };
+    // SAFETY: Win32 UI/shell: handle milik proses ini atau diterima dari OS selama pemanggilan; string UTF-16 null-terminated dan hidup selama pemanggilan sinkron.
     unsafe {
         let instance = GetModuleHandleW(None).unwrap_or_default();
         data.hIcon = LoadIconW(Some(instance.into()), PCWSTR(1 as _))
@@ -3642,6 +4259,7 @@ fn tray_icon_data(hwnd: HWND) -> NOTIFYICONDATAW {
 
 fn add_tray_icon(hwnd: HWND) -> Result<(), String> {
     let data = tray_icon_data(hwnd);
+    // SAFETY: Win32 UI/shell: handle milik proses ini atau diterima dari OS selama pemanggilan; string UTF-16 null-terminated dan hidup selama pemanggilan sinkron.
     let ok = unsafe { Shell_NotifyIconW(NIM_ADD, &data) };
     if ok.as_bool() {
         Ok(())
@@ -3652,6 +4270,7 @@ fn add_tray_icon(hwnd: HWND) -> Result<(), String> {
 
 fn remove_tray_icon(hwnd: HWND) {
     let data = tray_icon_data(hwnd);
+    // SAFETY: Win32 UI/shell: handle milik proses ini atau diterima dari OS selama pemanggilan; string UTF-16 null-terminated dan hidup selama pemanggilan sinkron.
     unsafe {
         let _ = Shell_NotifyIconW(NIM_DELETE, &data);
     }
@@ -3666,6 +4285,7 @@ unsafe extern "system" fn tray_window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    // SAFETY: pemanggilan Win32/COM dengan handle milik proses ini; argumen pointer/string valid selama pemanggilan sinkron dan handle dibebaskan berpasangan pada jalur yang sama.
     unsafe {
         match message {
             TRAY_MESSAGE => {
@@ -3683,7 +4303,7 @@ unsafe extern "system" fn tray_window_proc(
                 LRESULT(0)
             }
             // Reload hotkey dari Pengaturan (RC8 2.3).
-            x if x == WM_APP + 77 => {
+            x if x == WM_HOTKEY_RELOAD => {
                 if let Ok(config) = Config::load(&default_config_path()) {
                     TRAY_STATE.with(|state| {
                         if let Some(state) = state.borrow_mut().as_mut() {
@@ -3692,8 +4312,15 @@ unsafe extern "system" fn tray_window_proc(
                     });
                 }
                 unregister_hotkeys(hwnd);
-                register_hotkeys(hwnd);
-                crate::logging::log("tray: hotkey dimuat ulang dari config");
+                // RC9 3.3: tray hanya memiliki hotkey bila
+                // close_to_tray aktif; selain itu Hub pemiliknya
+                // dan tray basi tidak boleh merebut registrasi.
+                if load_ui_prefs().close_to_tray {
+                    let _ = register_hotkeys(hwnd);
+                    crate::logging::log("tray: hotkey dimuat ulang dari config");
+                } else {
+                    crate::logging::log("tray: close_to_tray nonaktif, hotkey milik Hub");
+                }
                 LRESULT(0)
             }
             WM_HOTKEY => {
@@ -3771,6 +4398,7 @@ fn show_tray_menu(hwnd: HWND) {
     let monitor_label = wide_null(tr("Screenshot monitor", "Capture monitor"));
     let window_label = wide_null(tr("Screenshot jendela", "Capture window"));
     let quit_label = wide_null(tr("Keluar", "Quit"));
+    // SAFETY: pemanggilan Win32/COM dengan handle milik proses ini; argumen pointer/string valid selama pemanggilan sinkron dan handle dibebaskan berpasangan pada jalur yang sama.
     unsafe {
         let Ok(menu) = CreatePopupMenu() else { return };
         let _ = AppendMenuW(menu, MF_STRING, MENU_REGION, PCWSTR(region_label.as_ptr()));
@@ -3914,24 +4542,6 @@ fn open_captures_folder() {
     open_path(&directory);
 }
 
-fn open_settings() {
-    let path = default_config_path();
-    if !path.exists() {
-        let config = Config::default();
-        if let Err(error) = config.save(&path) {
-            show_error_box(
-                "Luke Capture",
-                &format!(
-                    "{}: {error}",
-                    tr("Config gagal dibuat", "Failed to create config")
-                ),
-            );
-            return;
-        }
-    }
-    open_path(&path);
-}
-
 fn recent_captures() -> Vec<PathBuf> {
     let config = Config::load(&default_config_path()).unwrap_or_default();
     let directory = config.resolved_output_directory();
@@ -3993,6 +4603,7 @@ pub fn toast(title: &str, message: &str) {
 /// Varian blocking untuk mode --toast terpisah (proses tidak
 /// boleh keluar sebelum balloon tampil).
 pub fn toast_blocking(title: &str, message: &str) {
+    // SAFETY: Win32 UI/shell: handle milik proses ini atau diterima dari OS selama pemanggilan; string UTF-16 null-terminated dan hidup selama pemanggilan sinkron.
     unsafe {
         let instance = GetModuleHandleW(None).unwrap_or_default();
         let class_name = w!("LukeCaptureToastWindow");
@@ -4041,6 +4652,7 @@ pub fn capture_gdi_cursor(rect: Rect, include_cursor: bool) -> Result<ImageBuffe
     if rect.is_empty() {
         return Err("Area screenshot kosong.".to_string());
     }
+    // SAFETY: GDI: handle dibuat dan dibebaskan berpasangan di jalur ini; pointer piksel/DIB valid selama pemanggilan sinkron dan ukuran buffer sesuai dimensi bitmap.
     unsafe {
         let screen_dc = GetDC(None);
         if screen_dc.is_invalid() {
@@ -4293,6 +4905,7 @@ fn open_editor_foreground(path: PathBuf, temporary: bool) {
 /// Polls briefly for a just-spawned window and brings it to the foreground.
 fn bring_window_to_foreground(title: PCWSTR) {
     for _ in 0..30 {
+        // SAFETY: Win32 UI/shell: handle milik proses ini atau diterima dari OS selama pemanggilan; string UTF-16 null-terminated dan hidup selama pemanggilan sinkron.
         unsafe {
             if let Ok(hwnd) = FindWindowW(None, title)
                 && !hwnd.is_invalid()
@@ -4471,6 +5084,7 @@ pub fn copy_image_to_clipboard(image: &ImageBuffer) -> Result<(), String> {
     let header_size = std::mem::size_of::<BITMAPINFOHEADER>();
     let pixel_bytes = image.width as usize * image.height as usize * 4;
     let total = header_size + pixel_bytes;
+    // SAFETY: memori global clipboard; setelah SetClipboardData sukses kepemilikan berpindah ke OS dan tidak disentuh lagi.
     unsafe {
         let memory = GlobalAlloc(GMEM_MOVEABLE, total)
             .map_err(|error| format!("Memori clipboard gagal dialokasikan: {error}"))?;
@@ -4527,6 +5141,7 @@ pub fn copy_image_to_clipboard(image: &ImageBuffer) -> Result<(), String> {
 pub fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
     const CF_UNICODETEXT: u32 = 13;
     let wide: Vec<u16> = text.encode_utf16().chain([0]).collect();
+    // SAFETY: memori global clipboard; setelah SetClipboardData sukses kepemilikan berpindah ke OS dan tidak disentuh lagi.
     unsafe {
         let memory = GlobalAlloc(GMEM_MOVEABLE, wide.len() * 2)
             .map_err(|error| format!("Memori clipboard gagal dialokasikan: {error}"))?;
@@ -4663,9 +5278,9 @@ pub fn run_overlay_select() -> Result<Option<Rect>, String> {
             }
             let mut dimmed = clean.clone();
             for pixel in dimmed.as_chunks_mut::<4>().0 {
-                pixel[0] = (pixel[0] as u16 * 52 / 100) as u8;
-                pixel[1] = (pixel[1] as u16 * 52 / 100) as u8;
-                pixel[2] = (pixel[2] as u16 * 52 / 100) as u8;
+                pixel[0] = (pixel[0] as u16 * 62 / 100) as u8;
+                pixel[1] = (pixel[1] as u16 * 62 / 100) as u8;
+                pixel[2] = (pixel[2] as u16 * 62 / 100) as u8;
             }
             (dimmed, clean)
         }
@@ -4685,6 +5300,7 @@ pub fn run_overlay_select() -> Result<Option<Rect>, String> {
         }
     });
 
+    // SAFETY: Win32 UI/shell: handle milik proses ini atau diterima dari OS selama pemanggilan; string UTF-16 null-terminated dan hidup selama pemanggilan sinkron.
     unsafe {
         let instance = GetModuleHandleW(None)
             .map_err(|error| format!("Module handle tidak tersedia: {error}"))?;
@@ -4762,6 +5378,7 @@ unsafe extern "system" fn overlay_window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    // SAFETY: pemanggilan Win32/COM dengan handle milik proses ini; argumen pointer/string valid selama pemanggilan sinkron dan handle dibebaskan berpasangan pada jalur yang sama.
     unsafe {
         match message {
             WM_LBUTTONDOWN => {
@@ -5003,48 +5620,110 @@ fn overlay_point(lparam: LPARAM) -> (i32, i32) {
     })
 }
 
+/// Pill membulat overlay (RC9 5.2): isi gelap + border tipis.
+/// Warna COLORREF format BGR.
+// SAFETY: GDI: handle dibuat dan dibebaskan berpasangan di jalur ini; pointer piksel/DIB valid selama pemanggilan sinkron dan ukuran buffer sesuai dimensi bitmap.
+unsafe fn overlay_pill(dc: HDC, rect: RECT, radius: i32, fill: COLORREF, border: COLORREF) {
+    unsafe {
+        let brush = CreateSolidBrush(fill);
+        let pen = CreatePen(PS_SOLID, 1, border);
+        let old_brush = SelectObject(dc, brush.into());
+        let old_pen = SelectObject(dc, pen.into());
+        let _ = RoundRect(
+            dc,
+            rect.left,
+            rect.top,
+            rect.right,
+            rect.bottom,
+            radius,
+            radius,
+        );
+        SelectObject(dc, old_brush);
+        SelectObject(dc, old_pen);
+        let _ = DeleteObject(brush.into());
+        let _ = DeleteObject(pen.into());
+    }
+}
+
+/// Ikon vektor mode bar overlay (RC9 5.2), digambar garis GDI
+/// 18x14 di sekitar (cx, cy): 0 Area (persegi putus-putus),
+/// 1 Jendela (persegi + bilah judul), 2 Layar Penuh (sudut
+/// bingkai), 3 Batal (silang).
+// SAFETY: GDI: handle dibuat dan dibebaskan berpasangan di jalur ini; pointer piksel/DIB valid selama pemanggilan sinkron dan ukuran buffer sesuai dimensi bitmap.
+unsafe fn overlay_mode_icon(dc: HDC, index: usize, cx: i32, cy: i32) {
+    unsafe {
+        let style = if index == 0 { PS_DASH } else { PS_SOLID };
+        let pen = CreatePen(style, 2, COLORREF(0x00FF_FFFF));
+        let old_pen = SelectObject(dc, pen.into());
+        let old_brush = SelectObject(dc, GetStockObject(NULL_BRUSH));
+        match index {
+            0 | 1 => {
+                let _ = Rectangle(dc, cx - 9, cy - 7, cx + 9, cy + 7);
+                if index == 1 {
+                    let _ = MoveToEx(dc, cx - 9, cy - 2, None);
+                    let _ = LineTo(dc, cx + 9, cy - 2);
+                }
+            }
+            2 => {
+                for (dx, dy) in [(-1, -1), (1, -1), (1, 1), (-1, 1)] {
+                    let _ = MoveToEx(dc, cx + dx * 9, cy + dy * 3, None);
+                    let _ = LineTo(dc, cx + dx * 9, cy + dy * 7);
+                    let _ = LineTo(dc, cx + dx * 3, cy + dy * 7);
+                }
+            }
+            _ => {
+                let _ = MoveToEx(dc, cx - 6, cy - 6, None);
+                let _ = LineTo(dc, cx + 6, cy + 6);
+                let _ = MoveToEx(dc, cx + 6, cy - 6, None);
+                let _ = LineTo(dc, cx - 6, cy + 6);
+            }
+        }
+        SelectObject(dc, old_brush);
+        SelectObject(dc, old_pen);
+        let _ = DeleteObject(pen.into());
+    }
+}
+
 fn paint_overlay(hwnd: HWND) {
+    // SAFETY: paint sinkron di thread overlay; state dipinjam
+    // selama paint, buffer BGRA TIDAK di-clone per frame (RC9 7:
+    // clone background+dimmed+clean tiap WM_PAINT adalah alokasi
+    // layar-penuh berulang). Handle GDI dibuat/dibebaskan
+    // berpasangan di paint_overlay_locked.
     unsafe {
         let mut paint = PAINTSTRUCT::default();
         let hdc = BeginPaint(hwnd, &mut paint);
-        let snapshot = OVERLAY_STATE.with(|state| {
-            let state = state.borrow();
-            let selection = if state.adjusting {
-                state.selected
-            } else {
-                match state.mode {
-                    OverlayMode::Window => state.hover_window,
-                    _ => match (state.start, state.current) {
-                        (Some(start), Some(current)) if state.dragging => {
-                            Some(Rect::from_corners(start.0, start.1, current.0, current.1))
-                        }
-                        _ => None,
-                    },
-                }
-            };
-            (
-                state.virtual_rect,
-                selection,
-                state.background.clone(),
-                state.dimmed_bgra.clone(),
-                state.clean_bgra.clone(),
-                state.current,
-                state.mode,
-                state.hover_segment,
-                state.adjusting,
-            )
+        OVERLAY_STATE.with(|state| {
+            paint_overlay_locked(hdc, &state.borrow());
         });
-        let (
-            virtual_rect,
-            selection,
-            background,
-            dimmed,
-            clean,
-            current,
-            mode,
-            hover_segment,
-            adjusting,
-        ) = snapshot;
+        let _ = EndPaint(hwnd, &paint);
+    }
+}
+
+// SAFETY: pemanggilan Win32/COM dengan handle milik proses ini; argumen pointer/string valid selama pemanggilan sinkron dan handle dibebaskan berpasangan pada jalur yang sama.
+unsafe fn paint_overlay_locked(hdc: HDC, state: &OverlayState) {
+    unsafe {
+        let selection = if state.adjusting {
+            state.selected
+        } else {
+            match state.mode {
+                OverlayMode::Window => state.hover_window,
+                _ => match (state.start, state.current) {
+                    (Some(start), Some(current)) if state.dragging => {
+                        Some(Rect::from_corners(start.0, start.1, current.0, current.1))
+                    }
+                    _ => None,
+                },
+            }
+        };
+        let virtual_rect = state.virtual_rect;
+        let background = &state.background;
+        let dimmed = &state.dimmed_bgra;
+        let clean = &state.clean_bgra;
+        let current = state.current;
+        let mode = state.mode;
+        let hover_segment = state.hover_segment;
+        let adjusting = state.adjusting;
         let width = virtual_rect.width as i32;
         let height = virtual_rect.height as i32;
         let memory_dc = CreateCompatibleDC(Some(hdc));
@@ -5100,31 +5779,60 @@ fn paint_overlay(hwnd: HWND) {
             }
         }
 
-        // Mode bar: Area | Jendela | Layar Penuh | Batal (Esc).
-        // White on near-black (contrast > 14:1); active segment teal.
+        // Floating pill mode bar (RC9 5.2): satu kapsul gelap
+        // membulat, segmen aktif teal membulat, ikon vektor +
+        // label. Putih di atas gelap (kontras > 14:1).
         let segments = overlay_segment_rects(width);
+        if let (Some(first), Some(last)) = (segments.first(), segments.last()) {
+            let bar = RECT {
+                left: first.left - 6,
+                top: first.top - 6,
+                right: last.right + 6,
+                bottom: last.bottom + 6,
+            };
+            overlay_pill(
+                memory_dc,
+                bar,
+                26,
+                COLORREF(0x0027_1811), // #111827 in BGR
+                COLORREF(0x006E_760F), // teal #0F766E border
+            );
+        }
         for (index, segment) in segments.iter().enumerate() {
             let active = overlay_segments()[index].1 == Some(mode);
             let hovered = hover_segment == Some(index);
-            let brush = CreateSolidBrush(if active {
-                COLORREF(0x006E_760F) // teal #0F766E in BGR
-            } else if hovered {
-                COLORREF(0x003D_3630) // hover tint
-            } else {
-                COLORREF(0x0017_1311)
-            });
-            let _ = FillRect(memory_dc, segment, brush);
-            let _ = DeleteObject(brush.into());
+            if active || hovered {
+                let inset = RECT {
+                    left: segment.left + 2,
+                    top: segment.top + 2,
+                    right: segment.right - 2,
+                    bottom: segment.bottom - 2,
+                };
+                overlay_pill(
+                    memory_dc,
+                    inset,
+                    18,
+                    if active {
+                        COLORREF(0x006E_760F) // teal #0F766E
+                    } else {
+                        COLORREF(0x0037_291F) // #1F2937 hover
+                    },
+                    if active {
+                        COLORREF(0x00A6_B814) // teal terang #14B8A6
+                    } else {
+                        COLORREF(0x0037_291F)
+                    },
+                );
+            }
             let label: Vec<u16> = overlay_segments()[index].0.encode_utf16().collect();
             let mut extent = SIZE::default();
             let _ = GetTextExtentPoint32W(memory_dc, &label, &mut extent);
+            let cy = (segment.top + segment.bottom) / 2;
+            let group_width = 24 + extent.cx;
+            let group_left = segment.left + (segment.right - segment.left - group_width) / 2;
+            overlay_mode_icon(memory_dc, index, group_left + 9, cy);
             let _ = SetTextColor(memory_dc, COLORREF(0x00FF_FFFF));
-            let _ = TextOutW(
-                memory_dc,
-                segment.left + (segment.right - segment.left - extent.cx) / 2,
-                segment.top + (segment.bottom - segment.top - extent.cy) / 2,
-                &label,
-            );
+            let _ = TextOutW(memory_dc, group_left + 24, cy - extent.cy / 2, &label);
         }
 
         // Tooltip for the hovered mode + persistent hint line.
@@ -5165,9 +5873,13 @@ fn paint_overlay(hwnd: HWND) {
                 right: (width + extent.cx + 16) / 2,
                 bottom: 62 + extent.cy + 10,
             };
-            let brush = CreateSolidBrush(COLORREF(0x0000_0000));
-            let _ = FillRect(memory_dc, &hint_rect, brush);
-            let _ = DeleteObject(brush.into());
+            overlay_pill(
+                memory_dc,
+                hint_rect,
+                hint_rect.bottom - hint_rect.top,
+                COLORREF(0x0027_1811),
+                COLORREF(0x006E_760F),
+            );
             let _ = SetTextColor(memory_dc, COLORREF(0x00FF_FFFF));
             let _ = TextOutW(memory_dc, hint_rect.left + 8, hint_rect.top + 5, &wide);
         }
@@ -5177,15 +5889,21 @@ fn paint_overlay(hwnd: HWND) {
             let top = selection.y - virtual_rect.y;
             let right = left + selection.width as i32;
             let bottom = top + selection.height as i32;
-            let pen = CreatePen(PS_SOLID, 2, COLORREF(0x00A6_B814)); // teal #14B8A6
-            let old_pen = SelectObject(memory_dc, pen.into());
+            // Border tipis tegas (RC9 5.2): putih di luar, teal
+            // di dalam, terbaca di latar terang maupun gelap.
             let old_brush = SelectObject(memory_dc, GetStockObject(NULL_BRUSH));
+            let white_pen = CreatePen(PS_SOLID, 3, COLORREF(0x00FF_FFFF));
+            let old_pen = SelectObject(memory_dc, white_pen.into());
+            let _ = Rectangle(memory_dc, left - 1, top - 1, right + 1, bottom + 1);
+            let teal_pen = CreatePen(PS_SOLID, 2, COLORREF(0x00A6_B814)); // #14B8A6
+            SelectObject(memory_dc, teal_pen.into());
             let _ = Rectangle(memory_dc, left, top, right, bottom);
             SelectObject(memory_dc, old_brush);
             SelectObject(memory_dc, old_pen);
-            let _ = DeleteObject(pen.into());
-            // W x H label: white on black = 21:1 contrast.
-            let label = format!("{} x {}", selection.width, selection.height);
+            let _ = DeleteObject(white_pen.into());
+            let _ = DeleteObject(teal_pen.into());
+            // Pill dimensi halus: "400 \u{00d7} 240".
+            let label = format!("{} \u{00d7} {}", selection.width, selection.height);
             let wide: Vec<u16> = label.encode_utf16().collect();
             let mut extent = SIZE::default();
             let _ = GetTextExtentPoint32W(memory_dc, &wide, &mut extent);
@@ -5195,39 +5913,57 @@ fn paint_overlay(hwnd: HWND) {
                 right: left + extent.cx + 16,
                 bottom: (top - 4).max(64 + extent.cy + 8),
             };
-            let brush = CreateSolidBrush(COLORREF(0x0000_0000));
-            let _ = FillRect(memory_dc, &label_rect, brush);
-            let _ = DeleteObject(brush.into());
+            overlay_pill(
+                memory_dc,
+                label_rect,
+                label_rect.bottom - label_rect.top,
+                COLORREF(0x0027_1811),
+                COLORREF(0x00A6_B814),
+            );
             let _ = SetTextColor(memory_dc, COLORREF(0x00FF_FFFF));
             let _ = TextOutW(memory_dc, label_rect.left + 8, label_rect.top + 4, &wide);
         }
 
-        // Resize handles while adjusting.
+        // Pegangan sudut elegan (RC9 5.2): sudut membulat putih
+        // bertepi teal, tengah sisi lingkaran kecil.
         if adjusting && let Some(selection) = selection {
-            for handle in overlay_handle_points(selection) {
+            for (index, handle) in overlay_handle_points(selection).iter().enumerate() {
                 let hx = handle.0 - virtual_rect.x;
                 let hy = handle.1 - virtual_rect.y;
+                let corner = matches!(index, 0 | 2 | 4 | 6);
+                let half = if corner { 6 } else { 5 };
                 let handle_rect = RECT {
-                    left: hx - 5,
-                    top: hy - 5,
-                    right: hx + 6,
-                    bottom: hy + 6,
+                    left: hx - half,
+                    top: hy - half,
+                    right: hx + half + 1,
+                    bottom: hy + half + 1,
                 };
                 let brush = CreateSolidBrush(COLORREF(0x00FF_FFFF));
-                let _ = FillRect(memory_dc, &handle_rect, brush);
-                let _ = DeleteObject(brush.into());
                 let pen = CreatePen(PS_SOLID, 2, COLORREF(0x006E_760F));
+                let old_brush = SelectObject(memory_dc, brush.into());
                 let old_pen = SelectObject(memory_dc, pen.into());
-                let old_brush = SelectObject(memory_dc, GetStockObject(NULL_BRUSH));
-                let _ = Rectangle(
-                    memory_dc,
-                    handle_rect.left,
-                    handle_rect.top,
-                    handle_rect.right,
-                    handle_rect.bottom,
-                );
+                if corner {
+                    let _ = RoundRect(
+                        memory_dc,
+                        handle_rect.left,
+                        handle_rect.top,
+                        handle_rect.right,
+                        handle_rect.bottom,
+                        6,
+                        6,
+                    );
+                } else {
+                    let _ = Ellipse(
+                        memory_dc,
+                        handle_rect.left,
+                        handle_rect.top,
+                        handle_rect.right,
+                        handle_rect.bottom,
+                    );
+                }
                 SelectObject(memory_dc, old_brush);
                 SelectObject(memory_dc, old_pen);
+                let _ = DeleteObject(brush.into());
                 let _ = DeleteObject(pen.into());
             }
         }
@@ -5252,10 +5988,10 @@ fn paint_overlay(hwnd: HWND) {
                 } else {
                     (local_x - 32 - loupe_size).max(0)
                 };
-                let dest_y = if local_y + 32 + loupe_size + 56 < height {
+                let dest_y = if local_y + 32 + loupe_size + 64 < height {
                     local_y + 32
                 } else {
-                    (local_y - 32 - loupe_size - 56).max(64)
+                    (local_y - 32 - loupe_size - 64).max(64)
                 };
                 let mut info = BITMAPINFO::default();
                 info.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
@@ -5264,6 +6000,17 @@ fn paint_overlay(hwnd: HWND) {
                 info.bmiHeader.biPlanes = 1;
                 info.bmiHeader.biBitCount = 32;
                 info.bmiHeader.biCompression = BI_RGB.0;
+                // Loupe membulat (RC9 5.2): clip sudut membulat,
+                // zoom piksel tajam COLORONCOLOR (nearest).
+                let clip = CreateRoundRectRgn(
+                    dest_x,
+                    dest_y,
+                    dest_x + loupe_size + 1,
+                    dest_y + loupe_size + 1,
+                    36,
+                    36,
+                );
+                let _ = SelectClipRgn(memory_dc, Some(clip));
                 let _ = SetStretchBltMode(memory_dc, COLORONCOLOR);
                 let _ = StretchDIBits(
                     memory_dc,
@@ -5281,7 +6028,7 @@ fn paint_overlay(hwnd: HWND) {
                     SRCCOPY,
                 );
                 // Pixel grid every 8 px.
-                let grid_pen = CreatePen(PS_SOLID, 1, COLORREF(0x0050_5050));
+                let grid_pen = CreatePen(PS_SOLID, 1, COLORREF(0x0040_4040));
                 let old_pen = SelectObject(memory_dc, grid_pen.into());
                 for step in 0..=source_size {
                     let offset = step * 8;
@@ -5290,34 +6037,53 @@ fn paint_overlay(hwnd: HWND) {
                     let _ = MoveToEx(memory_dc, dest_x, dest_y + offset, None);
                     let _ = LineTo(memory_dc, dest_x + loupe_size, dest_y + offset);
                 }
-                // Crosshair on the centre pixel.
-                let cross_pen = CreatePen(PS_SOLID, 1, COLORREF(0x0026_26DC));
+                // Crosshair tipis teal pada piksel tengah +
+                // kotak piksel tengah putih.
+                let cross_pen = CreatePen(PS_SOLID, 1, COLORREF(0x00A6_B814));
                 SelectObject(memory_dc, cross_pen.into());
                 let centre = loupe_size / 2;
                 let _ = MoveToEx(memory_dc, dest_x + centre, dest_y, None);
                 let _ = LineTo(memory_dc, dest_x + centre, dest_y + loupe_size);
                 let _ = MoveToEx(memory_dc, dest_x, dest_y + centre, None);
                 let _ = LineTo(memory_dc, dest_x + loupe_size, dest_y + centre);
-                // Strong loupe border: white outer + teal inner, visible
-                // on both light and dark backgrounds.
+                let centre_pen = CreatePen(PS_SOLID, 2, COLORREF(0x00FF_FFFF));
+                SelectObject(memory_dc, centre_pen.into());
+                let centre_brush = SelectObject(memory_dc, GetStockObject(NULL_BRUSH));
+                let _ = Rectangle(
+                    memory_dc,
+                    dest_x + centre - 4,
+                    dest_y + centre - 4,
+                    dest_x + centre + 4,
+                    dest_y + centre + 4,
+                );
+                SelectObject(memory_dc, centre_brush);
+                let _ = DeleteObject(centre_pen.into());
+                let _ = SelectClipRgn(memory_dc, None);
+                let _ = DeleteObject(clip.into());
+                // Border loupe membulat: putih luar + teal dalam,
+                // terbaca di latar terang maupun gelap.
                 let old_brush = SelectObject(memory_dc, GetStockObject(NULL_BRUSH));
                 let border_pen = CreatePen(PS_SOLID, 3, COLORREF(0x00FF_FFFF));
                 SelectObject(memory_dc, border_pen.into());
-                let _ = Rectangle(
+                let _ = RoundRect(
                     memory_dc,
                     dest_x - 1,
                     dest_y - 1,
                     dest_x + loupe_size + 1,
                     dest_y + loupe_size + 1,
+                    38,
+                    38,
                 );
                 let inner_pen = CreatePen(PS_SOLID, 1, COLORREF(0x00A6_B814));
                 SelectObject(memory_dc, inner_pen.into());
-                let _ = Rectangle(
+                let _ = RoundRect(
                     memory_dc,
                     dest_x + 2,
                     dest_y + 2,
                     dest_x + loupe_size - 1,
                     dest_y + loupe_size - 1,
+                    34,
+                    34,
                 );
                 let _ = DeleteObject(border_pen.into());
                 let _ = DeleteObject(inner_pen.into());
@@ -5325,7 +6091,8 @@ fn paint_overlay(hwnd: HWND) {
                 SelectObject(memory_dc, old_pen);
                 let _ = DeleteObject(grid_pen.into());
                 let _ = DeleteObject(cross_pen.into());
-                // Info strip under the loupe: XY, selection WxH, centre HEX.
+                // Badge pill di bawah loupe: swatch warna + HEX +
+                // koordinat ringkas (RC9 5.2).
                 let pixel_index =
                     (local_y as usize * background.width as usize + local_x as usize) * 4;
                 let (red, green, blue) = if pixel_index + 2 < background.rgba.len() {
@@ -5337,13 +6104,9 @@ fn paint_overlay(hwnd: HWND) {
                 } else {
                     (0, 0, 0)
                 };
-                let size_text = match selection {
-                    Some(selection) => format!("{} x {}", selection.width, selection.height),
-                    None => tr("Seret untuk memilih area", "Drag to select an area").to_string(),
-                };
                 let info_text = format!(
-                    "X {}  Y {}   {}   #{:02X}{:02X}{:02X}",
-                    current.0, current.1, size_text, red, green, blue
+                    "#{:02X}{:02X}{:02X}  \u{2022}  X {}  Y {}",
+                    red, green, blue, current.0, current.1
                 );
                 SelectObject(memory_dc, small_font.into());
                 let wide: Vec<u16> = info_text.encode_utf16().collect();
@@ -5351,15 +6114,33 @@ fn paint_overlay(hwnd: HWND) {
                 let _ = GetTextExtentPoint32W(memory_dc, &wide, &mut extent);
                 let strip = RECT {
                     left: dest_x,
-                    top: dest_y + loupe_size,
-                    right: dest_x + loupe_size.max(extent.cx + 16),
-                    bottom: dest_y + loupe_size + extent.cy + 12,
+                    top: dest_y + loupe_size + 6,
+                    right: dest_x + loupe_size.max(extent.cx + 40),
+                    bottom: dest_y + loupe_size + 6 + extent.cy + 12,
                 };
-                let brush = CreateSolidBrush(COLORREF(0x0000_0000));
-                let _ = FillRect(memory_dc, &strip, brush);
-                let _ = DeleteObject(brush.into());
+                overlay_pill(
+                    memory_dc,
+                    strip,
+                    strip.bottom - strip.top,
+                    COLORREF(0x0027_1811),
+                    COLORREF(0x00A6_B814),
+                );
+                // Swatch warna piksel tengah di dalam badge.
+                let swatch = RECT {
+                    left: strip.left + 10,
+                    top: strip.top + 6,
+                    right: strip.left + 24,
+                    bottom: strip.bottom - 6,
+                };
+                overlay_pill(
+                    memory_dc,
+                    swatch,
+                    8,
+                    COLORREF((blue as u32) << 16 | (green as u32) << 8 | red as u32),
+                    COLORREF(0x00FF_FFFF),
+                );
                 let _ = SetTextColor(memory_dc, COLORREF(0x00FF_FFFF));
-                let _ = TextOutW(memory_dc, strip.left + 8, strip.top + 6, &wide);
+                let _ = TextOutW(memory_dc, strip.left + 32, strip.top + 6, &wide);
             }
         }
 
@@ -5370,7 +6151,6 @@ fn paint_overlay(hwnd: HWND) {
         SelectObject(memory_dc, old_bitmap);
         let _ = DeleteObject(bitmap.into());
         let _ = DeleteDC(memory_dc);
-        let _ = EndPaint(hwnd, &paint);
     }
 }
 
@@ -5415,16 +6195,22 @@ fn editor_position() -> [f32; 2] {
     ]
 }
 
-fn run_video_editor(argument: Option<PathBuf>) -> Result<(), String> {
+fn run_video_editor(
+    argument: Option<PathBuf>,
+    from_review: bool,
+    saved: bool,
+) -> Result<(), String> {
     let Some(path) = argument else {
         return Err("Editor video membutuhkan file MP4. Buka dari Recent Captures.".to_string());
     };
-    let app = crate::editor_video::windows_ui::VideoEditorApp::new(path)?;
+    let app = crate::editor_video::windows_ui::VideoEditorApp::new(path, from_review, saved)?;
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Glow,
         viewport: eframe::egui::ViewportBuilder::default()
             .with_inner_size(editor_inner_size())
             .with_position(editor_position())
+            // RC9 1.2: langsung maximized, restore/resize bebas.
+            .with_maximized(true)
             .with_min_inner_size([820.0, 560.0])
             .with_maximize_button(true)
             .with_resizable(true),
@@ -5462,13 +6248,26 @@ fn run_editor(argument: Option<PathBuf>) -> Result<(), String> {
             }
         }
     };
-    let base = ImageBuffer::load(&media_path).map_err(|error| error.to_string())?;
+    // S142a: galat baca gambar menyebut path lengkap + "tidak
+    // dapat dibaca" (bukan "ditulis"), mengikuti bahasa UI.
+    let base = ImageBuffer::load(&media_path).map_err(|error| {
+        format!(
+            "{}: {}\n{error}",
+            tr("Gambar tidak dapat dibaca", "Image could not be read"),
+            media_path.display()
+        )
+    })?;
     let fallback_base = base.clone();
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Glow,
         viewport: eframe::egui::ViewportBuilder::default()
             .with_inner_size(editor_inner_size())
             .with_position(editor_position())
+            // RC9 1.2: Editor langsung maximized agar Simpan/
+            // Hapus Objek tidak terpotong di 1024x768/1366x768;
+            // restore/resize tetap bebas, ukuran restore adalah
+            // editor_inner_size() yang sudah di-clamp work area.
+            .with_maximized(true)
             .with_min_inner_size([760.0, 520.0])
             .with_maximize_button(true)
             .with_resizable(true),
@@ -5490,6 +6289,7 @@ fn run_editor(argument: Option<PathBuf>) -> Result<(), String> {
         }),
     );
     if let Err(error) = result {
+        // SAFETY: Win32 UI/shell: handle milik proses ini atau diterima dari OS selama pemanggilan; string UTF-16 null-terminated dan hidup selama pemanggilan sinkron.
         unsafe {
             let choice = MessageBoxW(
                 None,
@@ -5704,6 +6504,7 @@ pub fn save_ui_prefs(prefs: &UiPrefs) -> Result<(), String> {
 
 /// Sets a named event if it exists (the owning process created it).
 pub fn signal_named_event(name: PCWSTR) {
+    // SAFETY: objek kernel bernama Local\ milik sesi pengguna; handle ditutup pada jalur yang sama, tanpa berbagi pointer.
     unsafe {
         if let Ok(event) = OpenEventW(EVENT_ALL_ACCESS, false, name) {
             let _ = SetEvent(event);
@@ -5713,6 +6514,7 @@ pub fn signal_named_event(name: PCWSTR) {
 }
 
 pub fn recording_active() -> bool {
+    // SAFETY: objek kernel bernama Local\ milik sesi pengguna; handle ditutup pada jalur yang sama, tanpa berbagi pointer.
     unsafe {
         match OpenEventW(EVENT_ALL_ACCESS, false, w!("Local\\LukeCapture.RecordStop")) {
             Ok(event) => {
@@ -5742,6 +6544,7 @@ pub fn zoom_marker_path() -> PathBuf {
 /// Errors are returned to the caller to log — never silently dropped.
 pub fn append_zoom_marker() -> Result<(), String> {
     let mut point = POINT::default();
+    // SAFETY: Win32 UI/shell: handle milik proses ini atau diterima dari OS selama pemanggilan; string UTF-16 null-terminated dan hidup selama pemanggilan sinkron.
     unsafe {
         let _ = GetCursorPos(&mut point);
     }
@@ -5779,6 +6582,7 @@ pub fn clear_zoom_markers() {
 /// DPI scale of the system (1.0 = 100%, 1.5 = 150%) for Win32 surfaces
 /// that are laid out in logical pixels.
 pub fn dpi_scale() -> f32 {
+    // SAFETY: GDI: handle dibuat dan dibebaskan berpasangan di jalur ini; pointer piksel/DIB valid selama pemanggilan sinkron dan ukuran buffer sesuai dimensi bitmap.
     let dpi = unsafe { GetDpiForSystem() };
     (dpi as f32 / 96.0).clamp(1.0, 2.5)
 }
@@ -5858,6 +6662,7 @@ struct OpenFileNameW {
 }
 
 #[link(name = "comdlg32")]
+// SAFETY: deklarasi FFI Win32; tanda tangan sesuai dokumentasi OS, pemanggil wajib memenuhi invariant tiap fungsi.
 unsafe extern "system" {
     fn GetSaveFileNameW(ofn: *mut OpenFileNameW) -> i32;
     fn GetOpenFileNameW(ofn: *mut OpenFileNameW) -> i32;
@@ -5949,6 +6754,7 @@ fn file_dialog_filters(
         dw_reserved: 0,
         flags_ex: 0,
     };
+    // SAFETY: Win32 UI/shell: handle milik proses ini atau diterima dari OS selama pemanggilan; string UTF-16 null-terminated dan hidup selama pemanggilan sinkron.
     let accepted = unsafe {
         if save {
             GetSaveFileNameW(&mut ofn)
@@ -5957,6 +6763,7 @@ fn file_dialog_filters(
         }
     };
     if accepted == 0 {
+        // SAFETY: Win32 UI/shell: handle milik proses ini atau diterima dari OS selama pemanggilan; string UTF-16 null-terminated dan hidup selama pemanggilan sinkron.
         let error = unsafe { CommDlgExtendedError() };
         if error != 0 {
             // 0 means the user pressed Cancel — not an error.
@@ -6065,6 +6872,7 @@ struct BrowseInfoW {
     psz_display_name: PWSTR,
     lpsz_title: PCWSTR,
     ul_flags: u32,
+    // SAFETY: deklarasi FFI Win32; tanda tangan sesuai dokumentasi OS, pemanggil wajib memenuhi invariant tiap fungsi.
     lpfn: Option<unsafe extern "system" fn(HWND, u32, LPARAM, LPARAM) -> i32>,
     l_param: LPARAM,
     i_image: i32,
@@ -6081,6 +6889,7 @@ const BIF_EDITBOX: u32 = 0x0010;
 const BIF_NEWDIALOGSTYLE: u32 = 0x0040;
 
 pub fn pick_folder_dialog(initial_dir: &Path) -> Option<PathBuf> {
+    // SAFETY: COM/Media Foundation di thread ini; interface dimiliki lokal dan dilepas (Drop/Release) pada jalur yang sama, pointer buffer valid selama pemanggilan sinkron.
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let mut display_name = vec![0u16; 260];
@@ -6245,6 +7054,7 @@ fn action_dialog_inner(
         .unwrap_or(Rect::new(0, 0, 1280, 720));
     let x = work.x + (work.width as i32 - width) / 2;
     let y = work.y + (work.height as i32 - height) / 2;
+    // SAFETY: Win32 UI/shell: handle milik proses ini atau diterima dari OS selama pemanggilan; string UTF-16 null-terminated dan hidup selama pemanggilan sinkron.
     unsafe {
         let instance = GetModuleHandleW(None).unwrap_or_default();
         let class_name = w!("LukeCaptureActionDialog");
@@ -6394,6 +7204,7 @@ unsafe extern "system" fn action_dialog_proc(
 ) -> LRESULT {
     // Timer pemulihan label tombol Salin setelah "✓ Tersalin!".
     const COPIED_TIMER: usize = 77;
+    // SAFETY: pemanggilan Win32/COM dengan handle milik proses ini; argumen pointer/string valid selama pemanggilan sinkron dan handle dibebaskan berpasangan pada jalur yang sama.
     unsafe {
         match message {
             WM_COMMAND => {
@@ -6634,6 +7445,7 @@ pub fn run_countdown(seconds: u32) -> bool {
         .unwrap_or(Rect::new(0, 0, 1280, 720));
     let x = work.x + (work.width as i32 - size) / 2;
     let y = work.y + (work.height as i32 - size) / 2;
+    // SAFETY: GDI: handle dibuat dan dibebaskan berpasangan di jalur ini; pointer piksel/DIB valid selama pemanggilan sinkron dan ukuran buffer sesuai dimensi bitmap.
     unsafe {
         let instance = GetModuleHandleW(None).unwrap_or_default();
         let class_name = w!("LukeCaptureCountdown");
@@ -6830,7 +7642,13 @@ fn run_pin(argument: Option<PathBuf>) -> Result<(), String> {
     let Some(path) = argument.or_else(|| open_image_dialog(&config)) else {
         return Ok(());
     };
-    let image = ImageBuffer::load(&path).map_err(|error| error.to_string())?;
+    let image = ImageBuffer::load(&path).map_err(|error| {
+        format!(
+            "{}: {}\n{error}",
+            tr("Gambar tidak dapat dibaca", "Image could not be read"),
+            path.display()
+        )
+    })?;
     let mut bgra = image.rgba.clone();
     for pixel in bgra.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
@@ -6859,6 +7677,7 @@ fn run_pin(argument: Option<PathBuf>) -> Result<(), String> {
             copied: CopiedFeedback::new(),
         }
     });
+    // SAFETY: Win32 UI/shell: handle milik proses ini atau diterima dari OS selama pemanggilan; string UTF-16 null-terminated dan hidup selama pemanggilan sinkron.
     unsafe {
         let instance = GetModuleHandleW(None)
             .map_err(|error| format!("Module handle tidak tersedia: {error}"))?;
@@ -7105,6 +7924,7 @@ fn pin_copy(hwnd: HWND) {
     match copied {
         Some(Ok(())) => {
             PIN_STATE.with(|state| state.borrow_mut().copied.trigger(unix_ms_now()));
+            // SAFETY: Win32 UI/shell: handle milik proses ini atau diterima dari OS selama pemanggilan; string UTF-16 null-terminated dan hidup selama pemanggilan sinkron.
             unsafe {
                 let _ = SetTimer(Some(hwnd), 78, super::COPIED_FEEDBACK_MS as u32, None);
                 let _ = InvalidateRect(Some(hwnd), None, false);

@@ -5,6 +5,9 @@
 //! sebagai sumber kebenaran untuk trim, potongan tengah, crop, volume,
 //! kecepatan, posisi playhead, dan zoom timeline.
 
+pub mod gif;
+#[cfg(windows)]
+pub mod windows_export;
 #[cfg(windows)]
 pub mod windows_reader;
 #[cfg(windows)]
@@ -601,6 +604,119 @@ pub fn yuy2_to_rgba(bytes: &[u8], width: u32, height: u32, stride: usize) -> Opt
     Some(rgba)
 }
 
+/// Format waktu editor `mm:ss` (atau `h:mm:ss` di atas 1 jam).
+pub fn format_mm_ss(duration: Duration) -> String {
+    let total = duration.as_secs();
+    let (hours, minutes, seconds) = (total / 3600, (total % 3600) / 60, total % 60);
+    if hours > 0 {
+        format!("{hours}:{minutes:02}:{seconds:02}")
+    } else {
+        format!("{minutes:02}:{seconds:02}")
+    }
+}
+
+/// Normalisasi frame NV12 ber-stride (termasuk stride NEGATIF
+/// bottom-up, audit S038) menjadi NV12 rapat top-down.
+///
+/// `stride` adalah `MF_MT_DEFAULT_STRIDE` bertanda: positif =
+/// top-down dengan padding per baris, negatif = baris pertama di
+/// memori adalah baris BAWAH gambar. Bidang UV mengikuti sesudah
+/// `|stride| * height` byte dengan orientasi yang sama.
+/// Mengembalikan `None` bila buffer kurang — tidak pernah panic.
+pub fn normalize_nv12(bytes: &[u8], width: u32, height: u32, stride: i32) -> Option<Vec<u8>> {
+    let width = width as usize;
+    let height = height as usize;
+    let pitch = stride.unsigned_abs() as usize;
+    if width == 0 || height == 0 || pitch < width || stride == 0 {
+        return None;
+    }
+    let uv_offset = pitch.checked_mul(height)?;
+    let uv_rows = height.div_ceil(2);
+    if bytes.len() < uv_offset + pitch * uv_rows {
+        return None;
+    }
+    let bottom_up = stride < 0;
+    let mut out = vec![0u8; width * height * 3 / 2];
+    for row in 0..height {
+        let source_row = if bottom_up { height - 1 - row } else { row };
+        out[row * width..(row + 1) * width]
+            .copy_from_slice(&bytes[source_row * pitch..source_row * pitch + width]);
+    }
+    let uv_out = width * height;
+    for row in 0..uv_rows {
+        let source_row = if bottom_up { uv_rows - 1 - row } else { row };
+        let source = uv_offset + source_row * pitch;
+        out[uv_out + row * width..uv_out + (row + 1) * width]
+            .copy_from_slice(&bytes[source..source + width]);
+    }
+    Some(out)
+}
+
+/// Crop NV12 rapat top-down ke rect genap. `None` bila rect di
+/// luar frame atau buffer kurang.
+pub fn crop_nv12(bytes: &[u8], width: u32, height: u32, crop: Rect) -> Option<Vec<u8>> {
+    let crop = crop.even_dimensions();
+    if crop.x < 0
+        || crop.y < 0
+        || crop.right() > width as i32
+        || crop.bottom() > height as i32
+        || bytes.len() < width as usize * height as usize * 3 / 2
+    {
+        return None;
+    }
+    let (w, h) = (width as usize, height as usize);
+    // x/y genap agar sampel chroma NV12 tetap sejajar.
+    let (cx, cy) = (crop.x as usize & !1, crop.y as usize & !1);
+    let (cw, ch) = (crop.width as usize, crop.height as usize);
+    let mut out = vec![0u8; cw * ch * 3 / 2];
+    for row in 0..ch {
+        let source = (cy + row) * w + cx;
+        out[row * cw..(row + 1) * cw].copy_from_slice(&bytes[source..source + cw]);
+    }
+    let uv_source = w * h;
+    let uv_out = cw * ch;
+    for row in 0..ch / 2 {
+        let source = uv_source + (cy / 2 + row) * w + cx;
+        out[uv_out + row * cw..uv_out + (row + 1) * cw]
+            .copy_from_slice(&bytes[source..source + cw]);
+    }
+    Some(out)
+}
+
+/// Segmen di antara titik split/trim yang memuat `playhead`,
+/// untuk aksi Hapus Bagian. Batas segmen adalah trim_start,
+/// titik split terurut di dalam trim, dan trim_end. `None` bila
+/// playhead di luar trim atau segmennya adalah seluruh trim
+/// (menghapusnya tidak menyisakan apa pun).
+pub fn segment_at(
+    edit: &VideoEdit,
+    split_points: &[Duration],
+    playhead: Duration,
+) -> Option<TimeRange> {
+    if playhead < edit.trim_start || playhead >= edit.trim_end {
+        return None;
+    }
+    let mut bounds: Vec<Duration> = vec![edit.trim_start];
+    let mut splits: Vec<Duration> = split_points
+        .iter()
+        .copied()
+        .filter(|point| *point > edit.trim_start && *point < edit.trim_end)
+        .collect();
+    splits.sort_unstable();
+    splits.dedup();
+    bounds.extend(splits);
+    bounds.push(edit.trim_end);
+    for pair in bounds.windows(2) {
+        if playhead >= pair[0] && playhead < pair[1] {
+            if pair[0] == edit.trim_start && pair[1] == edit.trim_end {
+                return None;
+            }
+            return TimeRange::new(pair[0], pair[1]).ok();
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -730,5 +846,56 @@ mod tests {
         assert!(nv12_to_rgba(&[0u8; 3], 2, 2, 2).is_none());
         assert!(yuy2_to_rgba(&[0u8; 3], 2, 1, 4).is_none());
         assert!(nv12_to_rgba(&nv12, 2, 2, 1).is_none());
+    }
+    #[test]
+    fn nv12_stride_negatif_bottom_up_dinormalisasi() {
+        // S038: 4x2, pitch 6 (padding 2), bottom-up: baris bawah
+        // gambar tersimpan lebih dulu.
+        // Y bawah = [5,6,7,8], Y atas = [1,2,3,4]; UV 1 baris.
+        let mut bytes = vec![0u8; 6 * 2 + 6];
+        bytes[0..4].copy_from_slice(&[5, 6, 7, 8]);
+        bytes[6..10].copy_from_slice(&[1, 2, 3, 4]);
+        bytes[12..16].copy_from_slice(&[9, 10, 11, 12]);
+        let tight = normalize_nv12(&bytes, 4, 2, -6).unwrap();
+        assert_eq!(&tight[..8], &[1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(&tight[8..], &[9, 10, 11, 12]);
+        // Stride positif dengan padding.
+        let tight = normalize_nv12(&bytes, 4, 2, 6).unwrap();
+        assert_eq!(&tight[..8], &[5, 6, 7, 8, 1, 2, 3, 4]);
+        // Buffer kurang / stride nol -> None.
+        assert!(normalize_nv12(&bytes[..5], 4, 2, -6).is_none());
+        assert!(normalize_nv12(&bytes, 4, 2, 0).is_none());
+    }
+
+    #[test]
+    fn crop_nv12_dan_format_waktu_dan_segmen_split() {
+        let mut nv12 = vec![0u8; 8 * 4 * 3 / 2];
+        for (index, byte) in nv12.iter_mut().enumerate() {
+            *byte = index as u8;
+        }
+        let cropped = crop_nv12(&nv12, 8, 4, Rect::new(2, 0, 4, 2)).unwrap();
+        assert_eq!(cropped.len(), 4 * 2 * 3 / 2);
+        assert_eq!(&cropped[..4], &[2, 3, 4, 5]);
+        assert_eq!(&cropped[4..8], &[10, 11, 12, 13]);
+        assert!(crop_nv12(&nv12, 8, 4, Rect::new(6, 0, 4, 2)).is_none());
+
+        assert_eq!(format_mm_ss(Duration::from_secs(0)), "00:00");
+        assert_eq!(format_mm_ss(Duration::from_secs(83)), "01:23");
+        assert_eq!(format_mm_ss(Duration::from_secs(3723)), "1:02:03");
+
+        let mut edit = edit();
+        edit.set_trim(secs(5), secs(55)).unwrap();
+        let splits = [secs(20), secs(35)];
+        assert_eq!(
+            segment_at(&edit, &splits, secs(25)),
+            TimeRange::new(secs(20), secs(35)).ok()
+        );
+        assert_eq!(
+            segment_at(&edit, &splits, secs(10)),
+            TimeRange::new(secs(5), secs(20)).ok()
+        );
+        // Tanpa split, segmen = seluruh trim -> tidak boleh hapus.
+        assert_eq!(segment_at(&edit, &[], secs(10)), None);
+        assert_eq!(segment_at(&edit, &splits, secs(56)), None);
     }
 }

@@ -99,8 +99,14 @@ impl ImageBuffer {
 
 #[derive(Debug)]
 pub enum ImageError {
-    InvalidBuffer { expected: usize, actual: usize },
+    InvalidBuffer {
+        expected: usize,
+        actual: usize,
+    },
     Io(std::io::Error),
+    /// RC9 S142a: galat membaca berkas gambar, terpisah dari galat
+    /// menulis (`Io`) agar pesannya tidak tertukar.
+    Read(std::io::Error),
     Encode(image::ImageError),
 }
 
@@ -114,6 +120,7 @@ impl std::fmt::Display for ImageError {
                 )
             }
             Self::Io(error) => write!(f, "File gambar tidak dapat ditulis: {error}"),
+            Self::Read(error) => write!(f, "File gambar tidak dapat dibaca: {error}"),
             Self::Encode(error) => write!(f, "Gambar tidak dapat di-encode: {error}"),
         }
     }
@@ -264,7 +271,10 @@ impl ImageBuffer {
     }
 
     pub fn load(path: &std::path::Path) -> Result<Self, ImageError> {
-        let decoded = image::ImageReader::open(path)?.decode()?;
+        // S142a: buka berkas = jalur baca; kegagalannya "tidak
+        // dapat dibaca", bukan "tidak dapat ditulis".
+        let reader = image::ImageReader::open(path).map_err(ImageError::Read)?;
+        let decoded = reader.decode()?;
         let rgba = decoded.to_rgba8();
         let (width, height) = rgba.dimensions();
         Self::new(width, height, rgba.into_raw())
@@ -274,6 +284,18 @@ impl ImageBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn load_missing_file_says_cannot_be_read() {
+        // S142a: galat baca tidak boleh berbunyi "tidak dapat ditulis".
+        let error = ImageBuffer::load(std::path::Path::new(
+            "luke-capture-berkas-tidak-ada-9f3b.png",
+        ))
+        .unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("tidak dapat dibaca"), "{message}");
+        assert!(!message.contains("ditulis"), "{message}");
+    }
 
     #[test]
     fn bgra_becomes_rgba_opaque() {

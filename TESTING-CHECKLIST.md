@@ -1,4 +1,6 @@
-# Luke Capture v1.0.0-rc1 — Checklist Uji Fisik
+# Luke Capture v2.0.0-rc9 — Checklist Uji Fisik
+
+Status: MENUNGGU UJI FISIK Windows 10 LTSC / Core i3 Gen 2 (rc9 belum diuji di perangkat fisik; CI hijau bukan bukti fisik).
 
 Target: Windows 10 LTSC, Intel Core i3 Gen 2, RAM 8 GB. Catat hasil dan screenshot bila gagal.
 

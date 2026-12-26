@@ -68,11 +68,22 @@ impl SourceSettings {
     }
 
     /// Dari slider volume Pre-Record: 0-100% normal, boost sampai
-    /// 150% (RC7 Tahap 2). Mute memaksa gain efektif 0 tanpa
+    /// 150% untuk suara sistem. Mute memaksa gain efektif 0 tanpa
     /// menghapus nilai slider pengguna.
     pub fn from_volume_percent(percent: u32, muted: bool) -> Self {
         Self {
             gain: volume_percent_to_gain(percent),
+            muted,
+        }
+    }
+
+    /// RC9: slider mikrofon 0-300% (100% normal, 150-300% boost).
+    /// Mic internal laptop tua sering hanya -20 dBFS; 150% lama
+    /// (+3,5 dB) tidak cukup, 300% memberi +9,5 dB dengan soft
+    /// limiter sebagai pengaman pecah.
+    pub fn from_mic_volume_percent(percent: u32, muted: bool) -> Self {
+        Self {
+            gain: mic_volume_percent_to_gain(percent),
             muted,
         }
     }
@@ -92,8 +103,10 @@ impl Default for SourceSettings {
     }
 }
 
-/// Batas slider volume Pre-Record: 0% (senyap) sampai boost 150%.
+/// Batas slider volume suara sistem Pre-Record: 0% sampai 150%.
 pub const MAX_VOLUME_PERCENT: u32 = 150;
+/// RC9: batas slider mikrofon 0% sampai boost 300%.
+pub const MAX_MIC_VOLUME_PERCENT: u32 = 300;
 /// Langkah tombol -/+ slider volume.
 pub const VOLUME_STEP_PERCENT: u32 = 5;
 
@@ -101,16 +114,29 @@ pub fn clamp_volume_percent(percent: u32) -> u32 {
     percent.min(MAX_VOLUME_PERCENT)
 }
 
+pub fn clamp_mic_volume_percent(percent: u32) -> u32 {
+    percent.min(MAX_MIC_VOLUME_PERCENT)
+}
+
 /// Persen slider -> gain linear PCM: 0% = 0,0; 100% = 1,0; 150% = 1,5.
 pub fn volume_percent_to_gain(percent: u32) -> f32 {
     clamp_volume_percent(percent) as f32 / 100.0
 }
 
-/// Tombol -/+ slider: langkah tetap, berhenti tepat di 0%/150%.
+/// Persen slider mic -> gain linear: 100% = 1,0; 300% = 3,0.
+pub fn mic_volume_percent_to_gain(percent: u32) -> f32 {
+    clamp_mic_volume_percent(percent) as f32 / 100.0
+}
+
+/// Tombol -/+ slider: langkah tetap, berhenti tepat di batas.
 pub fn step_volume_percent(percent: u32, up: bool) -> u32 {
-    let percent = clamp_volume_percent(percent);
+    step_volume_percent_max(percent, up, MAX_VOLUME_PERCENT)
+}
+
+pub fn step_volume_percent_max(percent: u32, up: bool, max_percent: u32) -> u32 {
+    let percent = percent.min(max_percent);
     if up {
-        clamp_volume_percent(percent.saturating_add(VOLUME_STEP_PERCENT))
+        percent.saturating_add(VOLUME_STEP_PERCENT).min(max_percent)
     } else {
         percent.saturating_sub(VOLUME_STEP_PERCENT)
     }
@@ -236,9 +262,8 @@ pub fn mix_system_and_microphone(
 
 /// Resamples interleaved PCM to 48 kHz stereo with linear interpolation.
 ///
-/// Mono is duplicated. Sources with more than two channels use the first two
-/// channels, which matches the recorder's stereo AAC target and avoids a
-/// costly surround downmix on old hardware. Invalid formats and incomplete
+/// Mono is duplicated; surround (5.1/7.1) is downmixed including
+/// the center channel (M5). Invalid formats and incomplete
 /// trailing frames produce no output.
 pub fn resample_linear_to_target(input: &[f32], format: AudioFormat) -> Vec<f32> {
     if !format.is_valid() {
@@ -262,12 +287,15 @@ pub fn resample_linear_to_target(input: &[f32], format: AudioFormat) -> Vec<f32>
         let second = (first + 1).min(input_frames - 1);
         let fraction = (source_position - first as f64) as f32;
 
-        for channel in 0..TARGET_CHANNELS as usize {
-            let source_channel = if channels == 1 { 0 } else { channel };
-            let a = input[first * channels + source_channel];
-            let b = input[second * channels + source_channel];
-            output.push(clamp_sample(a + (b - a) * fraction));
+        let mut interpolated = [0.0f32; 8];
+        for (channel, slot) in interpolated.iter_mut().enumerate().take(channels.min(8)) {
+            let a = input[first * channels + channel];
+            let b = input[second * channels + channel];
+            *slot = a + (b - a) * fraction;
         }
+        let (left, right) = downmix_frame_to_stereo(&interpolated[..channels.min(8)]);
+        output.push(clamp_sample(left));
+        output.push(clamp_sample(right));
     }
     output
 }
@@ -348,12 +376,17 @@ impl StatefulResampler {
                 break;
             }
             let fraction = (source_position - first as f64) as f32;
-            for channel in 0..TARGET_CHANNELS as usize {
-                let source_channel = if channels == 1 { 0 } else { channel };
-                let a = self.sample_at(first, source_channel);
-                let b = self.sample_at((first + 1).min(self.received_frames - 1), source_channel);
-                output.push(clamp_sample(a + (b - a) * fraction));
+            let mut interpolated = [0.0f32; 8];
+            for (channel, slot) in interpolated.iter_mut().enumerate().take(channels.min(8)) {
+                let a = self.sample_at(first, channel);
+                let b = self.sample_at((first + 1).min(self.received_frames - 1), channel);
+                *slot = a + (b - a) * fraction;
             }
+            // M5: downmix surround menyertakan center, bukan
+            // hanya FL/FR.
+            let (left, right) = downmix_frame_to_stereo(&interpolated[..channels.min(8)]);
+            output.push(clamp_sample(left));
+            output.push(clamp_sample(right));
             self.emitted_frames += 1;
         }
         // Buang frame pending yang sudah tidak akan dibaca lagi,
@@ -641,6 +674,259 @@ pub struct AudioRead {
     pub silent_packets: u32,
     pub discontinuities: u32,
     pub timestamp_errors: u32,
+}
+
+/// Downmix satu frame multichannel ke stereo (audit M5/S058).
+/// Urutan channel WASAPI standar: FL FR FC LFE BL BR SL SR.
+/// Kanal center (dialog film/game) WAJIB ikut ke kedua telinga;
+/// jalur lama hanya mengambil FL/FR sehingga dialog hilang pada
+/// loopback 5.1/7.1. Koefisien ITU-R BS.775: center/surround
+/// -3 dB (0,707), LFE dibuang (bass management bukan tugas
+/// perekam layar), lalu dinormalisasi agar jumlah koefisien
+/// tidak mendorong sinyal ke hard-clip.
+pub fn downmix_frame_to_stereo(frame: &[f32]) -> (f32, f32) {
+    let get = |index: usize| frame.get(index).copied().unwrap_or(0.0);
+    match frame.len() {
+        0 => (0.0, 0.0),
+        1 => (get(0), get(0)),
+        2 => (get(0), get(1)),
+        _ => {
+            const SIDE: f32 = std::f32::consts::FRAC_1_SQRT_2;
+            let center = get(2);
+            // 3.0/4.0 (FL FR FC [LFE]) tidak punya surround.
+            let (back_left, back_right, side_left, side_right) = if frame.len() >= 6 {
+                (get(4), get(5), get(6), get(7))
+            } else {
+                (0.0, 0.0, 0.0, 0.0)
+            };
+            let left = get(0) + SIDE * (center + back_left + side_left);
+            let right = get(1) + SIDE * (center + back_right + side_right);
+            // Normalisasi lunak: pembagi tumbuh dengan jumlah
+            // kanal aktif agar 7.1 penuh tidak 3x lebih keras
+            // dari stereo, tetapi center-saja tetap terdengar
+            // jelas (~0,41 per telinga dari sinyal 1,0).
+            let active = 1.0
+                + 0.5 * SIDE * (1.0 + f32::from(frame.len() >= 6) + f32::from(frame.len() >= 8));
+            (soft_limit(left / active), soft_limit(right / active))
+        }
+    }
+}
+
+/// AGC / auto-boost mikrofon ringan RC9.
+///
+/// Envelope peak mengikuti sinyal mic; bila level bicara jauh di
+/// bawah target, gain tambahan dinaikkan perlahan (maks total
+/// efektif 3,0x bersama gain slider pengguna, jadi slider 300%
+/// tidak ditumpuk AGC lagi). Sinyal di bawah noise gate tidak
+/// di-boost (desis ruangan tidak meledak), dan penurunan gain
+/// lebih cepat dari kenaikan agar ledakan suara tidak pecah —
+/// soft limiter di mixer tetap pengaman terakhir.
+#[derive(Debug, Clone)]
+pub struct MicAgc {
+    envelope: f32,
+    gain: f32,
+}
+
+impl Default for MicAgc {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MicAgc {
+    /// Target envelope peak bicara (~-7 dBFS).
+    pub const TARGET_PEAK: f32 = 0.45;
+    /// Di bawah ini dianggap sunyi/desir: jangan boost.
+    pub const NOISE_GATE: f32 = 0.004;
+    /// Batas total gain mic (slider x AGC).
+    pub const MAX_TOTAL_GAIN: f32 = 3.0;
+
+    pub fn new() -> Self {
+        Self {
+            envelope: 0.0,
+            gain: 1.0,
+        }
+    }
+
+    pub fn current_gain(&self) -> f32 {
+        self.gain
+    }
+
+    /// Proses satu blok stereo interleaved di tempat. `user_gain`
+    /// adalah gain slider (0..=3); mengembalikan gain AGC yang
+    /// benar-benar diterapkan ke blok ini.
+    pub fn process(&mut self, samples: &mut [f32], user_gain: f32) -> f32 {
+        if samples.is_empty() || !user_gain.is_finite() || user_gain <= 0.0 {
+            return 1.0;
+        }
+        let peak = samples
+            .iter()
+            .fold(0.0f32, |acc, sample| acc.max(sample.abs()))
+            .min(1.0);
+        // Envelope: attack seketika, release lambat per blok
+        // (~20 ms) agar jeda antar-kata tidak memompa gain.
+        self.envelope = peak.max(self.envelope * 0.985);
+        let max_agc = (Self::MAX_TOTAL_GAIN / user_gain).clamp(1.0, Self::MAX_TOTAL_GAIN);
+        let desired = if self.envelope < Self::NOISE_GATE {
+            1.0
+        } else {
+            (Self::TARGET_PEAK / self.envelope).clamp(1.0, max_agc)
+        };
+        // Naik perlahan (anti-pumping), turun lebih cepat
+        // (anti-pecah saat suara tiba-tiba keras).
+        let rate = if desired > self.gain { 0.06 } else { 0.35 };
+        self.gain += (desired - self.gain) * rate;
+        self.gain = self.gain.clamp(1.0, max_agc);
+        if (self.gain - 1.0).abs() > f32::EPSILON {
+            for sample in samples.iter_mut() {
+                *sample = clamp_sample(*sample * self.gain);
+            }
+        }
+        self.gain
+    }
+}
+
+/// Time-stretch stereo pitch-preserving sederhana (OLA Hann)
+/// untuk export native kecepatan 0,5x-2x tanpa FFmpeg.
+///
+/// Jendela 2048 frame, hop sintesis 512, hop analisis
+/// 512*kecepatan. Tanpa pencarian WSOLA hasilnya sedikit
+/// "phasiness" pada musik, tetapi pitch suara manusia tetap —
+/// jauh lebih baik daripada resample yang mengubah pitch.
+/// Streaming: `push` frame masuk, ambil frame keluar yang siap;
+/// `finish` menguras sisa. Kecepatan 1,0 adalah pass-through
+/// persis (tidak mengubah satu sampel pun).
+#[derive(Debug, Clone)]
+pub struct StereoTimeStretch {
+    speed: f64,
+    input: std::collections::VecDeque<f32>,
+    /// Posisi analisis absolut (frame) di dalam `input` yang
+    /// belum dibuang; input[0] adalah frame `input_start`.
+    input_start: u64,
+    analysis_pos: f64,
+    received_frames: u64,
+    output: std::collections::VecDeque<f32>,
+    overlap: Vec<f32>,
+    emitted_frames: u64,
+}
+
+impl StereoTimeStretch {
+    pub const WINDOW: usize = 2048;
+    pub const HOP: usize = 512;
+
+    pub fn new(speed: f64) -> Self {
+        Self {
+            speed: if speed.is_finite() && speed > 0.0 {
+                speed.clamp(0.25, 4.0)
+            } else {
+                1.0
+            },
+            input: std::collections::VecDeque::new(),
+            input_start: 0,
+            analysis_pos: 0.0,
+            received_frames: 0,
+            output: std::collections::VecDeque::new(),
+            overlap: vec![0.0; Self::WINDOW * 2],
+            emitted_frames: 0,
+        }
+    }
+
+    pub fn speed(&self) -> f64 {
+        self.speed
+    }
+
+    pub fn push(&mut self, interleaved_stereo: &[f32]) {
+        let frames = interleaved_stereo.len() / 2;
+        if (self.speed - 1.0).abs() < f64::EPSILON {
+            self.output
+                .extend(interleaved_stereo[..frames * 2].iter().copied());
+            self.received_frames += frames as u64;
+            self.emitted_frames += frames as u64;
+            return;
+        }
+        self.input
+            .extend(interleaved_stereo[..frames * 2].iter().copied());
+        self.received_frames += frames as u64;
+        self.render(false);
+    }
+
+    /// Kuras semua sisa sesudah input terakhir.
+    pub fn finish(&mut self) {
+        if (self.speed - 1.0).abs() >= f64::EPSILON {
+            self.render(true);
+            // Sisa overlap sesudah hop terakhir tetap bagian
+            // dari ekor suara; keluarkan sampai target durasi.
+            let target = (self.received_frames as f64 / self.speed).round() as u64;
+            while self.emitted_frames < target {
+                let take = ((target - self.emitted_frames) as usize).min(Self::HOP);
+                for frame in 0..take {
+                    self.output.push_back(clamp_sample(self.overlap[frame * 2]));
+                    self.output
+                        .push_back(clamp_sample(self.overlap[frame * 2 + 1]));
+                }
+                self.overlap.drain(..take * 2);
+                self.overlap.resize(Self::WINDOW * 2, 0.0);
+                self.emitted_frames += take as u64;
+            }
+        }
+    }
+
+    pub fn take_output(&mut self) -> Vec<f32> {
+        self.output.drain(..).collect()
+    }
+
+    pub fn queued_output_frames(&self) -> usize {
+        self.output.len() / 2
+    }
+
+    fn render(&mut self, flush: bool) {
+        loop {
+            let start = self.analysis_pos.floor() as u64;
+            let available_end = self.input_start + (self.input.len() / 2) as u64;
+            if start + Self::WINDOW as u64 > available_end && !flush {
+                break;
+            }
+            if start >= self.received_frames {
+                break;
+            }
+            // Tambahkan jendela Hann ke akumulator overlap.
+            for frame in 0..Self::WINDOW {
+                let source = start + frame as u64;
+                let (left, right) = if source >= self.input_start && source < available_end {
+                    let index = (source - self.input_start) as usize * 2;
+                    (self.input[index], self.input[index + 1])
+                } else {
+                    (0.0, 0.0)
+                };
+                let phase = frame as f32 / Self::WINDOW as f32;
+                let window = 0.5 - 0.5 * (2.0 * std::f32::consts::PI * phase).cos();
+                // Hann hop W/4: jumlah jendela = 1,5; bagi agar
+                // amplitudo asli dipertahankan.
+                let scale = window / 1.5;
+                self.overlap[frame * 2] += left * scale;
+                self.overlap[frame * 2 + 1] += right * scale;
+            }
+            for frame in 0..Self::HOP {
+                self.output.push_back(clamp_sample(self.overlap[frame * 2]));
+                self.output
+                    .push_back(clamp_sample(self.overlap[frame * 2 + 1]));
+            }
+            self.overlap.drain(..Self::HOP * 2);
+            self.overlap.resize(Self::WINDOW * 2, 0.0);
+            self.emitted_frames += Self::HOP as u64;
+            self.analysis_pos += Self::HOP as f64 * self.speed;
+            // Buang input yang sudah dilewati posisi analisis.
+            let keep_from = (self.analysis_pos.floor() as u64).min(available_end);
+            if keep_from > self.input_start {
+                let drop = ((keep_from - self.input_start) as usize * 2).min(self.input.len());
+                self.input.drain(..drop);
+                self.input_start = keep_from;
+            }
+            if flush && self.analysis_pos >= self.received_frames as f64 {
+                break;
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -941,5 +1227,125 @@ mod tests {
         // Sisa 1 frame tetap ada, kekurangan diisi silence persis.
         assert_eq!(queue.take_frames(3), vec![0.3, 0.3, 0.0, 0.0, 0.0, 0.0]);
         assert_eq!(queue.queued_frames(), 0);
+    }
+    #[test]
+    fn mic_boost_sampai_300_persen() {
+        assert_eq!(mic_volume_percent_to_gain(100), 1.0);
+        assert_eq!(mic_volume_percent_to_gain(300), 3.0);
+        assert_eq!(mic_volume_percent_to_gain(999), 3.0);
+        assert_eq!(clamp_mic_volume_percent(301), 300);
+        // Sistem tetap mentok 150%.
+        assert_eq!(clamp_volume_percent(300), 150);
+        assert_eq!(
+            step_volume_percent_max(295, true, MAX_MIC_VOLUME_PERCENT),
+            300
+        );
+        assert_eq!(
+            step_volume_percent_max(300, true, MAX_MIC_VOLUME_PERCENT),
+            300
+        );
+        let boosted = mix_system_and_microphone(
+            None,
+            Some(&[0.1, -0.1]),
+            SourceSettings::UNITY,
+            SourceSettings::from_mic_volume_percent(300, false),
+        );
+        assert!((boosted[0] - 0.3).abs() < 0.001, "{boosted:?}");
+    }
+
+    #[test]
+    fn downmix_surround_menyertakan_center() {
+        // 5.1 hanya center (dialog): harus terdengar di kedua
+        // telinga, jalur lama FL/FR menghasilkan sunyi total.
+        let (left, right) = downmix_frame_to_stereo(&[0.0, 0.0, 1.0, 0.0, 0.0, 0.0]);
+        assert!(left > 0.3 && right > 0.3, "{left} {right}");
+        assert!((left - right).abs() < 0.001);
+        // 7.1 surround kiri saja masuk telinga kiri lebih keras.
+        let (left, right) = downmix_frame_to_stereo(&[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+        assert!(left > right + 0.1, "{left} {right}");
+        // Stereo/mono tidak berubah.
+        assert_eq!(downmix_frame_to_stereo(&[0.25, -0.5]), (0.25, -0.5));
+        assert_eq!(downmix_frame_to_stereo(&[0.25]), (0.25, 0.25));
+        // Resampler stateful 5.1 center -> stereo tidak sunyi.
+        let mut resampler = StatefulResampler::new(AudioFormat::new(48_000, 6));
+        let mut input = Vec::new();
+        for _ in 0..480 {
+            input.extend_from_slice(&[0.0, 0.0, 0.8, 0.0, 0.0, 0.0]);
+        }
+        let output = resampler.process(&input);
+        assert!(output.iter().any(|sample| sample.abs() > 0.2), "{output:?}");
+    }
+
+    #[test]
+    fn agc_mengangkat_mic_kecil_tanpa_meledakkan_sunyi() {
+        let mut agc = MicAgc::new();
+        // Sunyi total: gain tetap 1 (noise gate).
+        let mut silence = vec![0.0f32; 960];
+        for _ in 0..50 {
+            agc.process(&mut silence, 1.0);
+        }
+        assert_eq!(agc.current_gain(), 1.0);
+        // Bicara kecil peak 0,05: gain naik mendekati batas 3x.
+        let mut gain = 1.0;
+        for _ in 0..200 {
+            let mut block = vec![0.05f32; 960];
+            gain = agc.process(&mut block, 1.0);
+            assert!(block.iter().all(|sample| sample.abs() <= 1.0));
+        }
+        assert!(gain > 2.0, "gain AGC {gain}");
+        // Slider sudah 300%: AGC tidak menumpuk lagi.
+        let mut agc = MicAgc::new();
+        for _ in 0..200 {
+            let mut block = vec![0.05f32; 960];
+            agc.process(&mut block, 3.0);
+        }
+        assert_eq!(agc.current_gain(), 1.0);
+    }
+
+    #[test]
+    fn time_stretch_mempertahankan_pitch_dan_durasi() {
+        // Sinus 440 Hz stereo 1 detik.
+        let make = || {
+            let mut samples = Vec::new();
+            for frame in 0..48_000 {
+                let value =
+                    (2.0 * std::f32::consts::PI * 440.0 * frame as f32 / 48_000.0).sin() * 0.5;
+                samples.push(value);
+                samples.push(value);
+            }
+            samples
+        };
+        for (speed, expected_frames) in [(2.0, 24_000usize), (0.5, 96_000), (1.5, 32_000)] {
+            let mut stretch = StereoTimeStretch::new(speed);
+            let input = make();
+            for chunk in input.chunks(4_800) {
+                stretch.push(chunk);
+            }
+            stretch.finish();
+            let output = stretch.take_output();
+            let frames = output.len() / 2;
+            assert!(
+                frames.abs_diff(expected_frames) < 1_024,
+                "speed {speed}: {frames} frame, perlu ~{expected_frames}"
+            );
+            // Pitch tetap ~440 Hz: hitung zero-crossing kanal kiri
+            // di tengah keluaran.
+            let middle = &output[output.len() / 4..output.len() * 3 / 4];
+            let crossings = middle
+                .iter()
+                .step_by(2)
+                .collect::<Vec<_>>()
+                .windows(2)
+                .filter(|pair| pair[0].signum() != pair[1].signum())
+                .count();
+            let seconds = (middle.len() / 2) as f64 / 48_000.0;
+            let freq = crossings as f64 / 2.0 / seconds;
+            assert!((freq - 440.0).abs() < 60.0, "speed {speed} pitch {freq} Hz");
+        }
+        // 1x pass-through persis.
+        let mut stretch = StereoTimeStretch::new(1.0);
+        stretch.push(&[0.1, -0.1, 0.2, -0.2]);
+        stretch.finish();
+        assert_eq!(stretch.take_output(), vec![0.1, -0.1, 0.2, -0.2]);
     }
 }

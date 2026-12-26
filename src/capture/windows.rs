@@ -38,6 +38,7 @@ fn win_error(stage: &str, error: windows::core::Error) -> String {
 }
 
 pub fn windows_build_number() -> u32 {
+    // SAFETY: pemanggilan Win32/COM dengan handle milik proses ini; argumen pointer/string valid selama pemanggilan sinkron dan handle dibebaskan berpasangan pada jalur yang sama.
     unsafe {
         let mut buffer = [0u16; 32];
         let mut bytes = (buffer.len() * 2) as u32;
@@ -184,6 +185,7 @@ fn mask_bit(mask: &Option<(u32, u32, Vec<u8>)>, x: u32, y: u32) -> bool {
         .unwrap_or(false)
 }
 
+// SAFETY: GDI: handle dibuat dan dibebaskan berpasangan di jalur ini; pointer piksel/DIB valid selama pemanggilan sinkron dan ukuran buffer sesuai dimensi bitmap.
 unsafe fn cleanup_icon_bitmaps(icon: &ICONINFO) {
     // SAFETY: dipanggil tepat sekali untuk bitmap hasil
     // GetIconInfo yang belum dibebaskan.
@@ -197,6 +199,7 @@ unsafe fn cleanup_icon_bitmaps(icon: &ICONINFO) {
     }
 }
 
+// SAFETY: GDI: handle dibuat dan dibebaskan berpasangan di jalur ini; pointer piksel/DIB valid selama pemanggilan sinkron dan ukuran buffer sesuai dimensi bitmap.
 unsafe fn bitmap_dimensions(bitmap: HBITMAP) -> Option<(u32, u32)> {
     // SAFETY: GetObjectW menulis BITMAP ke buffer seukuran
     // struct; handle berasal dari GetIconInfo.
@@ -217,6 +220,7 @@ unsafe fn bitmap_dimensions(bitmap: HBITMAP) -> Option<(u32, u32)> {
     }
 }
 
+// SAFETY: GDI: handle dibuat dan dibebaskan berpasangan di jalur ini; pointer piksel/DIB valid selama pemanggilan sinkron dan ukuran buffer sesuai dimensi bitmap.
 unsafe fn read_bitmap_32(
     dc: windows::Win32::Graphics::Gdi::HDC,
     bitmap: HBITMAP,
@@ -258,6 +262,7 @@ unsafe fn read_bitmap_32(
     }
 }
 
+// SAFETY: GDI: handle dibuat dan dibebaskan berpasangan di jalur ini; pointer piksel/DIB valid selama pemanggilan sinkron dan ukuran buffer sesuai dimensi bitmap.
 unsafe fn read_bitmap_1bpp(
     dc: windows::Win32::Graphics::Gdi::HDC,
     bitmap: HBITMAP,
@@ -321,6 +326,7 @@ pub fn capture_with_fallback(
 }
 
 fn create_d3d_device() -> Result<(ID3D11Device, ID3D11DeviceContext), String> {
+    // SAFETY: DXGI/D3D11: interface COM dimiliki lokal; tekstur ter-Map hanya dibaca sebelum Unmap pada jalur yang sama.
     unsafe {
         for driver in [D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP] {
             let mut device = None;
@@ -353,6 +359,7 @@ fn create_d3d_device() -> Result<(ID3D11Device, ID3D11DeviceContext), String> {
 fn create_d3d_device_for_adapter(
     adapter: &IDXGIAdapter1,
 ) -> Result<(ID3D11Device, ID3D11DeviceContext), String> {
+    // SAFETY: DXGI/D3D11: interface COM dimiliki lokal; tekstur ter-Map hanya dibaca sebelum Unmap pada jalur yang sama.
     unsafe {
         let adapter: IDXGIAdapter = adapter
             .cast()
@@ -399,6 +406,7 @@ fn copy_texture_rows(
     staging_cache: &RefCell<Option<ID3D11Texture2D>>,
     mut write_row: impl FnMut(usize, &[u8]),
 ) -> Result<(), String> {
+    // SAFETY: DXGI/D3D11: interface COM dimiliki lokal; tekstur ter-Map hanya dibaca sebelum Unmap pada jalur yang sama.
     unsafe {
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         texture.GetDesc(&mut desc);
@@ -411,17 +419,20 @@ fn copy_texture_rows(
         {
             return Err("Area capture berada di luar tekstur sumber".to_string());
         }
+        // RC9: staging hanya sebesar area crop (bukan tekstur
+        // penuh), copy GPU per frame jauh lebih kecil untuk
+        // rekam area di iGPU lama.
         let staging = {
             let mut cache = staging_cache.borrow_mut();
             let reusable = cache.as_ref().is_some_and(|existing| {
                 let mut existing_desc = D3D11_TEXTURE2D_DESC::default();
                 existing.GetDesc(&mut existing_desc);
-                existing_desc.Width == desc.Width && existing_desc.Height == desc.Height
+                existing_desc.Width == crop.width && existing_desc.Height == crop.height
             });
             if !reusable {
                 let staging_desc = D3D11_TEXTURE2D_DESC {
-                    Width: desc.Width,
-                    Height: desc.Height,
+                    Width: crop.width,
+                    Height: crop.height,
                     MipLevels: 1,
                     ArraySize: 1,
                     Format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -445,19 +456,25 @@ fn copy_texture_rows(
                 .ok_or_else(|| "Tekstur staging kosong".to_string())?
                 .clone()
         };
-        context.CopyResource(&staging, texture);
+        let source_box = D3D11_BOX {
+            left: crop.x as u32,
+            top: crop.y as u32,
+            front: 0,
+            right: crop.right() as u32,
+            bottom: crop.bottom() as u32,
+            back: 1,
+        };
+        context.CopySubresourceRegion(&staging, 0, 0, 0, 0, texture, 0, Some(&source_box));
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
         context
             .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
             .map_err(|error| format!("Tekstur capture gagal dibaca: {error}"))?;
-        if mapped.pData.is_null() || (mapped.RowPitch as usize) < desc.Width as usize * 4 {
+        if mapped.pData.is_null() || (mapped.RowPitch as usize) < crop.width as usize * 4 {
             context.Unmap(&staging, 0);
             return Err("Tekstur capture terpetakan tidak valid".to_string());
         }
         for row_index in 0..crop.height as usize {
-            let y = crop.y as usize + row_index;
-            let row =
-                (mapped.pData as *const u8).add(y * mapped.RowPitch as usize + crop.x as usize * 4);
+            let row = (mapped.pData as *const u8).add(row_index * mapped.RowPitch as usize);
             write_row(
                 row_index,
                 std::slice::from_raw_parts(row, crop.width as usize * 4),
@@ -558,6 +575,7 @@ fn texture_to_image(
 }
 
 pub fn capture_dxgi(rect: Rect) -> Result<ImageBuffer, String> {
+    // SAFETY: DXGI/D3D11: interface COM dimiliki lokal; tekstur ter-Map hanya dibaca sebelum Unmap pada jalur yang sama.
     unsafe {
         let factory: IDXGIFactory1 =
             CreateDXGIFactory1().map_err(|error| format!("DXGI factory gagal: {error}"))?;
@@ -629,6 +647,7 @@ fn capture_wgc_target(
     include_cursor: bool,
     window: Option<HWND>,
 ) -> Result<ImageBuffer, String> {
+    // SAFETY: pemanggilan Win32/COM dengan handle milik proses ini; argumen pointer/string valid selama pemanggilan sinkron dan handle dibebaskan berpasangan pada jalur yang sama.
     unsafe {
         let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
             .map_err(|error| format!("Interop WGC tidak tersedia: {error}"))?;
@@ -736,7 +755,7 @@ fn capture_wgc_target(
     }
 }
 
-pub enum VideoCaptureSession {
+enum SessionInner {
     Wgc {
         device: ID3D11Device,
         context: ID3D11DeviceContext,
@@ -762,6 +781,18 @@ pub enum VideoCaptureSession {
     },
 }
 
+/// Sesi capture video dengan reopen otomatis RC9: menyimpan
+/// parameter pembukaan agar ACCESS_LOST dapat membuka ulang
+/// sesi yang sama tanpa campur tangan pemanggil.
+pub struct VideoCaptureSession {
+    inner: Option<SessionInner>,
+    rect: Rect,
+    include_cursor: bool,
+    gdi: fn(Rect, bool) -> Result<ImageBuffer, String>,
+    backend: CaptureBackend,
+    reopen_count: u32,
+}
+
 impl VideoCaptureSession {
     pub fn open(
         rect: Rect,
@@ -773,21 +804,74 @@ impl VideoCaptureSession {
             let result = match backend {
                 CaptureBackend::WindowsGraphicsCapture => Self::open_wgc(rect, include_cursor),
                 CaptureBackend::DxgiDesktopDuplication => Self::open_dxgi(rect, include_cursor),
-                CaptureBackend::GdiBitBlt => Ok(Self::Gdi {
+                CaptureBackend::GdiBitBlt => Ok(SessionInner::Gdi {
                     rect,
                     include_cursor,
                     capture: gdi,
                 }),
             };
             match result {
-                Ok(session) => return Ok((session, backend)),
+                Ok(inner) => {
+                    return Ok((
+                        Self {
+                            inner: Some(inner),
+                            rect,
+                            include_cursor,
+                            gdi,
+                            backend,
+                            reopen_count: 0,
+                        },
+                        backend,
+                    ));
+                }
                 Err(error) => errors.push(format!("{}: {error}", backend.name())),
             }
         }
         Err(errors.join("; "))
     }
 
-    fn open_wgc(rect: Rect, include_cursor: bool) -> Result<Self, String> {
+    pub fn backend(&self) -> CaptureBackend {
+        self.backend
+    }
+
+    pub fn reopen_count(&self) -> u32 {
+        self.reopen_count
+    }
+
+    /// RC9 M1/S052: buka ulang sesi sesudah ACCESS_LOST (lock
+    /// layar, UAC, ganti resolusi/monitor). Dicoba beberapa kali
+    /// dengan jeda naik karena desktop baru biasanya butuh
+    /// sesaat; backend boleh turun (WGC->DXGI->GDI) mengikuti
+    /// rantai yang sama dengan pembukaan awal.
+    fn reopen(&mut self) -> Result<(), String> {
+        let mut last_error = String::new();
+        for attempt in 0..4 {
+            if attempt > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(150 * attempt));
+            }
+            match Self::open(self.rect, self.include_cursor, self.gdi) {
+                Ok((session, backend)) => {
+                    crate::logging::log(&format!(
+                        "capture: sesi dibuka ulang sesudah ACCESS_LOST (percobaan {}, backend {})",
+                        attempt + 1,
+                        backend.name()
+                    ));
+                    let mut session = session;
+                    self.inner = session.inner.take();
+                    self.backend = backend;
+                    self.reopen_count += 1;
+                    return Ok(());
+                }
+                Err(error) => last_error = error,
+            }
+        }
+        Err(format!(
+            "Sesi capture hilang (ACCESS_LOST) dan gagal dibuka ulang: {last_error}"
+        ))
+    }
+
+    fn open_wgc(rect: Rect, include_cursor: bool) -> Result<SessionInner, String> {
+        // SAFETY: Win32 UI/shell: handle milik proses ini atau diterima dari OS selama pemanggilan; string UTF-16 null-terminated dan hidup selama pemanggilan sinkron.
         unsafe {
             let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
                 .map_err(|error| win_error("Interop WGC tidak tersedia", error))?;
@@ -851,7 +935,7 @@ impl VideoCaptureSession {
             session
                 .StartCapture()
                 .map_err(|error| win_error("WGC gagal mulai", error))?;
-            Ok(Self::Wgc {
+            Ok(SessionInner::Wgc {
                 device,
                 context,
                 pool,
@@ -863,7 +947,8 @@ impl VideoCaptureSession {
         }
     }
 
-    fn open_dxgi(rect: Rect, include_cursor: bool) -> Result<Self, String> {
+    fn open_dxgi(rect: Rect, include_cursor: bool) -> Result<SessionInner, String> {
+        // SAFETY: DXGI/D3D11: interface COM dimiliki lokal; tekstur ter-Map hanya dibaca sebelum Unmap pada jalur yang sama.
         unsafe {
             let factory: IDXGIFactory1 =
                 CreateDXGIFactory1().map_err(|error| win_error("DXGI factory gagal", error))?;
@@ -894,7 +979,7 @@ impl VideoCaptureSession {
                     let duplication = output1
                         .DuplicateOutput(&device)
                         .map_err(|error| win_error("Desktop Duplication gagal", error))?;
-                    return Ok(Self::Dxgi {
+                    return Ok(SessionInner::Dxgi {
                         device,
                         context,
                         duplication,
@@ -912,7 +997,7 @@ impl VideoCaptureSession {
     /// Frame berikutnya sebagai ImageBuffer baru. `Ok(None)` berarti
     /// desktop idle (tidak ada frame baru): pemanggil mengirim ulang NV12
     /// terakhir yang sudah dikonversi, bukan mengonversi ulang.
-    pub fn next_frame(&self) -> Result<Option<ImageBuffer>, String> {
+    pub fn next_frame(&mut self) -> Result<Option<ImageBuffer>, String> {
         let mut out = None;
         if self.next_frame_into(&mut out)? {
             Ok(out)
@@ -924,7 +1009,7 @@ impl VideoCaptureSession {
     /// Frame berikutnya ke ImageBuffer milik pemanggil yang dipakai ulang
     /// (tanpa alokasi frame baru). Mengembalikan `false` saat idle; isi
     /// `out` tidak berubah sehingga frame terakhir tetap dapat dipakai.
-    pub fn next_frame_into(&self, out: &mut Option<ImageBuffer>) -> Result<bool, String> {
+    pub fn next_frame_into(&mut self, out: &mut Option<ImageBuffer>) -> Result<bool, String> {
         self.next_frame_sink(FrameSink::Rgba(out))
             .map(|info| info.is_some())
     }
@@ -932,14 +1017,42 @@ impl VideoCaptureSession {
     /// Frame berikutnya sebagai BGRA rapat ke buffer pemanggil yang dipakai
     /// ulang: jalur rekam tercepat menuju `Nv12FrameCache::convert_bgra`,
     /// tanpa perantara RGBA. `Ok(None)` berarti idle.
-    pub fn next_frame_bgra_into(&self, out: &mut Vec<u8>) -> Result<Option<BgraFrameInfo>, String> {
+    pub fn next_frame_bgra_into(
+        &mut self,
+        out: &mut Vec<u8>,
+    ) -> Result<Option<BgraFrameInfo>, String> {
         self.next_frame_sink(FrameSink::Bgra(out))
     }
 
-    fn next_frame_sink(&self, mut sink: FrameSink<'_>) -> Result<Option<BgraFrameInfo>, String> {
+    fn next_frame_sink(
+        &mut self,
+        mut sink: FrameSink<'_>,
+    ) -> Result<Option<BgraFrameInfo>, String> {
+        let result = self.next_frame_sink_inner(&mut sink);
+        match result {
+            Err(error) if is_access_lost(&error) => {
+                // M1/S052: jangan freeze frame selamanya. Buka
+                // ulang sesi; sukses = idle satu slot (frame
+                // terakhir dipakai), gagal = error jelas ke
+                // pemanggil agar rekaman berhenti aman.
+                crate::logging::log(&format!(
+                    "capture: ACCESS_LOST terdeteksi ({error}), membuka ulang sesi"
+                ));
+                self.reopen()?;
+                Ok(None)
+            }
+            other => other,
+        }
+    }
+
+    fn next_frame_sink_inner(
+        &self,
+        sink: &mut FrameSink<'_>,
+    ) -> Result<Option<BgraFrameInfo>, String> {
+        // SAFETY: DXGI/D3D11: interface COM dimiliki lokal; tekstur ter-Map hanya dibaca sebelum Unmap pada jalur yang sama.
         unsafe {
-            match self {
-                Self::Wgc {
+            match &self.inner {
+                Some(SessionInner::Wgc {
                     device,
                     context,
                     pool,
@@ -947,7 +1060,7 @@ impl VideoCaptureSession {
                     monitor_rect,
                     staging,
                     ..
-                } => {
+                }) => {
                     let Ok(frame) = pool.TryGetNextFrame() else {
                         return Ok(None);
                     };
@@ -977,7 +1090,7 @@ impl VideoCaptureSession {
                     let _ = frame.Close();
                     result.map(Some)
                 }
-                Self::Dxgi {
+                Some(SessionInner::Dxgi {
                     device,
                     context,
                     duplication,
@@ -985,7 +1098,7 @@ impl VideoCaptureSession {
                     output_rect,
                     staging,
                     include_cursor,
-                } => {
+                }) => {
                     let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
                     let mut resource = None;
                     match duplication.AcquireNextFrame(0, &mut info, &mut resource) {
@@ -1004,7 +1117,7 @@ impl VideoCaptureSession {
                             ));
                         }
                     }
-                    if info.AccumulatedFrames == 0 && !include_cursor {
+                    if info.AccumulatedFrames == 0 && !*include_cursor {
                         // Hanya pointer yang bergerak / tidak ada present
                         // baru: perlakukan sebagai idle.
                         let _ = duplication.ReleaseFrame();
@@ -1038,11 +1151,11 @@ impl VideoCaptureSession {
                     let _ = duplication.ReleaseFrame();
                     result.map(Some)
                 }
-                Self::Gdi {
+                Some(SessionInner::Gdi {
                     rect,
                     include_cursor,
                     capture,
-                } => {
+                }) => {
                     // GDI tidak memberi sinyal idle; selalu frame baru.
                     let image = capture(*rect, *include_cursor)?;
                     let info = BgraFrameInfo {
@@ -1051,7 +1164,7 @@ impl VideoCaptureSession {
                         stride: image.width as usize * 4,
                     };
                     match sink {
-                        FrameSink::Rgba(out) => *out = Some(image),
+                        FrameSink::Rgba(out) => **out = Some(image),
                         FrameSink::Bgra(out) => {
                             out.resize(image.rgba.len(), 0);
                             for (dst, src) in out
@@ -1069,9 +1182,21 @@ impl VideoCaptureSession {
                     }
                     Ok(Some(info))
                 }
+                None => Err("Sesi capture sudah ditutup".to_string()),
             }
         }
     }
+}
+
+/// ACCESS_LOST / device removed / device reset: sesi duplikasi
+/// tidak valid lagi dan wajib dibuka ulang. Dicocokkan dari
+/// HRESULT pada pesan error jalur capture.
+fn is_access_lost(error: &str) -> bool {
+    // DXGI_ERROR_ACCESS_LOST 0x887A0026, DEVICE_REMOVED
+    // 0x887A0005, DEVICE_RESET 0x887A0007, DEVICE_HUNG 0x887A0006.
+    ["0x887A0026", "0x887A0005", "0x887A0007", "0x887A0006"]
+        .iter()
+        .any(|code| error.contains(code))
 }
 
 enum FrameSink<'a> {
@@ -1120,7 +1245,7 @@ impl FrameSink<'_> {
 
 impl Drop for VideoCaptureSession {
     fn drop(&mut self) {
-        if let Self::Wgc { pool, session, .. } = self {
+        if let Some(SessionInner::Wgc { pool, session, .. }) = &self.inner {
             let _ = session.Close();
             let _ = pool.Close();
         }

@@ -40,6 +40,7 @@ struct MixFormat(*mut WAVEFORMATEX);
 impl Drop for MixFormat {
     fn drop(&mut self) {
         if !self.0.is_null() {
+            // SAFETY: COM/Media Foundation di thread ini; interface dimiliki lokal dan dilepas (Drop/Release) pada jalur yang sama, pointer buffer valid selama pemanggilan sinkron.
             unsafe { CoTaskMemFree(Some(self.0 as *const _)) };
         }
     }
@@ -181,6 +182,31 @@ pub fn list_audio_devices(capture: bool) -> Vec<AudioDeviceInfo> {
             });
         }
         devices
+    }
+}
+
+/// Level volume endpoint mikrofon di Windows (0.0..=1.0),
+/// untuk petunjuk Pre-Record RC9 bila level mic Windows < 50%
+/// (penyebab umum suara mic kecil walau slider aplikasi penuh).
+/// `None` bila perangkat/endpoint tidak terbaca.
+pub fn microphone_endpoint_volume(device_id: &str) -> Option<f32> {
+    // SAFETY: antarmuka COM dimiliki lokal.
+    unsafe {
+        init_com().ok()?;
+        let enumerator = device_enumerator().ok()?;
+        let device = if device_id.trim().is_empty() {
+            enumerator
+                .GetDefaultAudioEndpoint(eCapture, eConsole)
+                .ok()?
+        } else {
+            let wide: Vec<u16> = device_id.encode_utf16().chain([0]).collect();
+            enumerator
+                .GetDevice(windows::core::PCWSTR(wide.as_ptr()))
+                .ok()?
+        };
+        let volume: windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume =
+            device.Activate(CLSCTX_ALL, None).ok()?;
+        volume.GetMasterVolumeLevelScalar().ok()
     }
 }
 
@@ -348,6 +374,7 @@ impl WasapiCapture {
     /// sebagai Err ber-HRESULT agar pemanggil berhenti memakai device ini
     /// dan beralih ke silence, bukan membaca paket rusak berulang kali.
     pub fn read_normalized_status(&self) -> Result<AudioRead, String> {
+        // SAFETY: WASAPI: interface COM dimiliki thread audio ini; buffer perangkat hanya diakses antara GetBuffer/ReleaseBuffer.
         unsafe {
             let mut read = AudioRead::default();
             loop {
@@ -421,6 +448,7 @@ impl WasapiCapture {
 
 impl Drop for WasapiCapture {
     fn drop(&mut self) {
+        // SAFETY: WASAPI: interface COM dimiliki thread audio ini; buffer perangkat hanya diakses antara GetBuffer/ReleaseBuffer.
         unsafe {
             if let Err(error) = self.client.Stop() {
                 crate::logging::log(&format!(

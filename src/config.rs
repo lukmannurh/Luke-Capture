@@ -149,8 +149,13 @@ pub struct RecordingConfig {
     pub system_audio: bool,
     pub microphone: bool,
     pub countdown_seconds: u32,
-    /// Volume mikrofon Pre-Record 0-150% (100 = normal, >100 boost).
+    /// Volume mikrofon Pre-Record 0-300% RC9 (100 = normal,
+    /// 150-300 = boost untuk mic internal laptop tua).
     pub microphone_volume_percent: u32,
+    /// AGC/auto-boost mic ringan RC9 (default ON): mengangkat
+    /// suara mic kecil otomatis, total gain dibatasi 300%.
+    #[serde(default = "default_true")]
+    pub microphone_agc: bool,
     /// Volume suara sistem Pre-Record 0-150%.
     pub system_volume_percent: u32,
     pub microphone_muted: bool,
@@ -227,6 +232,7 @@ impl Default for RecordingConfig {
             microphone: false,
             countdown_seconds: 0,
             microphone_volume_percent: 100,
+            microphone_agc: true,
             system_volume_percent: 100,
             microphone_muted: false,
             system_muted: false,
@@ -296,6 +302,7 @@ const KNOWN_RECORDING_KEYS: &[&str] = &[
     "microphone",
     "countdown_seconds",
     "microphone_volume_percent",
+    "microphone_agc",
     "system_volume_percent",
     "microphone_muted",
     "system_muted",
@@ -387,12 +394,16 @@ impl ConfigLoad {
                 backup_path,
                 error,
             } => Some(format!(
-                "Berkas konfigurasi tidak dapat dibaca:\n{}\n\nError TOML:\n{error}\n\nSalinan cadangan: {}\n\nPengaturan Anda BELUM diubah atau ditimpa. Perbaiki berkas itu secara manual, atau pilih Reset ke Default untuk menulis ulang konfigurasi bawaan (cadangan tetap disimpan).",
+                // RC9 M3: sebut eksplisit berkas cadangan .bak dan
+                // path lengkapnya dalam satu-satunya dialog ini.
+                "Berkas konfigurasi tidak dapat dibaca:\n{}\n\nError TOML:\n{error}\n\nSalinan cadangan (.bak) sudah dibuat di:\n{}\n\nPengaturan Anda BELUM diubah atau ditimpa. Perbaiki berkas itu secara manual, atau pilih Reset ke Default untuk menulis ulang konfigurasi bawaan (berkas .bak tetap disimpan).",
                 path.display(),
                 backup_path
                     .as_ref()
                     .map(|path| path.display().to_string())
-                    .unwrap_or_else(|| "(gagal dibuat)".to_string())
+                    .unwrap_or_else(|| {
+                        format!("{} (gagal dibuat)", config_backup_path(path).display())
+                    })
             )),
             Self::IoError { path, error } => Some(format!(
                 "Berkas konfigurasi tidak dapat diakses:\n{}\n\n{error}\n\nPengaturan Anda belum diubah.",
@@ -491,7 +502,7 @@ impl Config {
     /// saat load (fps = 999 tidak lagi lolos sampai halaman
     /// Pengaturan dibuka), dan kunci asing diperingatkan di log,
     /// bukan dibuang diam-diam. Keduanya non-blocking: config tetap
-    /// dimuat. Volume audio di-clamp 0-150% dengan cara yang sama.
+    /// dimuat. Volume mic di-clamp 0-300%, sistem 0-150%.
     pub fn parse(text: &str) -> Result<Self, ConfigError> {
         let mut config: Self = toml::from_str(text)?;
         let clamped = clamp_fps(config.recording.fps);
@@ -502,10 +513,29 @@ impl Config {
             ));
             config.recording.fps = clamped;
         }
-        config.recording.microphone_volume_percent =
-            crate::audio::clamp_volume_percent(config.recording.microphone_volume_percent);
-        config.recording.system_volume_percent =
-            crate::audio::clamp_volume_percent(config.recording.system_volume_percent);
+        // RC9 S155/S153: clamp volume dicatat di log seperti clamp
+        // fps di atas, bukan diam-diam.
+        for (field, value, max_percent) in [
+            (
+                "recording.microphone_volume_percent",
+                &mut config.recording.microphone_volume_percent,
+                crate::audio::MAX_MIC_VOLUME_PERCENT,
+            ),
+            (
+                "recording.system_volume_percent",
+                &mut config.recording.system_volume_percent,
+                crate::audio::MAX_VOLUME_PERCENT,
+            ),
+        ] {
+            let clamped = (*value).min(max_percent);
+            if clamped != *value {
+                crate::logging::log(&format!(
+                    "config: {field}={} di luar rentang 0-{max_percent}%, di-clamp ke {clamped}",
+                    *value
+                ));
+                *value = clamped;
+            }
+        }
         if let Some(warning) = unknown_keys_warning(text) {
             crate::logging::log(&warning);
         }
@@ -562,7 +592,7 @@ impl Config {
         let mut clamped = self.clone();
         clamped.recording.fps = clamp_fps(clamped.recording.fps);
         clamped.recording.microphone_volume_percent =
-            crate::audio::clamp_volume_percent(clamped.recording.microphone_volume_percent);
+            crate::audio::clamp_mic_volume_percent(clamped.recording.microphone_volume_percent);
         clamped.recording.system_volume_percent =
             crate::audio::clamp_volume_percent(clamped.recording.system_volume_percent);
         let text = toml::to_string_pretty(&clamped)?;
@@ -1007,10 +1037,12 @@ pub fn translate(language: Language, key: TextKey) -> &'static str {
         (En, CheckUpdate) => "Check for Updates",
         (Id, Quit) => "Keluar",
         (En, Quit) => "Quit",
-        (Id, Back) => "← Kembali",
-        (En, Back) => "← Back",
-        (Id, MainMenu) => "← Menu Utama",
-        (En, MainMenu) => "← Main Menu",
+        // RC9 5.4: label tanpa panah; ikon vektor HubIcon::Back di
+        // tombol yang menggambar panahnya (dulu "← ← Kembali" ganda).
+        (Id, Back) => "Kembali",
+        (En, Back) => "Back",
+        (Id, MainMenu) => "Menu Utama",
+        (En, MainMenu) => "Main Menu",
         (Id, FooterCloseQuits) => "Menutup jendela akan menutup Luke Capture sepenuhnya.",
         (En, FooterCloseQuits) => "Closing the window quits Luke Capture completely.",
         (Id, FooterCloseToTray) => {
@@ -1696,12 +1728,12 @@ mod tests {
         assert_eq!(parsed.recording.system_volume_percent, 100);
         assert!(!parsed.recording.microphone_muted);
         assert!(!parsed.recording.system_muted);
-        // Di luar 0-150% di-clamp saat load.
+        // Di luar batas (mic 300%, sistem 150%) di-clamp saat load.
         let parsed = Config::parse(
             "[recording]\nmicrophone_volume_percent = 999\nsystem_volume_percent = 150\nmicrophone_muted = true\n",
         )
         .unwrap();
-        assert_eq!(parsed.recording.microphone_volume_percent, 150);
+        assert_eq!(parsed.recording.microphone_volume_percent, 300);
         assert_eq!(parsed.recording.system_volume_percent, 150);
         assert!(parsed.recording.microphone_muted);
         // Kunci volume dikenal, bukan kunci asing.

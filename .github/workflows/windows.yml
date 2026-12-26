@@ -385,6 +385,58 @@ jobs:
             if ($p.ExitCode -ne 0) { throw "trim-test $mp4 gagal $($p.ExitCode): $text" }
           }
 
+      - name: Export native trim+crop+volume+speed tanpa FFmpeg (RC9)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # Sumber sintetis 640x360 3 detik dibuat aplikasi sendiri;
+          # export native MF: trim 0,5-2,5, potong tengah
+          # 1,2-1,5, crop 480x270, volume 50%, speed 1,5x.
+          # Hasil diharapkan ~1,13 detik, 480x270, h264+aac.
+          $outPath = Join-Path (Get-Location) 'export-native.mp4'
+          $p = Start-Process -FilePath dist/LukeCapture.exe -ArgumentList @('--export-test', $outPath) -PassThru -WindowStyle Hidden -RedirectStandardOutput export-out.txt -RedirectStandardError export-err.txt
+          if (-not $p.WaitForExit(120000)) { $p.Kill(); throw "export-test timeout 120s" }
+          $text = ((Get-Content export-out.txt -Raw -ErrorAction SilentlyContinue) + (Get-Content export-err.txt -Raw -ErrorAction SilentlyContinue))
+          Write-Host "export-test (exit $($p.ExitCode)): $text"
+          if ($p.ExitCode -ne 0) {
+            $appLog = Join-Path $env:APPDATA 'LukeCapture\logs\luke-capture.log'
+            if (Test-Path $appLog) { Write-Host '--- app log (tail) ---'; Get-Content $appLog -Tail 20 | Write-Host }
+            throw "export-test gagal $($p.ExitCode): $text"
+          }
+          if (-not (Test-Path $outPath)) { throw "export output tidak terbuat" }
+          $probeJson = ffprobe -v error -show_entries stream=codec_type,codec_name,width,height,sample_rate,channels -show_entries format=duration,size -of json $outPath
+          if ($LASTEXITCODE -ne 0) { throw "ffprobe export gagal" }
+          $probe = $probeJson | ConvertFrom-Json
+          Write-Host "ffprobe export-native.mp4: $probeJson"
+          $video = @($probe.streams | Where-Object codec_type -eq 'video')
+          $audio = @($probe.streams | Where-Object codec_type -eq 'audio')
+          if ($video.Count -ne 1 -or $video[0].codec_name -ne 'h264') { throw "export: stream video bukan 1x h264" }
+          if ($video[0].width -ne 480 -or $video[0].height -ne 270) { throw "export: dimensi $($video[0].width)x$($video[0].height) != 480x270 (crop gagal)" }
+          if ($audio.Count -ne 1 -or $audio[0].codec_name -ne 'aac') { throw "export: stream audio bukan 1x aac" }
+          $duration = [double]$probe.format.duration
+          if ($duration -lt 0.85 -or $duration -gt 1.45) { throw "export: durasi $duration detik di luar 0.85-1.45 (trim+potong+speed gagal)" }
+          $decodeLog = ffmpeg -v error -i $outPath -f null - 2>&1
+          if ($LASTEXITCODE -ne 0) { throw "ffmpeg decode export gagal: $decodeLog" }
+          if ($decodeLog) { throw "ffmpeg decode export menulis error: $decodeLog" }
+          Write-Host "Export native OK: h264 480x270 ${duration}s aac"
+
+      - name: Tidak ada .lcmeta.json di sebelah MP4 (RC9 S030/S032)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # Sidecar default di %APPDATA%\LukeCapture\meta, BUKAN di
+          # folder hasil: encode/export CI tidak boleh meninggalkan
+          # .lcmeta.json di sebelah .mp4 mana pun di workspace.
+          $sidecars = @(Get-ChildItem -Path . -Filter '*.lcmeta.json' -File -ErrorAction SilentlyContinue)
+          if ($sidecars.Count -gt 0) {
+            throw ".lcmeta.json ditemukan di sebelah MP4: $($sidecars.Name -join ', ')"
+          }
+          foreach ($mp4 in @('encode-video-only.mp4', 'encode-video-audio.mp4', 'export-native.mp4')) {
+            $sidecar = [System.IO.Path]::ChangeExtension((Join-Path (Get-Location) $mp4), 'lcmeta.json')
+            if (Test-Path $sidecar) { throw "Sidecar di sebelah ${mp4}: $sidecar" }
+          }
+          Write-Host 'OK: tidak ada .lcmeta.json di sebelah MP4 hasil encode/export'
+
       - name: Build installer and test in-place upgrade from previous RC
         shell: pwsh
         env:
@@ -460,6 +512,19 @@ jobs:
           # TIDAK boleh terhapus uninstall.
           $iss = Get-Content packaging/LukeCapture.iss -Raw
           if ($iss -notmatch 'DisableDirPage=no') { throw 'DisableDirPage=no hilang dari LukeCapture.iss' }
+          # RC9 master 4: dialog bahasa selalu tampil, Indonesian.isl
+          # dibundel, default media mengikuti folder instalasi.
+          if ($iss -notmatch 'ShowLanguageDialog=yes') { throw 'ShowLanguageDialog=yes hilang (RC9 master 4)' }
+          if ($iss -notmatch 'Name: "indonesian"; MessagesFile: "Indonesian.isl"') { throw 'Bahasa indonesian tidak terdaftar di [Languages]' }
+          if ($iss -notmatch 'Name: "english"') { throw 'Bahasa english tidak terdaftar di [Languages]' }
+          if (-not (Test-Path packaging/Indonesian.isl)) { throw 'packaging/Indonesian.isl tidak ada' }
+          $isl = Get-Content packaging/Indonesian.isl -Raw
+          foreach ($key in @('WelcomeLabel1', 'WizardSelectDir', 'WizardSelectTasks', 'WizardReady', 'WizardInstalling', 'FinishedHeadingLabel', 'SelectLanguageTitle')) {
+            if ($isl -notmatch "(?m)^$key=") { throw "Indonesian.isl tanpa kunci $key" }
+          }
+          if ($iss -notmatch 'InstallDirWritable') { throw 'Default media Captures writable hilang dari .iss' }
+          if ($iss -notmatch 'IsProgramFilesPath') { throw 'Pengecualian Program Files hilang dari .iss' }
+          Write-Host 'Installer RC9 OK: ShowLanguageDialog=yes + Indonesian.isl + default media folder instalasi'
           if ($iss -match '(?m)^\[UninstallDelete\]') { throw 'UninstallDelete terlarang: media pengguna bisa terhapus' }
           New-Item -ItemType Directory -Force (Join-Path $installDir 'Captures') | Out-Null
           'media pengguna' | Out-File -Encoding ascii (Join-Path $installDir 'Captures\media-uji.png')
@@ -518,8 +583,29 @@ jobs:
           }
           Write-Host 'Media aman uninstall instalasi baru OK'
 
-      - name: MSI ProductVersion dan tanpa background persistence (T4, spec 9)
+          # RC9 master 4: bahasa wizard terpilih ditulis ke
+          # config.toml instalasi baru (/LANG=english -> "en",
+          # /LANG=indonesian -> "id"); upgrade tidak menimpa
+          # (dibuktikan uji upgrade di atas).
+          foreach ($langCase in @(@{ Lang = 'english'; Code = 'en' }, @{ Lang = 'indonesian'; Code = 'id' })) {
+            $langDir = Join-Path $env:LOCALAPPDATA "Programs\LukeCapture-CI-Lang-$($langCase.Code)"
+            if (Test-Path $langDir) { Remove-Item $langDir -Recurse -Force }
+            $process = Start-Process $setup -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',"/DIR=$langDir","/LANG=$($langCase.Lang)" -Wait -PassThru
+            if ($process.ExitCode -ne 0) { throw "Fresh install /LANG=$($langCase.Lang) gagal: $($process.ExitCode)" }
+            $langConfig = Get-Content (Join-Path $langDir 'config.toml') -Raw
+            if ($langConfig -notmatch "language\s*=\s*`"$($langCase.Code)`"") {
+              throw "config.toml /LANG=$($langCase.Lang) bukan language=$($langCase.Code): $langConfig"
+            }
+            Write-Host "Bahasa installer $($langCase.Lang) -> config language=$($langCase.Code) OK"
+            $langUninstaller = Get-ChildItem $langDir -Filter 'unins*.exe' | Select-Object -First 1
+            $process = Start-Process $langUninstaller.FullName -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait -PassThru
+            if ($process.ExitCode -ne 0) { throw "Uninstall /LANG=$($langCase.Lang) gagal: $($process.ExitCode)" }
+          }
+
+      - name: MSI ProductVersion, upgrade RC8 ke RC9, tanpa background persistence (T4, RC9 S030)
         shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           $ErrorActionPreference = 'Stop'
           $version = '${{ steps.version.outputs.tag }}'
@@ -546,8 +632,26 @@ jobs:
           if ($productVersion -ne $numeric) { throw "MSI ProductVersion '$productVersion' != '$numeric'" }
           if ($productVersion -eq '1.0.0.1') { throw 'MSI ProductVersion masih hardcoded 1.0.0.1' }
           $msiDir = Join-Path $env:LOCALAPPDATA 'Programs\LukeCapture-MSI-CI'
+          # RC9 S030: upgrade MSI rilis sebelumnya (RC8) -> RC ini
+          # tanpa uninstall manual (MajorUpgrade, UpgradeCode sama).
+          New-Item -ItemType Directory -Force incoming | Out-Null
+          gh release download v2.0.0-rc8 --repo lukmannurh/Luke-Capture --pattern 'LukeCapture-v2.0.0-rc8-windows-x64.msi' --dir incoming
+          if ($LASTEXITCODE -ne 0) { throw 'MSI RC8 tidak dapat diunduh untuk uji upgrade' }
+          $oldMsi = (Resolve-Path 'incoming/LukeCapture-v2.0.0-rc8-windows-x64.msi').Path
+          $process = Start-Process msiexec.exe -ArgumentList '/i',"`"$oldMsi`"",'/qn','/norestart',"INSTALLFOLDER=`"$msiDir`"" -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw "MSI RC8 silent install gagal: $($process.ExitCode)" }
+          $oldVersion = (Get-Item (Join-Path $msiDir 'LukeCapture.exe')).VersionInfo.FileVersion
+          if ($oldVersion -ne '2.0.0.8') { throw "MSI RC8 terpasang versi '$oldVersion', bukan 2.0.0.8" }
+          'hasil pengguna' | Out-File -Encoding ascii (Join-Path $msiDir 'hasil-pengguna.txt')
           $process = Start-Process msiexec.exe -ArgumentList '/i',"`"$((Resolve-Path $msi).Path)`"",'/qn','/norestart',"INSTALLFOLDER=`"$msiDir`"" -Wait -PassThru
-          if ($process.ExitCode -ne 0) { throw "MSI silent install gagal: $($process.ExitCode)" }
+          if ($process.ExitCode -ne 0) { throw "MSI upgrade RC8 -> $version gagal: $($process.ExitCode)" }
+          $newVersion = (Get-Item (Join-Path $msiDir 'LukeCapture.exe')).VersionInfo.FileVersion
+          if ($newVersion -ne $numeric) { throw "Setelah upgrade MSI versi '$newVersion' != '$numeric'" }
+          if (-not (Test-Path (Join-Path $msiDir 'hasil-pengguna.txt'))) { throw 'File hasil pengguna hilang setelah upgrade MSI' }
+          $arpEntries = @(Get-ChildItem 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall' -ErrorAction SilentlyContinue |
+            Where-Object { (Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue).DisplayName -eq 'Luke Capture' })
+          if ($arpEntries.Count -ne 1) { throw "Entri Apps & features Luke Capture setelah upgrade MSI: $($arpEntries.Count), harus 1" }
+          Write-Host "Upgrade MSI RC8 (2.0.0.8) -> $version ($numeric) OK: 1 entri, file pengguna utuh"
           $run = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -ErrorAction SilentlyContinue
           if ($run -and $run.PSObject.Properties.Name -contains 'LukeCapture') { throw 'MSI membuat entri Startup Run' }
           $tasks = @(Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object { $_.TaskName -match 'Luke' })
@@ -592,6 +696,7 @@ jobs:
           [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
           [DllImport("user32.dll")] public static extern void mouse_event(uint flags, uint dx, uint dy, uint data, IntPtr extra);
           [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
+          [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hWnd, IntPtr after, int x, int y, int cx, int cy, uint flags);
           public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
           public static void ClickAt(int x, int y) {
             SetCursorPos(x, y);
@@ -676,7 +781,18 @@ jobs:
             @{ Name = '08-hub-maximized';   Theme = 'light'; Args = @('--hub'); Maximize = $true },
             @{ Name = '09-hub-en';          Theme = 'light'; Args = @('--hub'); Language = 'en' },
             @{ Name = '10-dialog-review';   Theme = 'light'; Args = @('--review', $reviewMp4) },
-            @{ Name = '11-editor-inline-text'; Theme = 'light'; Args = @('--editor', $testPng); InlineText = $true }
+            @{ Name = '11-editor-inline-text'; Theme = 'light'; Args = @('--editor', $testPng); InlineText = $true },
+            # RC9 master 8: Editor 1366x768 & 1024x768 (maximized
+            # dibuka, lalu di-restore ke ukuran persis; inline
+            # text aktif berisi teks + kursor), grid swatches,
+            # Pengaturan + toast simpan, Video Editor (Kembali),
+            # dialog Cek Update.
+            @{ Name = '12-editor-1366x768'; Theme = 'light'; Args = @('--editor', $testPng); InlineText = $true; WindowSize = @(1366, 768) },
+            @{ Name = '13-editor-1024x768'; Theme = 'light'; Args = @('--editor', $testPng); InlineText = $true; WindowSize = @(1024, 768) },
+            @{ Name = '14-editor-swatches'; Theme = 'light'; Args = @('--editor', $testPng); Swatches = $true },
+            @{ Name = '15-pengaturan-toast'; Theme = 'light'; Args = @('--hub', '--settings'); SettingsToast = $true },
+            @{ Name = '16-video-editor'; Theme = 'light'; Args = @('--video-editor', $reviewMp4) },
+            @{ Name = '17-dialog-cek-update'; Theme = 'light'; Args = @('--hub'); UpdateDialog = $true }
           )
           foreach ($shot in $shots) {
             Stop-Luke
@@ -684,7 +800,22 @@ jobs:
             $process = Start-Process -FilePath ci-app/LukeCapture.exe -ArgumentList $shot.Args -PassThru
             Start-Sleep -Seconds 4
             if ($shot.Name -eq '06-overlay-loupe') {
+              # RC9 5.2: seret seleksi (border teal/putih, pill
+              # dimensi, handle sudut) lalu kursor di tengah
+              # seleksi untuk loupe membulat + badge HEX/koordinat.
               $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+              $x1 = [int]($bounds.Width * 0.28); $y1 = [int]($bounds.Height * 0.30)
+              $x2 = [int]($bounds.Width * 0.68); $y2 = [int]($bounds.Height * 0.68)
+              [Win32.Cursor]::SetCursorPos($x1, $y1) | Out-Null
+              Start-Sleep -Milliseconds 700
+              [Win32.Cursor]::mouse_event(0x0002, 0, 0, 0, [IntPtr]::Zero)
+              Start-Sleep -Milliseconds 400
+              [Win32.Cursor]::SetCursorPos([int](($x1 + $x2) / 2), [int](($y1 + $y2) / 2)) | Out-Null
+              Start-Sleep -Milliseconds 400
+              [Win32.Cursor]::SetCursorPos($x2, $y2) | Out-Null
+              Start-Sleep -Milliseconds 400
+              [Win32.Cursor]::mouse_event(0x0004, 0, 0, 0, [IntPtr]::Zero)
+              Start-Sleep -Milliseconds 700
               [Win32.Cursor]::SetCursorPos([int]($bounds.Width / 2), [int]($bounds.Height / 2)) | Out-Null
               Start-Sleep -Seconds 1
             }
@@ -701,6 +832,73 @@ jobs:
               [Win32.Cursor]::SetForegroundWindow($hwnd) | Out-Null
               Start-Sleep -Seconds 2
             }
+            if ($shot.WindowSize) {
+              $hwnd = [IntPtr]::Zero
+              foreach ($proc in @(Get-Process LukeCapture -ErrorAction SilentlyContinue)) {
+                $hwnd = [Win32.Cursor]::FindVisibleWindow($proc.Id, 'Luke Capture Editor')
+                if ($hwnd -ne [IntPtr]::Zero) { break }
+              }
+              if ($hwnd -eq [IntPtr]::Zero) { throw 'Jendela Editor tidak ditemukan untuk resize' }
+              # Editor dibuka maximized (RC9 1.2); restore lalu
+              # ukuran persis 1366x768 / 1024x768 di pojok kiri atas.
+              [Win32.Cursor]::ShowWindow($hwnd, 9) | Out-Null
+              Start-Sleep -Milliseconds 700
+              [Win32.Cursor]::SetWindowPos($hwnd, [IntPtr]::Zero, 0, 0, $shot.WindowSize[0], $shot.WindowSize[1], 0x0040) | Out-Null
+              [Win32.Cursor]::SetForegroundWindow($hwnd) | Out-Null
+              Start-Sleep -Seconds 1
+              $rect = New-Object Win32.Cursor+RECT
+              [Win32.Cursor]::GetWindowRect($hwnd, [ref]$rect) | Out-Null
+              Write-Host "Editor $($shot.Name) rect $($rect.Left),$($rect.Top)-$($rect.Right),$($rect.Bottom)"
+            }
+            if ($shot.Swatches) {
+              $hwnd = [IntPtr]::Zero
+              foreach ($proc in @(Get-Process LukeCapture -ErrorAction SilentlyContinue)) {
+                $hwnd = [Win32.Cursor]::FindVisibleWindow($proc.Id, 'Luke Capture Editor')
+                if ($hwnd -ne [IntPtr]::Zero) { break }
+              }
+              if ($hwnd -eq [IntPtr]::Zero) { throw 'Jendela Editor tidak ditemukan untuk swatches' }
+              [Win32.Cursor]::SetForegroundWindow($hwnd) | Out-Null
+              $rect = New-Object Win32.Cursor+RECT
+              [Win32.Cursor]::GetWindowRect($hwnd, [ref]$rect) | Out-Null
+              Write-Host "Editor swatches rect $($rect.Left),$($rect.Top)-$($rect.Right),$($rect.Bottom)"
+              # Tombol warna aktif di sub-bar kiri membuka grid
+              # 16 preset + Warna Lain... (RC9 1.3).
+              [Win32.Cursor]::ClickAt($rect.Left + 34, $rect.Top + 112)
+              Start-Sleep -Seconds 1
+            }
+            if ($shot.SettingsToast) {
+              $hwnd = [IntPtr]::Zero
+              foreach ($proc in @(Get-Process LukeCapture -ErrorAction SilentlyContinue)) {
+                $hwnd = [Win32.Cursor]::FindVisibleWindow($proc.Id, 'Luke Capture')
+                if ($hwnd -ne [IntPtr]::Zero) { break }
+              }
+              if ($hwnd -eq [IntPtr]::Zero) { throw 'Jendela Pengaturan tidak ditemukan untuk toast' }
+              [Win32.Cursor]::SetForegroundWindow($hwnd) | Out-Null
+              $rect = New-Object Win32.Cursor+RECT
+              [Win32.Cursor]::GetWindowRect($hwnd, [ref]$rect) | Out-Null
+              Write-Host "Pengaturan rect $($rect.Left),$($rect.Top)-$($rect.Right),$($rect.Bottom)"
+              # Simpan Pengaturan sticky full-width di footer;
+              # toast hijau mengambang tampil ~2,5 detik (RC9 5.4).
+              [Win32.Cursor]::ClickAt([int](($rect.Left + $rect.Right) / 2), $rect.Bottom - 42)
+              Start-Sleep -Milliseconds 600
+            }
+            if ($shot.UpdateDialog) {
+              $hwnd = [IntPtr]::Zero
+              foreach ($proc in @(Get-Process LukeCapture -ErrorAction SilentlyContinue)) {
+                $hwnd = [Win32.Cursor]::FindVisibleWindow($proc.Id, 'Luke Capture')
+                if ($hwnd -ne [IntPtr]::Zero) { break }
+              }
+              if ($hwnd -eq [IntPtr]::Zero) { throw 'Jendela Hub tidak ditemukan untuk dialog update' }
+              [Win32.Cursor]::SetForegroundWindow($hwnd) | Out-Null
+              $rect = New-Object Win32.Cursor+RECT
+              [Win32.Cursor]::GetWindowRect($hwnd, [ref]$rect) | Out-Null
+              Write-Host "Hub rect $($rect.Left),$($rect.Top)-$($rect.Right),$($rect.Bottom)"
+              # Tombol Cek Pembaruan di baris bawah Hub, setelah
+              # label versi; dialog tegas tampil setelah cek
+              # jaringan selesai (RC9 5.3). Tunggu cukup lama.
+              [Win32.Cursor]::ClickAt($rect.Left + 230, $rect.Bottom - 64)
+              Start-Sleep -Seconds 10
+            }
             if ($shot.InlineText) {
               # RC7 3.10: klik alat Teks (T) lalu klik kanvas dan
               # ketik langsung di tempat (inline text editing).
@@ -716,7 +914,9 @@ jobs:
               Write-Host "Editor rect $($rect.Left),$($rect.Top)-$($rect.Right),$($rect.Bottom)"
               [Win32.Cursor]::ClickAt($rect.Left + 588, $rect.Top + 64)
               Start-Sleep -Seconds 1
-              [Win32.Cursor]::ClickAt($rect.Left + 520, $rect.Top + 460)
+              $canvasX = [Math]::Min($rect.Left + 520, $rect.Right - 220)
+              $canvasY = [Math]::Min($rect.Top + 460, $rect.Bottom - 160)
+              [Win32.Cursor]::ClickAt($canvasX, $canvasY)
               Start-Sleep -Seconds 1
               [System.Windows.Forms.SendKeys]::SendWait('Halo inline')
               Start-Sleep -Seconds 1

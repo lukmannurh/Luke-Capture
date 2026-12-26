@@ -81,6 +81,7 @@ struct ComGuard {
 
 impl ComGuard {
     fn acquire() -> Result<Self, String> {
+        // SAFETY: COM/Media Foundation di thread ini; interface dimiliki lokal dan dilepas (Drop/Release) pada jalur yang sama, pointer buffer valid selama pemanggilan sinkron.
         unsafe {
             let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
             if hr.is_ok() {
@@ -104,6 +105,7 @@ impl ComGuard {
 impl Drop for ComGuard {
     fn drop(&mut self) {
         if self.needs_uninitialize {
+            // SAFETY: COM/Media Foundation di thread ini; interface dimiliki lokal dan dilepas (Drop/Release) pada jalur yang sama, pointer buffer valid selama pemanggilan sinkron.
             unsafe { CoUninitialize() };
         }
     }
@@ -121,6 +123,7 @@ impl MfGuard {
             .lock()
             .map_err(|_| "Kunci Media Foundation rusak".to_string())?;
         if *count == 0 {
+            // SAFETY: COM/Media Foundation di thread ini; interface dimiliki lokal dan dilepas (Drop/Release) pada jalur yang sama, pointer buffer valid selama pemanggilan sinkron.
             unsafe {
                 MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET)
                     .map_err(|error| mf_error("MFStartup gagal", error))?;
@@ -136,6 +139,7 @@ impl Drop for MfGuard {
         if let Ok(mut count) = MF_REFCOUNT.lock() {
             *count = count.saturating_sub(1);
             if *count == 0 {
+                // SAFETY: COM/Media Foundation di thread ini; interface dimiliki lokal dan dilepas (Drop/Release) pada jalur yang sama, pointer buffer valid selama pemanggilan sinkron.
                 unsafe {
                     let _ = MFShutdown();
                 }
@@ -164,6 +168,7 @@ impl HardwareEncoderProbe {
 /// kosong (mode software), bukan error fatal.
 pub fn probe_hardware_h264_encoders() -> HardwareEncoderProbe {
     let mut probe = HardwareEncoderProbe::default();
+    // SAFETY: COM/Media Foundation di thread ini; interface dimiliki lokal dan dilepas (Drop/Release) pada jalur yang sama, pointer buffer valid selama pemanggilan sinkron.
     unsafe {
         let input = MFT_REGISTER_TYPE_INFO {
             guidMajorType: MFMediaType_Video,
@@ -243,7 +248,7 @@ struct WriterState {
     silence_frames_written: u64,
     pending_audio: Vec<(Vec<u8>, i64)>,
     pending_audio_bytes: usize,
-    last_nv12: Option<Arc<[u8]>>,
+    last_nv12: Option<Arc<Vec<u8>>>,
 }
 
 pub struct Mp4Writer {
@@ -392,14 +397,18 @@ impl Mp4Writer {
     /// Varian tanpa copy untuk cache idle: frame `Arc` yang sama dapat
     /// dikirim ulang saat desktop idle dan dipakai writer untuk mengisi
     /// slot kosong / menutup akhir audio yang lebih panjang.
-    pub fn write_video_nv12_arc(&self, nv12: Arc<[u8]>, timestamp_hns: i64) -> Result<(), String> {
+    pub fn write_video_nv12_arc(
+        &self,
+        nv12: Arc<Vec<u8>>,
+        timestamp_hns: i64,
+    ) -> Result<(), String> {
         self.write_video_inner(&nv12, Some(nv12.clone()), timestamp_hns)
     }
 
     fn write_video_inner(
         &self,
         nv12: &[u8],
-        shared: Option<Arc<[u8]>>,
+        shared: Option<Arc<Vec<u8>>>,
         timestamp_hns: i64,
     ) -> Result<(), String> {
         let expected = self.config.dimensions.nv12_len();
@@ -449,7 +458,26 @@ impl Mp4Writer {
                     })?;
                 self.write_video_sample(&mut state, nv12, assignment)?;
             }
-            Err(error) => return Err(error),
+            Err(error) => {
+                // S050: kegagalan hardware SESUDAH frame pertama
+                // tidak dapat di-fallback ke software tanpa
+                // membuang frame yang sudah tertulis (file yang
+                // sama akan ditimpa). Jalur aman: berhenti dengan
+                // pesan jelas; Drop Mp4Writer memfinalisasi file
+                // parsial agar rekaman sampai titik ini tetap
+                // dapat diputar, bukan hilang diam-diam.
+                if state.mode == EncoderMode::HardwarePreferred && state.first_video_written {
+                    crate::logging::log(&format!(
+                        "mp4-writer: encoder hardware gagal sesudah {} frame ({error}); berhenti aman, file parsial difinalisasi",
+                        state.video_frames_written
+                    ));
+                    return Err(format!(
+                        "Encoder hardware gagal di tengah rekaman sesudah {} frame; rekaman dihentikan aman dan file parsial dipertahankan. Detail: {error}",
+                        state.video_frames_written
+                    ));
+                }
+                return Err(error);
+            }
         }
         state.timeline.commit(assignment);
         state.video_frames_written += 1;
@@ -724,6 +752,7 @@ impl Mp4Writer {
             silence_frames_written: state.silence_frames_written,
             hardware_encoders_found: self.probe.encoders.clone(),
         };
+        // SAFETY: pemanggilan Win32/COM dengan handle milik proses ini; argumen pointer/string valid selama pemanggilan sinkron dan handle dibebaskan berpasangan pada jalur yang sama.
         unsafe {
             inner
                 .writer
@@ -764,6 +793,7 @@ impl Mp4Writer {
         let Some(inner) = state.inner.take() else {
             return Err(first_error.unwrap_or_else(|| "writer sudah ditutup".to_string()));
         };
+        // SAFETY: pemanggilan Win32/COM dengan handle milik proses ini; argumen pointer/string valid selama pemanggilan sinkron dan handle dibebaskan berpasangan pada jalur yang sama.
         let finalize_result = unsafe {
             inner
                 .writer
@@ -828,6 +858,7 @@ fn create_inner(
     config: WriterConfig,
     mode: EncoderMode,
 ) -> Result<WriterInner, String> {
+    // SAFETY: COM/Media Foundation di thread ini; interface dimiliki lokal dan dilepas (Drop/Release) pada jalur yang sama, pointer buffer valid selama pemanggilan sinkron.
     unsafe {
         let mut attributes = None;
         MFCreateAttributes(&mut attributes, 4)
@@ -862,9 +893,23 @@ fn create_inner(
             .AddStream(&video_output)
             .map_err(|error| mf_error("Stream video gagal ditambah", error))?;
         let video_input = media_type_video(config, false)?;
-        writer
-            .SetInputMediaType(video_stream, &video_input, None)
-            .map_err(|error| mf_error("Input NV12 ditolak encoder H.264", error))?;
+        // RC9 anti-burik: PeakConstrainedVBR (bitrate rata-rata
+        // dari MF_MT_AVG_BITRATE, puncak 1,5x untuk adegan teks
+        // berubah) + GOP 2 detik (keyframe 1-2 dtk, seek editor
+        // cepat). Best-effort: encoder yang menolak parameter
+        // ini dicoba ulang tanpa parameter, bukan gagal total.
+        let encoding_params = encoder_parameters(config);
+        let set_input =
+            writer.SetInputMediaType(video_stream, &video_input, encoding_params.as_ref());
+        if let Err(error) = set_input {
+            crate::logging::log(&format!(
+                "mp4-writer: parameter encoder ditolak ({}), mencoba tanpa parameter",
+                mf_error("SetInputMediaType", error)
+            ));
+            writer
+                .SetInputMediaType(video_stream, &video_input, None)
+                .map_err(|error| mf_error("Input NV12 ditolak encoder H.264", error))?;
+        }
 
         let audio_stream = if let Some(bitrate) = config.audio_bitrate_bps {
             let audio_output = media_type_audio(bitrate, true)?;
@@ -890,7 +935,30 @@ fn create_inner(
     }
 }
 
+/// Parameter encoder H.264 RC9 sebagai IMFAttributes untuk
+/// SetInputMediaType: PeakConstrainedVBR, bitrate puncak 1,5x
+/// rata-rata, GOP = 2 detik frame (keyframe interval).
+fn encoder_parameters(config: WriterConfig) -> Option<IMFAttributes> {
+    // SAFETY: atribut COM dibuat lokal dan dikembalikan.
+    unsafe {
+        let mut attributes = None;
+        MFCreateAttributes(&mut attributes, 3).ok()?;
+        let attributes = attributes?;
+        let _ = attributes.SetUINT32(
+            &CODECAPI_AVEncCommonRateControlMode,
+            eAVEncCommonRateControlMode_PeakConstrainedVBR.0 as u32,
+        );
+        let _ = attributes.SetUINT32(
+            &CODECAPI_AVEncCommonMaxBitRate,
+            config.video_bitrate_bps.saturating_mul(3) / 2,
+        );
+        let _ = attributes.SetUINT32(&CODECAPI_AVEncMPVGOPSize, config.fps * 2);
+        Some(attributes)
+    }
+}
+
 fn set_u32(media: &IMFMediaType, key: &windows::core::GUID, value: u32) -> Result<(), String> {
+    // SAFETY: COM/Media Foundation di thread ini; interface dimiliki lokal dan dilepas (Drop/Release) pada jalur yang sama, pointer buffer valid selama pemanggilan sinkron.
     unsafe {
         media
             .SetUINT32(key, value)
@@ -899,6 +967,7 @@ fn set_u32(media: &IMFMediaType, key: &windows::core::GUID, value: u32) -> Resul
 }
 
 fn set_u64(media: &IMFMediaType, key: &windows::core::GUID, value: u64) -> Result<(), String> {
+    // SAFETY: COM/Media Foundation di thread ini; interface dimiliki lokal dan dilepas (Drop/Release) pada jalur yang sama, pointer buffer valid selama pemanggilan sinkron.
     unsafe {
         media
             .SetUINT64(key, value)
@@ -911,6 +980,7 @@ fn set_guid(
     key: &windows::core::GUID,
     value: &windows::core::GUID,
 ) -> Result<(), String> {
+    // SAFETY: COM/Media Foundation di thread ini; interface dimiliki lokal dan dilepas (Drop/Release) pada jalur yang sama, pointer buffer valid selama pemanggilan sinkron.
     unsafe {
         media
             .SetGUID(key, value)
@@ -919,6 +989,7 @@ fn set_guid(
 }
 
 fn media_type_video(config: WriterConfig, output: bool) -> Result<IMFMediaType, String> {
+    // SAFETY: COM/Media Foundation di thread ini; interface dimiliki lokal dan dilepas (Drop/Release) pada jalur yang sama, pointer buffer valid selama pemanggilan sinkron.
     unsafe {
         let media = MFCreateMediaType()
             .map_err(|error| mf_error("Media type video gagal dibuat", error))?;
@@ -990,6 +1061,7 @@ fn media_type_video(config: WriterConfig, output: bool) -> Result<IMFMediaType, 
 }
 
 fn media_type_audio(bitrate_bps: u32, output: bool) -> Result<IMFMediaType, String> {
+    // SAFETY: COM/Media Foundation di thread ini; interface dimiliki lokal dan dilepas (Drop/Release) pada jalur yang sama, pointer buffer valid selama pemanggilan sinkron.
     unsafe {
         let media = MFCreateMediaType()
             .map_err(|error| mf_error("Media type audio gagal dibuat", error))?;
@@ -1038,6 +1110,7 @@ fn write_sample(
             bytes.len()
         ));
     }
+    // SAFETY: COM/Media Foundation di thread ini; interface dimiliki lokal dan dilepas (Drop/Release) pada jalur yang sama, pointer buffer valid selama pemanggilan sinkron.
     unsafe {
         let buffer = MFCreateMemoryBuffer(bytes.len() as u32)
             .map_err(|error| mf_error("Buffer sample gagal dibuat", error))?;
@@ -1097,6 +1170,7 @@ pub fn validate_mp4(path: &Path) -> Result<Mp4Validation, Mp4ValidationError> {
         ComGuard::acquire().map_err(|message| Mp4ValidationError::new("validasi MP4", message))?;
     let _mf =
         MfGuard::acquire().map_err(|message| Mp4ValidationError::new("validasi MP4", message))?;
+    // SAFETY: COM/Media Foundation di thread ini; interface dimiliki lokal dan dilepas (Drop/Release) pada jalur yang sama, pointer buffer valid selama pemanggilan sinkron.
     unsafe {
         let mut attributes = None;
         MFCreateAttributes(&mut attributes, 2)

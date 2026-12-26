@@ -502,3 +502,38 @@ Kelemahan yang harus diakui:
   instalasi pertama; folder Pictures di-resolve aplikasi via
   `SHGetKnownFolderPath(FOLDERID_Pictures)`, tanpa hardcode
   `USERPROFILE`.
+
+## 20. Status implementasi v2.0.0-rc9
+
+Status: MENUNGGU UJI FISIK Windows 10 LTSC / Core i3 Gen 2.
+
+- Editor Gambar/Video/Preview terbuka maximized; teks inline
+  stabil (Id tetap + suppress outside-click); warna grid 16
+  preset + Warna Lain... + eyedropper 1:1 dari buffer asli.
+- Video Editor 3 zona (Kembali/Menu Utama, preview + crop
+  interaktif, timeline thumbnail/playhead/trim) dan Export MP4
+  native Media Foundation (trim, potong tengah, crop, volume,
+  kecepatan) tanpa FFmpeg; FFmpeg opsional hanya
+  lossless/WebM/remux.
+- Rekam: PTS real-time QueryPerformanceCounter (hasil 1x),
+  resolusi native + bitrate H.264 4-8 Mbps, reopen sesi DXGI
+  saat ACCESS_LOST; mic boost 0-300% + AGC ringan + soft
+  limiter, downmix surround, fallback perangkat default.
+- Hotkey global hidup saat Hub normal maupun tray, refresh
+  tanpa restart.
+- Installer Inno: `packaging/Indonesian.isl` dibundel,
+  `ShowLanguageDialog=yes`, bahasa terpilih ke `config.toml`
+  instalasi baru saja; default folder hasil
+  `<InstallDir>\Captures` bila writable/bukan Program Files,
+  `Pictures\Luke Capture` opsi kedua; uninstall tidak
+  menghapus media. MSI MajorUpgrade diuji CI RC8 -> RC9.
+- Overlay modern: dim halus, border teal/putih tipis, handle
+  sudut membulat, pill dimensi, loupe membulat + crosshair +
+  badge HEX/koordinat, floating pill mode bar berikon vektor.
+- Performa: repaint egui tidak continuous saat idle; paint
+  overlay tanpa clone buffer layar-penuh per frame; tekstur
+  editor di-cache (diperbarui hanya saat berubah).
+- Helper pembaruan (`--update-helper`/`--portable-swap`)
+  memvalidasi path argumen (.exe, absolut, lokasi valid) dan
+  helper lama di %TEMP% dibersihkan setelah sukses/start
+  berikutnya.
