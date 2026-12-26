@@ -90,14 +90,12 @@ Uji fisik Windows 10 LTSC / i3 Gen 2: MENUNGGU.
 ## v2.0.0-rc9
 
 Status: MENUNGGU UJI FISIK Windows 10 LTSC / Core i3 Gen 2.
-Angka final diisi koordinator rilis dari aset resmi rc9;
-placeholder di bawah BUKAN angka rilis dan jangan dipakai
-untuk checksum.
+Angka final dari aset resmi rc9 (CI run 51905901787 hijau,
+release workflow 51906928882 hijau).
 
-- Exe: PLACEHOLDER — ukuran byte/MiB final menyusul koordinator
-  (pembanding rc8: 4,957 MiB menurut master prompt rc9).
-- SHA-256 exe: PLACEHOLDER — menyusul `SHA256SUMS` aset rilis
-  final rc9.
+- Exe: 5.334.528 byte = 5,087 MiB (+0,130 MiB dari rc8 4,957 MiB).
+- SHA-256 exe: de28951b5fce76a7b30b9978ac796bd31a5fa95002da7eb54139a55ff6acae1e
+  (sama dengan SHA256SUMS-v2.0.0-rc9.txt aset rilis).
 - Perubahan performa rc9: repaint egui tidak continuous saat
   idle (Hub/Video Editor hanya repaint berkala saat ada kerja
   latar: cek update, meter level, toast, playback, export,
