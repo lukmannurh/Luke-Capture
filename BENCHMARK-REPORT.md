@@ -83,6 +83,15 @@ Status: AWAITING PHYSICAL TEST on Windows 10 LTSC / Core i3 Gen 2. Final figures
 
 ## v2.0.0-rc10
 
-Status: AWAITING PHYSICAL TEST on Windows 10 LTSC / Core i3 Gen 2. Final figures (exe bytes/MiB and delta from rc9 5.087 MiB, exe SHA-256, CI run link, ffprobe bit_rate/avg_frame_rate/nb_frames, tray RAM, shutdown time) are filled in from the official rc10 CI/release assets after the green run — not claimed before that.
+Status: AWAITING PHYSICAL TEST on Windows 10 LTSC / Core i3 Gen 2. Final figures from the official rc10 CI run 52107733315 (green, 27 Dec 2026, commit fa4c22b12d3f0f8a5f8ac71a22364421f7d45bd0): https://github.com/lukmannurh/Luke-Capture/actions/runs/52107733315
 
+- Exe: 5,420,544 bytes = 5.169 MiB (+0.082 MiB from rc9's 5.087 MiB).
+- Exe SHA-256 (CI artifact): ab85ed84edc98a3939513dfb17419ebb4538749c14ff9aa183d513dca56e738e (final release hash is in the release assets' SHA256SUMS-v2.0.0-rc10.txt).
+- Windows unit tests: 204 passed, 0 failed, 0 ignored (+2 bin tests); clippy -D warnings clean; check-i18n OK.
+- Encode ffprobe: 640x360 video-only bit_rate=115349 avg_frame_rate=30/1 nb_frames=90 duration=3.000000; 640x360 video+audio same video stream, AAC 48000 Hz 2ch duration=3.008000 (A/V delta 0.008 s); 1366x768 video+audio bit_rate=22888 avg_frame_rate=30/1 nb_frames=90, A/V delta 0.008 s. Pixel check 1366x768 split pattern: luma top-left=235 bottom-left=235 top-right=16 bottom-right=16 (not diagonal).
+- Thumbnail: 640x360 Rgb32 non_black=222438 (96.5%); clip with 0.5 s black head non_black=222789.
+- Native export 1366x768 (crop 1166x568, trim+cut, 1.5x): video duration=1.133300 nb_frames=34 bit_rate=22511 avg_frame_rate=30/1; audio duration=1.151979 (AAC priming); audio_out_frames=54400 = expected 54400.
+- Shutdown with close_to_tray=false: 0 processes left after 0.12 s. Tray Working Set 16.58 MiB, Private Bytes 4.7 MiB.
+- ISCC 0 warnings; in-place upgrade RC9 -> rc10 (Inno and MSI): config intact, 1 uninstall entry, DisplayVersion 2.0.0-rc10; MSI ProductVersion 2.0.10.0; dummy Run key removed on Inno and MSI uninstall; user media survives MSI uninstall.
+- 20 CI screenshots captured and visually inspected (Hub light/dark/EN/maximized, Settings, Pre-Record 1366+1024, Overlay loupe, record toolbar, Review, Editor 1366+1024 inline text, swatches, settings toast, Video Editor 1920+1366, update dialog modal without save toast, editor select 1024 with Save fully visible).
 - Root-cause fixes measured in unit tests: WSOLA sine RMS 0.353553 in -> 0.353553 (0.5x) / 0.353462 (1.5x) / 0.353373 (2x) out (was +2.5 dB); WSOLA lookahead lag 3840/1280/960 frames at 0.5x/1.5x/2x compensated; editor compact top bar needs 970 px of 972 px available at 1024x768 (was 992 px, Save clipped); effective stride 1366x768 NV12 pitch 1376 / RGB32 pitch 5472 derived from buffer length.
