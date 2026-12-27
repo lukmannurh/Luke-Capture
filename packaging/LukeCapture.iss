@@ -97,6 +97,18 @@ indonesian.AdditionalShortcuts=Pintasan tambahan:
 english.AdditionalShortcuts=Additional shortcuts:
 indonesian.LaunchApp=Jalankan Luke Capture sekarang
 english.LaunchApp=Launch Luke Capture now
+indonesian.NameAndVersion=%1 versi %2
+indonesian.AdditionalIcons=Pintasan tambahan:
+indonesian.CreateDesktopIcon=Buat pintasan di Desktop
+indonesian.CreateQuickLaunchIcon=Buat pintasan di &Quick Launch
+indonesian.ProgramOnTheWeb=%1 di Web
+indonesian.UninstallProgram=Copot %1
+indonesian.LaunchProgram=Jalankan %1
+indonesian.AssocFileExtension=Kaitkan %1 dengan ekstensi berkas %2
+indonesian.AssocingFileExtension=Mengaitkan %1 dengan ekstensi berkas %2...
+indonesian.AutoStartProgramGroupDescription=Mulai:
+indonesian.AutoStartProgram=Mulai %1 otomatis
+indonesian.AddonHostProgramNotFound=%1 tidak ditemukan di folder yang Anda pilih.%n%nTetap lanjutkan?
 
 ; RC6 anti-background: installer TIDAK membuat entri Startup/Run,
 ; Scheduled Task, atau Windows Service. Opsi "Jalankan saat Windows
