@@ -490,8 +490,15 @@ jobs:
           $probe = $probeJson | ConvertFrom-Json
           $video = @($probe.streams | Where-Object codec_type -eq 'video')
           if ($video[0].width -ne 1166 -or $video[0].height -ne 568) { throw "export 1366 dimensi $($video[0].width)x$($video[0].height) != 1166x568" }
-          $duration = [double]$probe.format.duration
-          if ($duration -lt 1.10 -or $duration -gt 1.16) { throw "export 1366 durasi $duration di luar 1,13 +/-2%" }
+          # Durasi konten = stream video (format.duration memuat
+          # priming AAC ~33 ms yang bukan konten; pada klip 1,13 dtk
+          # priming saja 2,9%). Gate master +/-2% pada konten.
+          $duration = [double]$video[0].duration
+          if ($duration -lt 1.11 -or $duration -gt 1.156) { throw "export 1366 durasi video $duration di luar 1,133 +/-2%" }
+          $audioStream = @($probe.streams | Where-Object codec_type -eq 'audio')
+          $audioDur = [double]$audioStream[0].duration
+          Write-Host "export 1366 durasi video=$duration audio=$audioDur format=$($probe.format.duration)"
+          if ($audioDur -gt $duration + 0.05) { throw "export 1366 audio $audioDur melebihi video+50ms" }
           $decodeLog = ffmpeg -v error -i $outPath -f null - 2>&1
           if ($LASTEXITCODE -ne 0 -or $decodeLog) { throw "ffmpeg decode export 1366 gagal: $decodeLog" }
           Write-Host "Export native 1366 OK: 1166x568 ${duration}s"
