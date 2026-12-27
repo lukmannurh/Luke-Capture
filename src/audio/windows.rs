@@ -70,6 +70,10 @@ pub struct AudioDeviceInfo {
     pub is_default: bool,
 }
 
+thread_local! {
+    static COM_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
 fn init_com() -> Result<(), String> {
     // SAFETY: inisialisasi COM thread ini; RPC_E_CHANGED_MODE
     // berarti apartment sudah ada dan tetap dapat dipakai.
@@ -80,7 +84,24 @@ fn init_com() -> Result<(), String> {
             format_hresult(hr.0)
         ));
     }
+    if hr.is_ok() {
+        COM_DEPTH.with(|depth| depth.set(depth.get() + 1));
+    }
     Ok(())
+}
+
+/// RC10: pasangan CoUninitialize untuk init_com di thread yang
+/// sama; dipanggil saat thread audio/level-meter selesai.
+pub fn uninit_com() {
+    COM_DEPTH.with(|depth| {
+        let current = depth.get();
+        if current > 0 {
+            depth.set(current - 1);
+            // SAFETY: berpasangan dengan CoInitializeEx sukses
+            // di thread ini (refcount COM_DEPTH).
+            unsafe { windows::Win32::System::Com::CoUninitialize() };
+        }
+    });
 }
 
 fn device_enumerator() -> Result<IMMDeviceEnumerator, String> {

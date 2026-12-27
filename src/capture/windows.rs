@@ -2,6 +2,7 @@ use crate::capture::{CaptureBackend, backend_chain};
 use crate::geometry::Rect;
 use crate::image_buffer::ImageBuffer;
 use std::cell::RefCell;
+use std::sync::atomic::Ordering;
 use windows::Graphics::Capture::{Direct3D11CaptureFramePool, GraphicsCaptureItem};
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
@@ -66,6 +67,20 @@ pub fn windows_build_number() -> u32 {
 /// juga tidak; WGC memakai IsCursorCaptureEnabled bawaan.
 /// Hotspot dikurangkan agar ujung panah tepat di posisi klik.
 /// Kegagalan apa pun = kursor dilewati, frame tetap valid.
+struct CursorBitmap {
+    hotspot_x: i32,
+    hotspot_y: i32,
+    color: Option<(u32, u32, Vec<u8>)>,
+    mask: Option<(u32, u32, Vec<u8>)>,
+}
+
+thread_local! {
+    /// RC10 S091: cache bitmap kursor per hCursor (dulu
+    /// GetIconInfo+GetDIBits+alokasi Vec tiap frame 60x/detik).
+    static CURSOR_CACHE: std::cell::RefCell<Option<(isize, std::sync::Arc<CursorBitmap>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 pub fn draw_cursor_into_pixels(
     buffer: &mut [u8],
     width: u32,
@@ -88,24 +103,48 @@ pub fn draw_cursor_into_pixels(
         {
             return;
         }
-        let mut icon = ICONINFO::default();
-        if GetIconInfo(HICON(info.hCursor.0), &mut icon).is_err() {
-            return;
-        }
-        let origin_x = info.ptScreenPos.x - icon.xHotspot as i32 - rect.x;
-        let origin_y = info.ptScreenPos.y - icon.yHotspot as i32 - rect.y;
-        let dc = CreateCompatibleDC(None);
-        if dc.is_invalid() {
-            cleanup_icon_bitmaps(&icon);
-            return;
-        }
-        let color = read_bitmap_32(dc, icon.hbmColor);
-        let mask = read_bitmap_1bpp(dc, icon.hbmMask);
-        let _ = DeleteDC(dc);
-        cleanup_icon_bitmaps(&icon);
-        let (cursor_w, cursor_h, color_pixels) = match &color {
+        let cached = CURSOR_CACHE.with(|cache| {
+            let cache = cache.borrow();
+            match &*cache {
+                Some((handle, bitmap)) if *handle == info.hCursor.0 as isize => {
+                    Some(bitmap.clone())
+                }
+                _ => None,
+            }
+        });
+        let bitmap = match cached {
+            Some(bitmap) => bitmap,
+            None => {
+                let mut icon = ICONINFO::default();
+                if GetIconInfo(HICON(info.hCursor.0), &mut icon).is_err() {
+                    return;
+                }
+                let dc = CreateCompatibleDC(None);
+                if dc.is_invalid() {
+                    cleanup_icon_bitmaps(&icon);
+                    return;
+                }
+                let bitmap = std::sync::Arc::new(CursorBitmap {
+                    hotspot_x: icon.xHotspot as i32,
+                    hotspot_y: icon.yHotspot as i32,
+                    color: read_bitmap_32(dc, icon.hbmColor),
+                    mask: read_bitmap_1bpp(dc, icon.hbmMask),
+                });
+                let _ = DeleteDC(dc);
+                cleanup_icon_bitmaps(&icon);
+                CURSOR_CACHE.with(|cache| {
+                    *cache.borrow_mut() = Some((info.hCursor.0 as isize, bitmap.clone()));
+                });
+                bitmap
+            }
+        };
+        let origin_x = info.ptScreenPos.x - bitmap.hotspot_x - rect.x;
+        let origin_y = info.ptScreenPos.y - bitmap.hotspot_y - rect.y;
+        let color = &bitmap.color;
+        let mask = &bitmap.mask;
+        let (cursor_w, cursor_h, color_pixels) = match color {
             Some((w, h, pixels)) => (*w, *h, Some(pixels.as_slice())),
-            None => match &mask {
+            None => match mask {
                 // Monokrom: mask setinggi 2x (AND di atas, XOR di bawah).
                 Some((w, h, _)) => (*w, h / 2, None),
                 None => return,
@@ -135,15 +174,15 @@ pub fn draw_cursor_into_pixels(
                     };
                     let alpha = if has_alpha {
                         pixel[3]
-                    } else if mask_bit(&mask, x, y) {
+                    } else if mask_bit(mask, x, y) {
                         0
                     } else {
                         255
                     };
                     (pixel[2], pixel[1], pixel[0], alpha)
                 } else {
-                    let and_bit = mask_bit(&mask, x, y);
-                    let xor_bit = mask_bit(&mask, x, y + cursor_h);
+                    let and_bit = mask_bit(mask, x, y);
+                    let xor_bit = mask_bit(mask, x, y + cursor_h);
                     match (and_bit, xor_bit) {
                         (true, false) => continue,
                         (false, _) => (0, 0, 0, 255),
@@ -755,6 +794,8 @@ fn capture_wgc_target(
     }
 }
 
+static WGC_CONSECUTIVE_ERRORS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
 enum SessionInner {
     Wgc {
         device: ID3D11Device,
@@ -764,6 +805,9 @@ enum SessionInner {
         rect: Rect,
         monitor_rect: Rect,
         staging: RefCell<Option<ID3D11Texture2D>>,
+        /// SetIsCursorCaptureEnabled gagal: gambar kursor manual
+        /// (fallback GDI) sesudah frame ditulis.
+        manual_cursor: bool,
     },
     Dxgi {
         device: ID3D11Device,
@@ -926,11 +970,13 @@ impl VideoCaptureSession {
             let session = pool
                 .CreateCaptureSession(&item)
                 .map_err(|error| win_error("Sesi WGC gagal dibuat", error))?;
+            let mut manual_cursor = false;
             if let Err(error) = session.SetIsCursorCaptureEnabled(include_cursor) {
                 crate::logging::log(&format!(
-                    "WGC cursor capture gagal diatur: {}",
+                    "WGC cursor capture gagal diatur: {}; fallback gambar kursor manual",
                     win_error("SetIsCursorCaptureEnabled", error)
                 ));
+                manual_cursor = include_cursor;
             }
             session
                 .StartCapture()
@@ -943,6 +989,7 @@ impl VideoCaptureSession {
                 rect,
                 monitor_rect,
                 staging: RefCell::new(None),
+                manual_cursor,
             })
         }
     }
@@ -1059,10 +1106,37 @@ impl VideoCaptureSession {
                     rect,
                     monitor_rect,
                     staging,
+                    manual_cursor,
                     ..
                 }) => {
-                    let Ok(frame) = pool.TryGetNextFrame() else {
-                        return Ok(None);
+                    // RC10 H-5: error TryGetNextFrame = sesi mati
+                    // (ACCESS_LOST dsb), BUKAN idle. Dulu ditelan
+                    // sebagai Ok(None) sehingga frame membeku
+                    // selamanya tanpa reopen.
+                    let frame = match pool.TryGetNextFrame() {
+                        Ok(frame) => {
+                            WGC_CONSECUTIVE_ERRORS.store(0, Ordering::Relaxed);
+                            frame
+                        }
+                        // Null frame (desktop idle) dipetakan
+                        // windows crate menjadi E_POINTER.
+                        Err(error) if error.code().0 == 0x80004003u32 as i32 => {
+                            return Ok(None);
+                        }
+                        Err(error) => {
+                            // Error lain beruntun = sesi mati:
+                            // propagasikan agar reopen() jalan,
+                            // bukan idle membeku selamanya.
+                            let count = WGC_CONSECUTIVE_ERRORS.fetch_add(1, Ordering::Relaxed) + 1;
+                            if count >= 90 {
+                                WGC_CONSECUTIVE_ERRORS.store(0, Ordering::Relaxed);
+                                return Err(format!(
+                                    "WGC TryGetNextFrame gagal (HRESULT {}): {error}",
+                                    crate::encode::format_hresult(error.code().0)
+                                ));
+                            }
+                            return Ok(None);
+                        }
                     };
                     let result = (|| {
                         let surface = frame
@@ -1074,7 +1148,7 @@ impl VideoCaptureSession {
                         let texture: ID3D11Texture2D = access
                             .GetInterface()
                             .map_err(|error| win_error("Tekstur WGC gagal", error))?;
-                        sink.write(
+                        let info = sink.write(
                             device,
                             context,
                             &texture,
@@ -1085,7 +1159,11 @@ impl VideoCaptureSession {
                                 rect.height,
                             ),
                             staging,
-                        )
+                        )?;
+                        if *manual_cursor {
+                            sink.draw_cursor(*rect);
+                        }
+                        Ok(info)
                     })();
                     let _ = frame.Close();
                     result.map(Some)

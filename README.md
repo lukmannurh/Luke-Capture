@@ -5,7 +5,7 @@
   <p>Built in Rust. No Electron, no WebView2, no telemetry, and it closes completely when you close it.</p>
 
   <p>
-    <a href="https://github.com/lukmannurh/Luke-Capture/releases/tag/v2.0.0-rc9"><img src="https://img.shields.io/badge/release-v2.0.0--rc9-teal?style=flat-square" alt="Release v2.0.0-rc9"></a>
+    <a href="https://github.com/lukmannurh/Luke-Capture/releases/tag/v2.0.0-rc10"><img src="https://img.shields.io/badge/release-v2.0.0--rc10-teal?style=flat-square" alt="Release v2.0.0-rc10"></a>
     <img src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-333?style=flat-square" alt="Platform: Windows 10 and 11">
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-333?style=flat-square" alt="License: MIT"></a>
     <img src="https://img.shields.io/badge/built%20with-Rust-dea584?style=flat-square" alt="Built with Rust">
@@ -21,7 +21,7 @@
   </p>
 </div>
 
-> **Status:** v2.0.0-rc9 is awaiting physical testing on Windows 10 LTSC with a
+> **Status:** v2.0.0-rc10 is awaiting physical testing on Windows 10 LTSC with a
 > Core i3 Gen 2. It is not final and not code-signed yet. Green CI is not
 > proof of physical device testing.
 
@@ -44,19 +44,19 @@ background after you close the app.
 
 **Image editor**
 
-- Non-destructive editing that opens maximized: crop, resize/scale, rotate, flip, line, arrow, rectangle/circle, pen, highlighter, inline text on the canvas, step numbers, blur, and pixelate.
-- Undo/redo, zoom/pan, padding/border, export, and copy. Colors come from a 16-preset grid, a custom picker, and an accurate eyedropper.
+- Non-destructive editing that opens maximized: crop, resize/scale, rotate, flip, line, arrow, rectangle/circle, pen, highlighter, inline text on the canvas (font/bold/italic/underline/alignment/stroke/shadow/rounded background), step numbers, stamps, blur, and pixelate. Objects can be duplicated, re-layered, and freely rotated; the Save button stays fully visible at 1024x768.
+- Undo/redo (selection restored), zoom-to-cursor with a 100% button, padding/border, export, and copy on worker threads. Colors come from a 16-preset grid, recent colors, an HSV picker with HEX input, and an accurate eyedropper.
 
 **Recording**
 
-- Media Foundation MP4 (H.264/AAC) with real-time timestamps, so output speed is always 1x with no slow motion.
+- Media Foundation MP4 (H.264/AAC) with real-time timestamps, so output speed is always 1x with no slow motion. Real FPS 24/30/60/90/120 (never clamped to 30); bitrate follows resolution and FPS. 1366x768 recordings are not diagonally sheared (real MF stride, BT.709 above 720p).
 - Native resolution with sharp bitrate, hardware transform when available, software fallback, and Saver/Balanced/Sharp presets.
 - WASAPI system loopback plus microphone, with mic boost 0-300%, light auto-boost/AGC, and a soft limiter.
 - Floating Pause/Stop/Discard/Mic/Sound toolbar, `.partial.mp4` files, and recovery.
 
 **Video editor**
 
-- Thumbnail timeline with playhead: play/pause, scrub, trim, split and delete segments, interactive crop in the preview, mute/volume, and 0.5x-2x speed.
+- Thumbnail timeline with playhead, zoom, time ruler, and audio waveform: big play/pause, Space/J/K/L, scrub, trim, split and delete segments, interactive even crop in the preview, mute/volume, and 0.5x-2x speed with loudness-correct WSOLA. A contextual inspector shows source/trim/output/crop/audio details on wide windows.
 - **Native MP4 export** through Windows Media Foundation: trim, middle cuts, crop, volume, and speed work without FFmpeg. FFmpeg stays optional for lossless trim, WebM, and remuxing fragmented MP4/MKV, and the source file is never overwritten.
 
 **App behavior**
@@ -70,14 +70,14 @@ background after you close the app.
 
 | Format | Link |
 | --- | --- |
-| Installer, per-user, no UAC (recommended) | [LukeCapture-v2.0.0-rc9-windows-x64-setup.exe](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc9/LukeCapture-v2.0.0-rc9-windows-x64-setup.exe) |
-| Portable, runs directly | [LukeCapture-v2.0.0-rc9-windows-x64.exe](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc9/LukeCapture-v2.0.0-rc9-windows-x64.exe) |
-| Portable ZIP | [LukeCapture-v2.0.0-rc9-windows-x64.zip](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc9/LukeCapture-v2.0.0-rc9-windows-x64.zip) |
-| Portable 7z | [LukeCapture-v2.0.0-rc9-windows-x64.7z](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc9/LukeCapture-v2.0.0-rc9-windows-x64.7z) |
-| Portable tar.gz | [LukeCapture-v2.0.0-rc9-windows-x64.tar.gz](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc9/LukeCapture-v2.0.0-rc9-windows-x64.tar.gz) |
-| Checksums | [SHA256SUMS-v2.0.0-rc9.txt](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc9/SHA256SUMS-v2.0.0-rc9.txt) |
+| Installer, per-user, no UAC (recommended) | [LukeCapture-v2.0.0-rc10-windows-x64-setup.exe](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc10/LukeCapture-v2.0.0-rc10-windows-x64-setup.exe) |
+| Portable, runs directly | [LukeCapture-v2.0.0-rc10-windows-x64.exe](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc10/LukeCapture-v2.0.0-rc10-windows-x64.exe) |
+| Portable ZIP | [LukeCapture-v2.0.0-rc10-windows-x64.zip](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc10/LukeCapture-v2.0.0-rc10-windows-x64.zip) |
+| Portable 7z | [LukeCapture-v2.0.0-rc10-windows-x64.7z](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc10/LukeCapture-v2.0.0-rc10-windows-x64.7z) |
+| Portable tar.gz | [LukeCapture-v2.0.0-rc10-windows-x64.tar.gz](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc10/LukeCapture-v2.0.0-rc10-windows-x64.tar.gz) |
+| Checksums | [SHA256SUMS-v2.0.0-rc10.txt](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc10/SHA256SUMS-v2.0.0-rc10.txt) |
 
-All formats: [release v2.0.0-rc9](https://github.com/lukmannurh/Luke-Capture/releases/tag/v2.0.0-rc9).
+All formats: [release v2.0.0-rc10](https://github.com/lukmannurh/Luke-Capture/releases/tag/v2.0.0-rc10).
 
 ## Installation
 

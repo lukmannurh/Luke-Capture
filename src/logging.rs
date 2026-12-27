@@ -25,12 +25,47 @@ pub fn log_path() -> PathBuf {
 
 /// Local rotating log. Callers must never pass screen contents, clipboard
 /// text, credentials, or other sensitive data.
+static LOG_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// RC10: potong tengah (kepala + 80 karakter ekor), \r/\n jadi
+/// spasi agar satu entri selalu satu baris.
+pub fn sanitize_log_message(message: &str) -> String {
+    let flat: String = message
+        .chars()
+        .map(|ch| if ch == '\r' || ch == '\n' { ' ' } else { ch })
+        .collect();
+    let chars: Vec<char> = flat.chars().collect();
+    if chars.len() <= 500 {
+        return flat;
+    }
+    let head: String = chars[..400].iter().collect();
+    let tail: String = chars[chars.len() - 80..].iter().collect();
+    format!("{head} … {tail}")
+}
+
 pub fn log(message: &str) {
+    let _guard = LOG_MUTEX
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
     let path = log_path();
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    rotate_if_needed(&path, MAX_LOG_BYTES);
+    let oversized = std::fs::metadata(&path).is_ok_and(|m| m.len() > MAX_LOG_BYTES);
+    if oversized && !rotate_if_needed(&path, MAX_LOG_BYTES) {
+        // Catat kegagalan rotasi di entri berikutnya (best-effort).
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+        {
+            let _ = writeln!(
+                file,
+                "{} rotasi log gagal",
+                crate::utils::timestamp_stem("%Y-%m-%d_%H-%M-%S")
+            );
+        }
+    }
     if let Ok(mut file) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -40,7 +75,7 @@ pub fn log(message: &str) {
             file,
             "{} {}",
             crate::utils::timestamp_stem("%Y-%m-%d_%H-%M-%S"),
-            message.chars().take(500).collect::<String>()
+            sanitize_log_message(message)
         );
     }
 }
@@ -71,5 +106,21 @@ mod tests {
             MAX_LOG_BYTES + 1
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod rc10_log_tests {
+    use super::*;
+    #[test]
+    fn sanitize_newline_jadi_spasi() {
+        assert_eq!(sanitize_log_message("a\r\nb"), "a  b");
+    }
+    #[test]
+    fn sanitize_potong_tengah_ekor_utuh() {
+        let message = format!("{}EKOR", "x".repeat(600));
+        let out = sanitize_log_message(&message);
+        assert!(out.ends_with("EKOR"));
+        assert!(out.chars().count() < 520);
     }
 }

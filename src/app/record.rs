@@ -45,6 +45,11 @@ struct RecordState {
     stop: AtomicBool,
     discard: AtomicBool,
     paused: AtomicBool,
+    /// RC10 S093: total jeda satu sumber kebenaran untuk
+    /// capture, audio, dan timer toolbar (dulu tiap thread
+    /// menghitung sendiri dan toolbar tidak mengurangi jeda).
+    paused_total_ms: AtomicU64,
+    pause_started_ms: AtomicU64,
     system_audio: AtomicBool,
     microphone: AtomicBool,
     frames: AtomicU64,
@@ -138,7 +143,32 @@ impl RecordState {
         crate::logging::log("record: encoder dan frame pertama siap, counter drop di-reset ke 0");
     }
 
-    fn active_elapsed(&self, paused_total: Duration) -> Duration {
+    fn toggle_pause(&self) {
+        let now = unix_ms_now();
+        if self.paused.load(Ordering::Relaxed) {
+            let started = self.pause_started_ms.swap(0, Ordering::Relaxed);
+            if started > 0 {
+                self.paused_total_ms
+                    .fetch_add(now.saturating_sub(started), Ordering::Relaxed);
+            }
+            self.paused.store(false, Ordering::Relaxed);
+        } else {
+            self.pause_started_ms.store(now, Ordering::Relaxed);
+            self.paused.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn paused_total(&self) -> Duration {
+        let mut total = self.paused_total_ms.load(Ordering::Relaxed);
+        let started = self.pause_started_ms.load(Ordering::Relaxed);
+        if started > 0 {
+            total += unix_ms_now().saturating_sub(started);
+        }
+        Duration::from_millis(total)
+    }
+
+    fn active_elapsed(&self) -> Duration {
+        let paused_total = self.paused_total();
         // PTS real-time QPC sejak gate dibuka; Instant hanya
         // fallback bila QPC tidak tersedia.
         if let Ok(gate) = self.gate_qpc.lock()
@@ -289,7 +319,13 @@ fn run_record_inner(args: &[String]) -> Result<(), String> {
                 if let Ok(mut slot) = encoder_state.init_error.lock()
                     && slot.is_none()
                 {
-                    *slot = Some(format!("Encoder MP4 gagal diinisialisasi: {error}"));
+                    *slot = Some(format!(
+                        "{}: {error}",
+                        tr(
+                            "Encoder MP4 gagal diinisialisasi",
+                            "MP4 encoder failed to initialise"
+                        )
+                    ));
                 }
                 return Err(EncodeFailure::Message(error));
             }
@@ -401,7 +437,6 @@ fn run_record_inner(args: &[String]) -> Result<(), String> {
         // SAFETY: objek kernel bernama Local\ milik sesi pengguna; handle ditutup pada jalur yang sama, tanpa berbagi pointer.
         let pace_timer = unsafe { CreateWaitableTimerW(None, false, None).ok() };
         let mut drop_armed_seen = false;
-        let mut paused_total = Duration::ZERO;
         let mut pause_started: Option<Instant> = None;
         let mut capture_error_logged = false;
         let mut consecutive_errors: u32 = 0;
@@ -417,8 +452,7 @@ fn run_record_inner(args: &[String]) -> Result<(), String> {
                 pace_wait(pace_timer, Duration::from_millis(50));
                 continue;
             }
-            if let Some(paused_at) = pause_started.take() {
-                paused_total += paused_at.elapsed();
+            if pause_started.take().is_some() {
                 // No catch-up burst after pause: next slot starts now.
                 pacer.reset();
             }
@@ -430,7 +464,7 @@ fn run_record_inner(args: &[String]) -> Result<(), String> {
                 drop_armed_seen = true;
                 pacer.reset();
             }
-            let active = capture_state.active_elapsed(paused_total);
+            let active = capture_state.active_elapsed();
             let active_hns = active.as_nanos() as i64 / 100;
             let Some(decision) = pacer.poll(active_hns) else {
                 // Tidur tepat sampai slot berikutnya jatuh tempo.
@@ -634,7 +668,6 @@ fn run_record_inner(args: &[String]) -> Result<(), String> {
         if !audio_state.wait_for_gate() {
             return;
         }
-        let mut paused_total = Duration::ZERO;
         let mut pause_started: Option<Instant> = None;
         let mut frames_written: u64 = 0;
         // RC8 1.2: sampel hasil mix yang belum terkirim disimpan
@@ -658,9 +691,7 @@ fn run_record_inner(args: &[String]) -> Result<(), String> {
                 std::thread::sleep(Duration::from_millis(50));
                 continue;
             }
-            if let Some(paused_at) = pause_started.take() {
-                paused_total += paused_at.elapsed();
-            }
+            let _ = pause_started.take();
             let system_samples = if audio_state.system_audio.load(Ordering::Relaxed) {
                 system
                     .as_ref()
@@ -778,6 +809,21 @@ fn run_record_inner(args: &[String]) -> Result<(), String> {
                                 .to_string(),
                             );
                         }
+                        // RC10: sempat bersinyal lalu mati >5 detik
+                        // juga peringatan Review.
+                        if mic_signal_seen
+                            && since.elapsed() > Duration::from_secs(5)
+                            && let Ok(mut slot) = audio_state.mic_warning.lock()
+                            && slot.is_none()
+                        {
+                            *slot = Some(
+                                tr(
+                                    "Mikrofon sempat bersinyal lalu kosong lebih dari 5 detik di tengah rekaman (mungkin dicabut/dibisukan)",
+                                    "The microphone had signal then went silent for over 5 seconds during recording (possibly unplugged/muted)",
+                                )
+                                .to_string(),
+                            );
+                        }
                     }
                 }
             } else {
@@ -795,7 +841,7 @@ fn run_record_inner(args: &[String]) -> Result<(), String> {
                 microphone_settings,
             );
             sample_queue.push(&mixed);
-            let active = audio_state.active_elapsed(paused_total);
+            let active = audio_state.active_elapsed();
             let target_frames = (active.as_secs_f64() * 48_000.0) as u64;
             if target_frames > frames_written {
                 let needed = (target_frames - frames_written).min(4_800) as usize;
@@ -824,6 +870,12 @@ fn run_record_inner(args: &[String]) -> Result<(), String> {
             }
             std::thread::sleep(Duration::from_millis(20));
         }
+        // RC10: lepas antarmuka WASAPI dulu, lalu CoUninitialize
+        // berpasangan untuk tiap init_com yang sukses di thread ini.
+        drop(system);
+        drop(microphone);
+        crate::audio::windows::uninit_com();
+        crate::audio::windows::uninit_com();
     });
 
     let stop_event_state = state.clone();
@@ -880,7 +932,13 @@ fn run_record_inner(args: &[String]) -> Result<(), String> {
         // RC7 1.4: error inisialisasi tidak meninggalkan parsial 0 byte.
         let _ = remove_file_if_empty(&partial);
         spawn_mode("--hub");
-        return Err(format!("Capture gagal diinisialisasi: {error}"));
+        return Err(format!(
+            "{}: {error}",
+            tr(
+                "Capture gagal diinisialisasi",
+                "Capture failed to initialise"
+            )
+        ));
     }
 
     // Gate hanya dibuka setelah encoder siap (maks 15 detik): init
@@ -916,7 +974,13 @@ fn run_record_inner(args: &[String]) -> Result<(), String> {
                 .lock()
                 .ok()
                 .and_then(|slot| slot.clone())
-                .unwrap_or_else(|| "Encoder MP4 gagal diinisialisasi".to_string());
+                .unwrap_or_else(|| {
+                    tr(
+                        "Encoder MP4 gagal diinisialisasi",
+                        "MP4 encoder failed to initialise",
+                    )
+                    .to_string()
+                });
             return Err(if cleaned_empty {
                 format!("{message}\nFile parsial 0 byte dibersihkan otomatis.")
             } else {
@@ -984,8 +1048,11 @@ fn run_record_inner(args: &[String]) -> Result<(), String> {
                 ));
                 clear_zoom_markers();
                 toast(
-                    "Rekaman gagal",
-                    "File hasil kosong (0 byte) sudah dibersihkan otomatis.",
+                    tr("Rekaman gagal", "Recording failed"),
+                    tr(
+                        "File hasil kosong (0 byte) sudah dibersihkan otomatis.",
+                        "The empty (0-byte) result file was cleaned up automatically.",
+                    ),
                 );
                 spawn_mode("--hub");
                 return Ok(());
@@ -1068,7 +1135,12 @@ fn run_record_inner(args: &[String]) -> Result<(), String> {
             review_path.display()
         ));
         return Err(format!(
-            "Rekaman selesai tetapi gagal disiapkan untuk Review.\nFile parsial dipertahankan: {}\n{error}",
+            "{}\n{}: {}\n{error}",
+            tr(
+                "Rekaman selesai tetapi gagal disiapkan untuk Review.",
+                "Recording finished but could not be prepared for Review."
+            ),
+            tr("File parsial dipertahankan", "Partial file kept"),
             partial.display()
         ));
     }
@@ -1261,12 +1333,11 @@ fn record_validation_failure_dialog(partial: &Path, error: &Mp4ValidationError) 
 /// format (0xC00D36B4) atau frame kosong/hitam total.
 pub fn run_thumbnail_test(mp4: PathBuf, png: PathBuf) -> Result<(), String> {
     let reader = crate::editor_video::windows_reader::SourceReader::open(&mp4)?;
-    let frame = reader
-        .frame_at(Duration::ZERO)
-        .or_else(|_| reader.frame_at(Duration::from_millis(100)))?;
+    let frame = reader.thumbnail_frame()?;
     if frame.width == 0 || frame.height == 0 || frame.rgba.is_empty() {
         return Err(format!(
-            "thumbnail kosong untuk {} ({}x{})",
+            "{} {} ({}x{})",
+            tr("thumbnail kosong untuk", "empty thumbnail for"),
             mp4.display(),
             frame.width,
             frame.height
@@ -1281,7 +1352,8 @@ pub fn run_thumbnail_test(mp4: PathBuf, png: PathBuf) -> Result<(), String> {
         .count();
     if non_black == 0 {
         return Err(format!(
-            "thumbnail hitam total untuk {} (format {:?})",
+            "{} {} (format {:?})",
+            tr("thumbnail hitam total untuk", "all-black thumbnail for"),
             mp4.display(),
             reader.frame_format()
         ));
@@ -1308,7 +1380,11 @@ pub fn run_trim_test(mp4: PathBuf) -> Result<(), String> {
     let duration = reader.info.duration;
     if duration < Duration::from_millis(500) {
         return Err(format!(
-            "durasi terlalu pendek untuk uji trim: {duration:?} ({})",
+            "{}: {duration:?} ({})",
+            tr(
+                "durasi terlalu pendek untuk uji trim",
+                "duration too short for trim test"
+            ),
             mp4.display()
         ));
     }
@@ -1321,7 +1397,11 @@ pub fn run_trim_test(mp4: PathBuf) -> Result<(), String> {
         .map_err(|error| error.to_string())?;
     let frame = reader.frame_at(start + Duration::from_millis(50))?;
     if frame.rgba.is_empty() {
-        return Err("frame di dalam rentang trim kosong".to_string());
+        return Err(tr(
+            "frame di dalam rentang trim kosong",
+            "frame inside trim range is empty",
+        )
+        .to_string());
     }
     println!(
         "trim ok duration={duration:?} trim={start:?}..{end:?} frame={}x{} format={:?}",
@@ -1417,9 +1497,15 @@ fn review_recording(
     initial_saved: Option<PathBuf>,
 ) {
     let validation = &report.validation;
+    // RC10 H-2: ringkasan utama manusiawi; statistik teknis di
+    // balik tombol Detail (bukan "Validasi Source Reader: OK"
+    // hardcoded + "duplikat dibuang 0" di muka).
     let summary = format!(
-        "{}: OK\n{} {:.1} {}, {}x{}, {:.1} MB, audio {}, encoder {}.\n{} {}, {} {}, silence {}.",
-        tr("Validasi Source Reader", "Source Reader validation"),
+        "✓ {}\n{} {:.1} {}, {}x{}, {:.1} MB, audio {}.",
+        tr(
+            "Rekaman selesai dan dapat diputar",
+            "Recording finished and playable"
+        ),
         tr("Durasi", "Duration"),
         validation.duration_seconds(),
         tr("detik", "seconds"),
@@ -1436,55 +1522,21 @@ fn review_recording(
         } else {
             tr("tidak ada", "none").to_string()
         },
-        report.encoder_mode.name(),
-        // --review tidak punya statistik frame nyata; baris
-        // sintetis "Frame video 0" disembunyikan (RC8 1.1).
-        if show_frame_stats {
-            tr("Frame video", "Video frames")
-        } else {
-            ""
-        },
-        if show_frame_stats {
-            report.video_frames_written
-        } else {
-            0
-        },
-        if show_frame_stats {
-            tr("duplikat dibuang", "duplicates dropped")
-        } else {
-            ""
-        },
-        if show_frame_stats {
-            report.dropped_duplicate_video_frames
-        } else {
-            0
-        },
-        if show_frame_stats {
-            report.silence_frames_written
-        } else {
-            0
-        },
     );
-    let summary = if show_frame_stats {
-        summary
-    } else {
-        summary.lines().next().unwrap_or_default().to_string()
-            + "\n"
-            + summary
-                .lines()
-                .nth(1)
-                .unwrap_or_default()
-                .trim_end_matches([' ', ',', '.'])
-            + "."
-    };
+    let detail = format!(
+        "encoder {}, {} {}, {} {}, silence {}",
+        report.encoder_mode.name(),
+        tr("frame video", "video frames"),
+        report.video_frames_written,
+        tr("frame duplikat", "duplicate frames"),
+        report.dropped_duplicate_video_frames,
+        report.silence_frames_written,
+    );
+    let _ = show_frame_stats;
     // Thumbnail frame pertama dari Source Reader yang sama dengan
     // validasi; kegagalan thumbnail tidak menggagalkan Review.
     let thumbnail = crate::editor_video::windows_reader::SourceReader::open(&temp_path)
-        .and_then(|reader| {
-            reader
-                .frame_at(std::time::Duration::ZERO)
-                .or_else(|_| reader.frame_at(std::time::Duration::from_millis(100)))
-        })
+        .and_then(|reader| reader.thumbnail_frame())
         .map(|frame| frame.downscale_max_width(560))
         .map_err(|error| {
             crate::logging::log(&format!(
@@ -1501,6 +1553,8 @@ fn review_recording(
         ask_save,
         telemetry: telemetry.clone(),
         summary,
+        detail,
+        show_detail: false,
         thumbnail,
         texture: None,
         saved_path: initial_saved,
@@ -1552,6 +1606,8 @@ struct ReviewApp {
     ask_save: bool,
     telemetry: crate::telemetry::Telemetry,
     summary: String,
+    detail: String,
+    show_detail: bool,
     thumbnail: Option<crate::image_buffer::ImageBuffer>,
     texture: Option<eframe::egui::TextureHandle>,
     saved_path: Option<PathBuf>,
@@ -1791,6 +1847,19 @@ impl eframe::App for ReviewApp {
             centered_column(ui, 760.0, |ui| {
                 ui.heading(tr("Review Rekaman", "Recording Review"));
                 ui.label(&self.summary);
+                if ui
+                    .small_button(if self.show_detail {
+                        tr("Sembunyikan Detail", "Hide Details")
+                    } else {
+                        tr("Detail", "Details")
+                    })
+                    .clicked()
+                {
+                    self.show_detail = !self.show_detail;
+                }
+                if self.show_detail {
+                    ui.small(&self.detail);
+                }
                 if let Some(warning) = &self.mic_warning {
                     ui.colored_label(
                         eframe::egui::Color32::from_rgb(0xB4, 0x53, 0x09),
@@ -1817,15 +1886,12 @@ impl eframe::App for ReviewApp {
                     let scale = (max_w / thumb.width.max(1) as f32).min(1.0);
                     ui.image((
                         texture.id(),
-                        eframe::egui::vec2(
-                            thumb.width as f32 * scale,
-                            thumb.height as f32 * scale,
-                        ),
+                        eframe::egui::vec2(thumb.width as f32 * scale, thumb.height as f32 * scale),
                     ));
                 } else {
                     ui.label(tr(
-                        "Thumbnail frame pertama tidak tersedia; validasi Source Reader di atas tetap berlaku.",
-                        "First-frame thumbnail unavailable; the Source Reader validation above still applies.",
+                        "Thumbnail frame pertama tidak tersedia.",
+                        "First-frame thumbnail unavailable.",
                     ));
                 }
                 ui.add_space(6.0);
@@ -1854,11 +1920,31 @@ impl eframe::App for ReviewApp {
                 // tersalin (master 3.3).
                 ui.horizontal_wrapped(|ui| {
                     let size = eframe::egui::vec2(168.0, 42.0);
-                    if hub_button_state(ui, dark, Some(HubIcon::Play), tr("Putar", "Play"), tr("Putar rekaman", "Play the recording"), size, 0, true).clicked() {
+                    if hub_button_state(
+                        ui,
+                        dark,
+                        Some(HubIcon::Play),
+                        tr("Putar", "Play"),
+                        tr("Putar rekaman", "Play the recording"),
+                        size,
+                        0,
+                        true,
+                    )
+                    .clicked()
+                    {
                         self.play();
                     }
-                    if hub_button_state(ui, dark, Some(HubIcon::Edit), "Edit / Trim Video", tr("Buka editor video", "Open the video editor"), size, 0, true)
-                        .clicked()
+                    if hub_button_state(
+                        ui,
+                        dark,
+                        Some(HubIcon::Edit),
+                        "Edit / Trim Video",
+                        tr("Buka editor video", "Open the video editor"),
+                        size,
+                        0,
+                        true,
+                    )
+                    .clicked()
                     {
                         self.edit_trim();
                     }
@@ -1895,9 +1981,15 @@ impl eframe::App for ReviewApp {
                         ui,
                         dark,
                         Some(HubIcon::Copy),
-                        self.copied
-                            .label_lang(now_ms, tr("Salin Path", "Copy Path"), ui_language()),
-                        tr("Salin path file ke clipboard", "Copy the file path to the clipboard"),
+                        self.copied.label_lang(
+                            now_ms,
+                            tr("Salin Path", "Copy Path"),
+                            ui_language(),
+                        ),
+                        tr(
+                            "Salin path file ke clipboard",
+                            "Copy the file path to the clipboard",
+                        ),
                         size,
                         if copied_active { 3 } else { 0 },
                         true,
@@ -1908,11 +2000,18 @@ impl eframe::App for ReviewApp {
                         match copy_text_to_clipboard(&path) {
                             Ok(()) => {
                                 self.copied.trigger(now_ms);
-                                self.status = tr("✓ Path tersalin ke clipboard.", "✓ Path copied to clipboard.").to_string();
+                                self.status = tr(
+                                    "✓ Path tersalin ke clipboard.",
+                                    "✓ Path copied to clipboard.",
+                                )
+                                .to_string();
                             }
                             Err(error) => {
                                 self.copied.clear();
-                                self.status = format!("{}: {error}", tr("Gagal menyalin path", "Failed to copy the path"));
+                                self.status = format!(
+                                    "{}: {error}",
+                                    tr("Gagal menyalin path", "Failed to copy the path")
+                                );
                             }
                         }
                     }
@@ -1930,8 +2029,17 @@ impl eframe::App for ReviewApp {
                     {
                         self.discard();
                     }
-                    if hub_button_state(ui, dark, Some(HubIcon::Back), tr("Kembali ke Hub", "Back to Hub"), tr("Kembali ke Menu Utama", "Back to Main Menu"), size, 0, true)
-                        .clicked()
+                    if hub_button_state(
+                        ui,
+                        dark,
+                        Some(HubIcon::Back),
+                        tr("Kembali ke Hub", "Back to Hub"),
+                        tr("Kembali ke Menu Utama", "Back to Main Menu"),
+                        size,
+                        0,
+                        true,
+                    )
+                    .clicked()
                     {
                         self.back_to_hub();
                     }
@@ -1959,7 +2067,7 @@ fn review_fallback_dialog(
     let mut saved = false;
     loop {
         let body = format!(
-            "{}{}\n\n{}: OK\n{} {:.1} {}, {}x{}, {:.1} MB, audio {}, encoder {}.",
+            "{}{}\n\n✓ {}\n{} {:.1} {}, {}x{}, {:.1} MB, audio {}.",
             mic_warning
                 .map(|warning| format!("⚠ {warning}\n\n"))
                 .unwrap_or_default(),
@@ -1975,7 +2083,10 @@ fn review_fallback_dialog(
                     current.display()
                 )
             },
-            tr("Validasi Source Reader", "Source Reader validation"),
+            tr(
+                "Rekaman selesai dan dapat diputar",
+                "Recording finished and playable"
+            ),
             tr("Durasi", "Duration"),
             validation.duration_seconds(),
             tr("detik", "seconds"),
@@ -1987,7 +2098,6 @@ fn review_fallback_dialog(
             } else {
                 tr("tidak ada", "none")
             },
-            report.encoder_mode.name(),
         );
         // Salin Path (indeks 4) di dalam dialog: hijau
         // "✓ Tersalin!" + toast, dialog tetap terbuka (master 3.3).
@@ -2125,7 +2235,7 @@ fn review_fallback_dialog(
 /// gagal ("Server execution failed" di Windows 10 LTSC debloat),
 /// sehingga kegagalan tidak pernah terlihat; ShellExecute mengembalikan
 /// kode <= 32 pada kegagalan dan dapat ditangani.
-fn play_video(path: &Path) -> Result<(), String> {
+pub(crate) fn play_video(path: &Path) -> Result<(), String> {
     let wide: Vec<u16> = path.to_string_lossy().encode_utf16().chain([0]).collect();
     // SAFETY: Win32 UI/shell: handle milik proses ini atau diterima dari OS selama pemanggilan; string UTF-16 null-terminated dan hidup selama pemanggilan sinkron.
     let result = unsafe {
@@ -2139,11 +2249,16 @@ fn play_video(path: &Path) -> Result<(), String> {
         )
     };
     let code = result.0 as isize;
+    crate::logging::log(&format!("ShellExecuteW open {} -> {code}", path.display()));
     if code > 32 {
         Ok(())
     } else {
         Err(format!(
-            "ShellExecute gagal membuka pemutar default (HRESULT/kode {code}, 0x{:08X})",
+            "{} {code}, 0x{:08X})",
+            tr(
+                "ShellExecute gagal membuka pemutar default (HRESULT/kode",
+                "ShellExecute failed to open the default player (HRESULT/code"
+            ),
             code as u32
         ))
     }
@@ -2248,21 +2363,36 @@ fn check_mp4_validity_dialog(path: &Path) {
     }
 }
 
-fn recover_partial_files(config: &Config) {
-    let directory = config.resolved_output_directory();
-    let Ok(entries) = std::fs::read_dir(&directory) else {
-        return;
-    };
-    let mut prompt: Vec<(PathBuf, u64)> = Vec::new();
-    for entry in entries.filter_map(Result::ok) {
-        let path = entry.path();
-        if !path
-            .file_name()
-            .is_some_and(|name| name.to_string_lossy().ends_with(".partial.mp4"))
-        {
+pub(crate) fn recover_partial_files(config: &Config) {
+    // RC10 H-6: pindai folder hasil DAN temp Review, rekursif,
+    // case-insensitive (.PARTIAL.MP4 ikut ditemukan).
+    let mut stack = vec![
+        config.resolved_output_directory(),
+        crate::paths::review_temp_dir(),
+    ];
+    let mut found: Vec<PathBuf> = Vec::new();
+    while let Some(directory) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&directory) else {
             continue;
+        };
+        for entry in entries.filter_map(Result::ok) {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.file_name().is_some_and(|name| {
+                name.to_string_lossy()
+                    .to_lowercase()
+                    .ends_with(".partial.mp4")
+            }) {
+                found.push(path);
+            }
         }
-        let bytes = entry.metadata().map(|meta| meta.len()).unwrap_or(0);
+    }
+    found.sort();
+    found.dedup();
+    let mut prompt: Vec<(PathBuf, u64)> = Vec::new();
+    for path in found {
+        let bytes = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
         match classify_partial_file(bytes) {
             // T7: parsial 0 byte tidak berisi apa pun dan tidak boleh
             // memblokir start rekaman; bersihkan otomatis + catat log.
@@ -2365,14 +2495,19 @@ fn recovered_partial_path(path: &Path) -> PathBuf {
         .file_name()
         .map(|name| name.to_string_lossy().to_string())
         .unwrap_or_default();
-    let stem = name.strip_suffix(".partial.mp4").unwrap_or(&name);
+    let lower = name.to_lowercase();
+    let stem = if lower.ends_with(".partial.mp4") {
+        &name[..name.len() - ".partial.mp4".len()]
+    } else {
+        &name
+    };
     path.with_file_name(format!("{stem}.recovered.mp4"))
 }
 
 // --- Recording toolbar (pill) -----------------------------------------------
 // Custom-painted pill: red REC dot, tabular monospace timer, Mic/Suara
-// green AKTIF / red struck-through MATI with level bars, Zoom button
-// (Ctrl+Shift+Z), drag handle. Layout in logical pixels, DPI-scaled so
+// green AKTIF / red struck-through MATI with level bars, drag
+// handle. Layout in logical pixels, DPI-scaled so
 // text never collides at 100-150%.
 
 static TOOLBAR_STATE: std::sync::OnceLock<Arc<RecordState>> = std::sync::OnceLock::new();
@@ -2409,6 +2544,9 @@ const TOOLBAR_BUTTONS: [(ToolbarButton, i32, i32); 5] = [
 ];
 /// Terakhir kursor berada di atas toolbar (auto-dim RC8 3.1).
 static TOOLBAR_LAST_HOVER_MS: AtomicU64 = AtomicU64::new(0);
+/// Alpha toolbar terakhir (RC10: repaint hanya saat berubah).
+static TOOLBAR_ALPHA: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(235);
+static TOOLBAR_LAST_SECOND: AtomicU64 = AtomicU64::new(0);
 
 fn run_toolbar(state: Arc<RecordState>) {
     let _ = TOOLBAR_STATE.set(state.clone());
@@ -2571,10 +2709,7 @@ unsafe extern "system" fn toolbar_proc(
                     (TOOLBAR_STATE.get(), toolbar_button_at(x, y, scale))
                 {
                     match button {
-                        ToolbarButton::Pause => {
-                            let paused = !state.paused.load(Ordering::Relaxed);
-                            state.paused.store(paused, Ordering::Relaxed);
-                        }
+                        ToolbarButton::Pause => state.toggle_pause(),
                         ToolbarButton::Stop => state.stop.store(true, Ordering::Relaxed),
                         ToolbarButton::Discard => {
                             state.discard.store(true, Ordering::Relaxed);
@@ -2593,14 +2728,31 @@ unsafe extern "system" fn toolbar_proc(
                 }
                 LRESULT(0)
             }
+            WM_ERASEBKGND => LRESULT(1),
+            WM_DISPLAYCHANGE | WM_DPICHANGED => {
+                // RC10 S092: display/DPI berubah di tengah rekam;
+                // gambar ulang dengan skala jendela terbaru.
+                let _ = InvalidateRect(Some(hwnd), None, true);
+                LRESULT(0)
+            }
             WM_TIMER => {
                 // Auto-dim: 235 saat hover/baru muncul, 150
                 // sesudah 3 detik tanpa kursor di atas toolbar.
+                // RC10 S098: SetLayeredWindowAttributes +
+                // InvalidateRect hanya saat alpha berubah atau
+                // detik timer berganti (bukan repaint 5 Hz).
                 let idle_ms =
                     unix_ms_now().saturating_sub(TOOLBAR_LAST_HOVER_MS.load(Ordering::Relaxed));
                 let alpha: u8 = if idle_ms > 3_000 { 150 } else { 235 };
-                let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA);
-                let _ = InvalidateRect(Some(hwnd), None, true);
+                let second = unix_ms_now() / 1_000;
+                let alpha_changed = TOOLBAR_ALPHA.swap(alpha, Ordering::Relaxed) != alpha;
+                let second_changed = TOOLBAR_LAST_SECOND.swap(second, Ordering::Relaxed) != second;
+                if alpha_changed {
+                    let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA);
+                }
+                if alpha_changed || second_changed {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
                 LRESULT(0)
             }
             WM_PAINT => {
@@ -2612,12 +2764,55 @@ unsafe extern "system" fn toolbar_proc(
     }
 }
 
+thread_local! {
+    static TOOLBAR_FONTS: std::cell::RefCell<Option<(u32, isize, isize, isize)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Font toolbar ter-cache; dibuat ulang hanya bila skala DPI
+/// berubah (font lama dihapus saat diganti).
+fn toolbar_fonts(scale: f32) -> (HFONT, HFONT, HFONT) {
+    TOOLBAR_FONTS.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        let key = scale.to_bits();
+        if let Some((cached_key, font, timer, small)) = *cache
+            && cached_key == key
+        {
+            return (
+                HFONT(font as *mut core::ffi::c_void),
+                HFONT(timer as *mut core::ffi::c_void),
+                HFONT(small as *mut core::ffi::c_void),
+            );
+        }
+        if let Some((_, font, timer, small)) = cache.take() {
+            // SAFETY: handle font cache milik thread ini, tidak
+            // sedang dipilih di DC mana pun saat diganti.
+            unsafe {
+                let _ = DeleteObject(HFONT(font as *mut core::ffi::c_void).into());
+                let _ = DeleteObject(HFONT(timer as *mut core::ffi::c_void).into());
+                let _ = DeleteObject(HFONT(small as *mut core::ffi::c_void).into());
+            }
+        }
+        // SAFETY: segoe_font membuat HFONT baru milik pemanggil;
+        // kepemilikan berpindah ke cache thread.
+        let (font, timer, small) = unsafe {
+            (
+                segoe_font(10, 600, scale, false),
+                segoe_font(13, 600, scale, true),
+                segoe_font(10, 400, scale, false),
+            )
+        };
+        *cache = Some((key, font.0 as isize, timer.0 as isize, small.0 as isize));
+        (font, timer, small)
+    })
+}
+
 fn paint_toolbar(hwnd: HWND) {
     // SAFETY: GDI: handle dibuat dan dibebaskan berpasangan di jalur ini; pointer piksel/DIB valid selama pemanggilan sinkron dan ukuran buffer sesuai dimensi bitmap.
     unsafe {
         let mut paint = PAINTSTRUCT::default();
         let hdc = BeginPaint(hwnd, &mut paint);
-        let scale = dpi_scale();
+        let scale = super::windows::dpi_scale_for(hwnd);
         let s = |value: i32| scaled(value, scale);
         let Some(state) = TOOLBAR_STATE.get() else {
             let _ = EndPaint(hwnd, &paint);
@@ -2637,9 +2832,9 @@ fn paint_toolbar(hwnd: HWND) {
         let _ = FillRect(hdc, &full, bg);
         let _ = DeleteObject(bg.into());
         let _ = SetBkMode(hdc, TRANSPARENT);
-        let font = segoe_font(10, 600, scale, false);
-        let timer_font = segoe_font(13, 600, scale, true);
-        let small_font = segoe_font(10, 400, scale, false);
+        // RC10 S098: font GDI di-cache per skala DPI di thread
+        // toolbar (dulu dibuat+dihapus tiap paint).
+        let (font, timer_font, small_font) = toolbar_fonts(scale);
         let old_font = SelectObject(hdc, font.into());
 
         // Drag handle dots.
@@ -2682,7 +2877,7 @@ fn paint_toolbar(hwnd: HWND) {
         // Tabular monospace timer.
         SelectObject(hdc, timer_font.into());
         let _ = SetTextColor(hdc, COLORREF(0x00F6_F4F3));
-        let elapsed = state.active_elapsed(Duration::ZERO).as_secs();
+        let elapsed = state.active_elapsed().as_secs();
         let timer = format_record_timer(elapsed);
         let timer_wide: Vec<u16> = timer.encode_utf16().collect();
         let _ = TextOutW(hdc, s(42), s(9), &timer_wide);
@@ -2929,7 +3124,7 @@ fn paint_toolbar(hwnd: HWND) {
         if badge_visible {
             let text = format!("drop {dropped}");
             let wide: Vec<u16> = text.encode_utf16().collect();
-            let _ = TextOutW(hdc, s(44), s(30), &wide);
+            let _ = TextOutW(hdc, s(42), s(30), &wide);
         }
         // S065: badge mic kosong amber di bawah timer, terlihat
         // saat merekam tanpa menunggu Review.
@@ -2937,12 +3132,12 @@ fn paint_toolbar(hwnd: HWND) {
             let _ = SetTextColor(hdc, COLORREF(0x000B_9EF5)); // amber #F59E0B
             let text = tr("Mic kosong!", "Mic silent!");
             let wide: Vec<u16> = text.encode_utf16().collect();
-            let _ = TextOutW(hdc, s(44), s(30), &wide);
+            // RC10: koordinat terpisah dari badge drop (dulu
+            // bertumpuk persis di titik yang sama).
+            let _ = TextOutW(hdc, s(84), s(30), &wide);
         }
         SelectObject(hdc, old_font);
-        let _ = DeleteObject(font.into());
-        let _ = DeleteObject(timer_font.into());
-        let _ = DeleteObject(small_font.into());
+        // Font cache tidak dihapus per paint (milik thread).
         let _ = EndPaint(hwnd, &paint);
     }
 }

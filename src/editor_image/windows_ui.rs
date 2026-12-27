@@ -20,8 +20,9 @@
 use crate::config::{Config, ImageFormat, ThemeMode, default_config_path};
 use crate::editor_image::{
     Color as EditorColor, CropHandle, CropPreset, CropSession, EditorDocument, EditorTool,
-    EditorTopBarLayout, Padding, Point, RectF, SaveDecision, Shape, ToolSettings, decide_save,
-    format_bytes_id, screenshot_filename_wib,
+    EditorTopBarLayout, FontFamily, Padding, Point, RectF, SaveDecision, Shape, StampKind,
+    TextAlign, ToolSettings, decide_save, format_bytes_id, hsv_to_rgb, parse_hex_color, rgb_to_hsv,
+    screenshot_filename_wib,
 };
 use crate::image_buffer::ImageBuffer;
 use eframe::egui;
@@ -137,6 +138,14 @@ struct DragState {
     /// tanpa geser = edit inline, geser = pindah (master 3.10).
     text_click_candidate: bool,
     start_screen: egui::Pos2,
+    /// RC10: seret handle rotasi objek terpilih.
+    rotating_object: bool,
+    rotate_start_angle: f32,
+    rotate_start_deg: f32,
+    shift_down: bool,
+    /// RC10: seret 8 handle resize: (jangkar lawan, bounds awal,
+    /// bentuk awal, indeks handle 0..8 searah jarum jam dari kiri-atas).
+    resizing: Option<(Point, super::RectF, super::Shape, usize)>,
 }
 
 /// Sesi edit teks inline di kanvas (master 3.10): kotak editor
@@ -150,8 +159,20 @@ struct InlineTextEdit {
     policy: super::InlineTextPolicy,
 }
 
+enum IoOutcome {
+    Saved {
+        path: PathBuf,
+        bytes: u64,
+        revision: u64,
+        notice: Option<String>,
+    },
+    Copied,
+    Pinned,
+    Failed(String),
+}
+
 pub struct ImageEditorApp {
-    base: ImageBuffer,
+    base: std::sync::Arc<ImageBuffer>,
     document: EditorDocument,
     /// Crop/flip/rotate/scale/padding only; objects are a vector overlay.
     texture: Option<egui::TextureHandle>,
@@ -217,6 +238,27 @@ pub struct ImageEditorApp {
     eyedropper_preview: Option<EditorColor>,
     /// Popup warna menampilkan picker kustom "Warna Lain...".
     show_custom_color: bool,
+    /// RC10: warna terakhir dipakai (maks 8) untuk picker.
+    recent_colors: Vec<EditorColor>,
+    /// RC10: draft input #HEX picker.
+    hex_input: String,
+    /// RC10: alpha picker 0..=255.
+    picker_alpha: f32,
+    /// RC10 S067: hijau status bar hanya dari status salin,
+    /// terpisah dari timer tombol Tersalin.
+    status_is_copied: bool,
+    /// RC10: nama berkas sumber untuk title bar.
+    source_name: String,
+    last_title: String,
+    /// RC10: hasil worker simpan/salin/pin.
+    io_rx: Option<std::sync::mpsc::Receiver<IoOutcome>>,
+    /// RC10 M-2: TextEdit sub-bar benar-benar fokus.
+    subbar_text_focused: bool,
+    color_before_custom: Option<EditorColor>,
+    show_text_style: bool,
+    rotated_rx: Option<std::sync::mpsc::Receiver<(u64, Option<ImageBuffer>)>>,
+    rotated_texture: Option<egui::TextureHandle>,
+    rotated_revision: Option<u64>,
     pub cleanup: Option<crate::handoff::HandoffCleanup>,
     copy_callback: fn(&ImageBuffer) -> Result<(), String>,
 }
@@ -244,7 +286,7 @@ impl ImageEditorApp {
         let document = EditorDocument::new(base.width, base.height);
         let base_has_alpha = base.rgba.iter().skip(3).step_by(4).any(|&a| a < 255);
         Self {
-            base,
+            base: std::sync::Arc::new(base),
             base_has_alpha,
             document,
             texture: None,
@@ -260,7 +302,7 @@ impl ImageEditorApp {
             pan: egui::Vec2::ZERO,
             last_effective_scale: 1.0,
             format: config.image_format,
-            jpeg_quality: 92,
+            jpeg_quality: 95,
             webp_lossless: true,
             always_ask_location,
             saved_path: None,
@@ -290,6 +332,23 @@ impl ImageEditorApp {
             eyedropper_active: false,
             eyedropper_preview: None,
             show_custom_color: false,
+            recent_colors: Vec::new(),
+            hex_input: String::new(),
+            picker_alpha: 255.0,
+            status_is_copied: false,
+            source_name: source_path
+                .as_ref()
+                .and_then(|path| path.file_name())
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            last_title: String::new(),
+            io_rx: None,
+            subbar_text_focused: false,
+            color_before_custom: None,
+            show_text_style: false,
+            rotated_rx: None,
+            rotated_texture: None,
+            rotated_revision: None,
             cleanup,
             copy_callback,
         }
@@ -303,6 +362,63 @@ impl ImageEditorApp {
     fn set_status(&mut self, status: impl Into<String>, is_error: bool) {
         self.status = status.into();
         self.status_is_error = is_error;
+        self.status_is_copied = false;
+    }
+
+    fn poll_io(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.io_rx else { return };
+        match rx.try_recv() {
+            Ok(outcome) => {
+                self.io_rx = None;
+                match outcome {
+                    IoOutcome::Saved {
+                        path,
+                        bytes,
+                        revision,
+                        notice,
+                    } => {
+                        self.estimate_bytes = Some(bytes);
+                        self.last_dir = path.parent().map(|parent| parent.to_path_buf());
+                        self.persist_save_prefs(Some(&path));
+                        self.saved_path = Some(path);
+                        self.saved_revision = revision;
+                        self.source_is_temp = false;
+                        let base = crate::app::text(&self.language, "saved").to_string();
+                        self.set_status(
+                            match notice {
+                                Some(notice) => format!("{base} — {notice}"),
+                                None => base,
+                            },
+                            false,
+                        );
+                        if self.close_after_save {
+                            self.close_after_save = false;
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                    }
+                    IoOutcome::Copied => {
+                        self.copied.trigger(self.frame_now_ms);
+                        self.set_status(
+                            self.t("✓ Tersalin ke clipboard", "✓ Copied to clipboard"),
+                            false,
+                        );
+                        self.status_is_copied = true;
+                    }
+                    IoOutcome::Pinned => self.set_status(
+                        self.t(
+                            "Gambar disematkan di atas jendela lain",
+                            "Image pinned on top of other windows",
+                        ),
+                        false,
+                    ),
+                    IoOutcome::Failed(error) => self.set_status(error, true),
+                }
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(std::time::Duration::from_millis(60));
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => self.io_rx = None,
+        }
     }
 
     fn schedule_estimate(&mut self, ctx: &egui::Context) {
@@ -319,6 +435,13 @@ impl ImageEditorApp {
     fn mark_dirty(&mut self, ctx: &egui::Context) {
         self.document.mark_dirty();
         self.texture_dirty = true;
+        self.schedule_estimate(ctx);
+    }
+
+    /// RC10: mutasi objek saja (teks/warna/geser) tidak me-render
+    /// ulang tekstur base besar; objek adalah overlay vektor.
+    fn mark_objects_dirty(&mut self, ctx: &egui::Context) {
+        self.document.mark_dirty();
         self.schedule_estimate(ctx);
     }
 
@@ -424,18 +547,60 @@ impl ImageEditorApp {
         }
     }
 
-    fn rendered(&self) -> Result<ImageBuffer, String> {
-        self.document
-            .render(&self.base)
-            .map_err(|error| error.to_string())
-    }
-
-    fn encoded(&self) -> Result<Vec<u8>, String> {
-        self.rendered().and_then(|image| {
-            image
-                .encode_to_vec(self.format, self.jpeg_quality, self.webp_lossless)
-                .map_err(|error| error.to_string())
-        })
+    /// RC10: objek terotasi dirender worker (WYSIWYG dengan
+    /// ekspor); overlay vektor dilewati selama tekstur siap.
+    fn poll_rotated_preview(&mut self, ctx: &egui::Context) {
+        if let Some(rx) = &self.rotated_rx {
+            match rx.try_recv() {
+                Ok((revision, image)) => {
+                    if revision == self.document.revision()
+                        && let Some(image) = image
+                    {
+                        let color_image = egui::ColorImage::from_rgba_unmultiplied(
+                            [image.width as usize, image.height as usize],
+                            &image.rgba,
+                        );
+                        match &mut self.rotated_texture {
+                            Some(texture) => texture.set(color_image, egui::TextureOptions::LINEAR),
+                            None => {
+                                self.rotated_texture = Some(ctx.load_texture(
+                                    "luke-capture-editor-rotated",
+                                    color_image,
+                                    egui::TextureOptions::LINEAR,
+                                ));
+                            }
+                        }
+                        self.rotated_revision = Some(revision);
+                    }
+                    self.rotated_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(60));
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.rotated_rx = None,
+            }
+        }
+        let has_rotated = self
+            .document
+            .objects()
+            .iter()
+            .any(|object| object.rotation_deg.abs() > 0.01);
+        if !has_rotated {
+            self.rotated_revision = None;
+            return;
+        }
+        let revision = self.document.revision();
+        if self.rotated_rx.is_none() && self.rotated_revision != Some(revision) {
+            let document = self.document.clone();
+            let base = self.base.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            self.rotated_rx = Some(rx);
+            std::thread::spawn(move || {
+                let image = document.render(&base).ok();
+                let _ = tx.send((revision, image));
+            });
+            ctx.request_repaint_after(std::time::Duration::from_millis(60));
+        }
     }
 
     // -- Style ---------------------------------------------------------------
@@ -546,26 +711,26 @@ enum SaveDialogResult {
 
 impl ImageEditorApp {
     fn copy_to_clipboard(&mut self) {
-        // Selesaikan edit inline dulu agar teks terbaru ikut tersalin.
         self.finish_inline_text();
-        match self
-            .rendered()
-            .and_then(|image| (self.copy_callback)(&image))
-        {
-            Ok(()) => {
-                // Master 3.3: tombol hijau "✓ Tersalin!" 1,8 detik
-                // + status bar hijau.
-                self.copied.trigger(self.frame_now_ms);
-                self.set_status(
-                    self.t("✓ Tersalin ke clipboard", "✓ Copied to clipboard"),
-                    false,
-                );
-            }
-            Err(error) => {
-                self.copied.clear();
-                self.set_status(error, true);
-            }
+        if self.io_rx.is_some() {
+            return;
         }
+        let document = self.document.clone();
+        let base = self.base.clone();
+        let callback = self.copy_callback;
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.io_rx = Some(rx);
+        std::thread::spawn(move || {
+            let outcome = match document
+                .render(&base)
+                .map_err(|e| e.to_string())
+                .and_then(|image| callback(&image))
+            {
+                Ok(()) => IoOutcome::Copied,
+                Err(error) => IoOutcome::Failed(error),
+            };
+            let _ = tx.send(outcome);
+        });
     }
 
     /// RC9 5.4: Sematkan dari toolbar Editor (bukan lagi Hub).
@@ -574,38 +739,42 @@ impl ImageEditorApp {
     /// yang sama seperti sebelumnya).
     fn pin_current_image(&mut self) {
         self.finish_inline_text();
-        let result = self.rendered().and_then(|image| {
-            let dir = std::env::temp_dir().join("LukeCapture");
-            std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
-            let stamp = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|duration| duration.as_millis())
-                .unwrap_or(0);
-            let path = dir.join(format!("pin-{}-{stamp}.png", std::process::id()));
-            image
-                .save(&path, crate::config::ImageFormat::Png)
-                .map_err(|error| error.to_string())?;
-            let exe = std::env::current_exe().map_err(|error| error.to_string())?;
-            std::process::Command::new(exe)
-                .arg("--pin")
-                .arg(&path)
-                .spawn()
-                .map_err(|error| error.to_string())?;
-            Ok(())
-        });
-        match result {
-            Ok(()) => self.set_status(
-                self.t(
-                    "Gambar disematkan di atas jendela lain",
-                    "Image pinned on top of other windows",
-                ),
-                false,
-            ),
-            Err(error) => self.set_status(
-                format!("{}: {error}", self.t("Sematkan gagal", "Pin failed")),
-                true,
-            ),
+        if self.io_rx.is_some() {
+            return;
         }
+        let document = self.document.clone();
+        let base = self.base.clone();
+        let fail = self.t("Sematkan gagal", "Pin failed").to_string();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.io_rx = Some(rx);
+        std::thread::spawn(move || {
+            let result = document
+                .render(&base)
+                .map_err(|e| e.to_string())
+                .and_then(|image| {
+                    let dir = std::env::temp_dir().join("LukeCapture");
+                    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+                    let stamp = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis())
+                        .unwrap_or(0);
+                    let path = dir.join(format!("pin-{}-{stamp}.png", std::process::id()));
+                    image
+                        .save(&path, crate::config::ImageFormat::Png)
+                        .map_err(|e| e.to_string())?;
+                    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+                    std::process::Command::new(exe)
+                        .arg("--pin")
+                        .arg(&path)
+                        .spawn()
+                        .map_err(|e| e.to_string())?;
+                    Ok(())
+                });
+            let _ = tx.send(match result {
+                Ok(()) => IoOutcome::Pinned,
+                Err(error) => IoOutcome::Failed(format!("{fail}: {error}")),
+            });
+        });
     }
 
     /// Simpan (Ctrl+S) / Simpan Sebagai (Ctrl+Shift+S). With "Selalu tanya
@@ -698,37 +867,73 @@ impl ImageEditorApp {
     }
 
     fn write_to(&mut self, path: PathBuf) {
+        if self.io_rx.is_some() {
+            return;
+        }
         let mut path = path;
-        // Extension always matches the encoded format (dialog choice already
-        // synced self.format; direct save after a format switch renames).
+        let mut notice = None;
         if format_from_path(&path) != Some(self.format) {
+            let old = path
+                .extension()
+                .map(|e| e.to_string_lossy().into_owned())
+                .unwrap_or_default();
             path.set_extension(self.format.extension());
-        }
-        match self.encoded() {
-            Ok(bytes) => {
-                if let Some(parent) = path.parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-                match std::fs::write(&path, &bytes) {
-                    Ok(()) => {
-                        self.estimate_bytes = Some(bytes.len() as u64);
-                        self.last_dir = path.parent().map(|parent| parent.to_path_buf());
-                        self.persist_save_prefs(Some(&path));
-                        self.saved_path = Some(path);
-                        self.saved_revision = self.document.revision();
-                        self.source_is_temp = false;
-                        self.set_status(crate::app::text(&self.language, "saved"), false);
-                    }
-                    Err(error) => {
-                        self.set_status(
-                            format!("{}: {error}", self.t("Gagal menyimpan", "Save failed")),
-                            true,
-                        );
-                    }
-                }
+            if !old.is_empty() {
+                notice = Some(format!(
+                    "{} .{} → .{}",
+                    self.t("Ekstensi disesuaikan", "Extension adjusted"),
+                    old,
+                    self.format.extension()
+                ));
             }
-            Err(error) => self.set_status(error, true),
         }
+        if self.format == ImageFormat::Jpeg && self.base_has_alpha {
+            let warn = self
+                .t(
+                    "JPEG tidak mendukung transparansi; latar putih dipakai",
+                    "JPEG has no transparency; white background used",
+                )
+                .to_string();
+            notice = Some(match notice {
+                Some(n) => format!("{n}; {warn}"),
+                None => warn,
+            });
+        }
+        let document = self.document.clone();
+        let base = self.base.clone();
+        let revision = self.document.revision();
+        let (format, quality, lossless) = (self.format, self.jpeg_quality, self.webp_lossless);
+        let fail = self.t("Gagal menyimpan", "Save failed").to_string();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.io_rx = Some(rx);
+        self.set_status(self.t("Menyimpan…", "Saving…"), false);
+        std::thread::spawn(move || {
+            let outcome = document
+                .render(&base)
+                .map_err(|e| e.to_string())
+                .and_then(|image| {
+                    image
+                        .encode_to_vec(format, quality, lossless)
+                        .map_err(|e| e.to_string())
+                })
+                .and_then(|bytes| {
+                    if let Some(parent) = path.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    std::fs::write(&path, &bytes)
+                        .map(|()| bytes.len() as u64)
+                        .map_err(|e| format!("{fail}: {e}"))
+                });
+            let _ = tx.send(match outcome {
+                Ok(bytes) => IoOutcome::Saved {
+                    path,
+                    bytes,
+                    revision,
+                    notice,
+                },
+                Err(error) => IoOutcome::Failed(error),
+            });
+        });
     }
 
     // -- Tool / crop mode switching ------------------------------------------
@@ -1114,7 +1319,6 @@ impl ImageEditorApp {
             self.eyedropper_preview = None;
             return;
         }
-        let typing = ctx.egui_wants_keyboard_input();
         let (ctrl_s, ctrl_shift_s, ctrl_z, ctrl_shift_z, ctrl_y, ctrl_c) = ctx.input(|input| {
             let modifiers = input.modifiers;
             (
@@ -1146,11 +1350,31 @@ impl ImageEditorApp {
             self.request_back_to_hub(ctx);
             return;
         }
-        if typing {
-            return;
-        }
         if ctrl_c {
             self.copy_to_clipboard();
+            return;
+        }
+        // RC10 M-2: huruf alat hanya diblokir bila TextEdit
+        // sub-bar benar-benar fokus (bukan sekadar widget fokus).
+        if self.subbar_text_focused {
+            return;
+        }
+        if ctx.input(|input| input.modifiers.ctrl && input.key_pressed(egui::Key::D))
+            && self.document.duplicate_selected().is_some()
+        {
+            self.mark_objects_dirty(ctx);
+            return;
+        }
+        if ctx.input(|input| input.key_pressed(egui::Key::PageUp))
+            && self.document.move_selected_layer(1)
+        {
+            self.mark_objects_dirty(ctx);
+            return;
+        }
+        if ctx.input(|input| input.key_pressed(egui::Key::PageDown))
+            && self.document.move_selected_layer(-1)
+        {
+            self.mark_objects_dirty(ctx);
             return;
         }
         if self.crop.is_some() {
@@ -1221,11 +1445,7 @@ impl ImageEditorApp {
         .resizable(false)
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
         .show(ctx, |ui| {
-            ui.label(if en {
-                "Save before closing?"
-            } else {
-                "Simpan sebelum menutup editor?"
-            });
+            ui.label(self.t("Simpan sebelum menutup editor?", "Save before closing?"));
             ui.horizontal(|ui| {
                 if self.action_button(
                     ui,
@@ -1268,7 +1488,9 @@ impl ImageEditorApp {
                 self.confirm_close = false;
                 self.close_after_save = true;
                 self.save(false);
-                if !self.has_unsaved_changes() {
+                if self.io_rx.is_some() {
+                    // Worker simpan berjalan; poll_io menutup sesudahnya.
+                } else if !self.has_unsaved_changes() {
                     self.finish_close(ctx);
                 } else {
                     // Save dialog cancelled/failed: stay in the editor.
@@ -1361,6 +1583,7 @@ unsafe extern "system" {
 }
 
 #[link(name = "user32")]
+// SAFETY: deklarasi FFI Win32; tanda tangan sesuai dokumentasi OS.
 unsafe extern "system" {
     fn GetForegroundWindow() -> *mut std::ffi::c_void;
 }
@@ -1597,7 +1820,7 @@ impl ImageEditorApp {
                 // 1024 px. ScrollArea horizontal hanya pengaman
                 // terakhir bila jendela di-restore di bawah
                 // kebutuhan layout kompak, bukan solusi utama.
-                let available = ui.available_width();
+                let available = (ui.ctx().content_rect().width() - 20.0).max(0.0);
                 let layout = EditorTopBarLayout::for_available_width(available);
                 if available < layout.required_content_width(true) {
                     egui::ScrollArea::horizontal()
@@ -1908,7 +2131,7 @@ impl ImageEditorApp {
                 // RC9 1.2: ScrollArea horizontal pengaman saat
                 // jendela sangat kecil; Hapus Objek/format tidak
                 // pernah tertimpa atau keluar layar.
-                if ui.available_width() < 980.0 {
+                if ui.available_width() < 900.0 {
                     egui::ScrollArea::horizontal()
                         .auto_shrink([false, true])
                         .show(ui, |ui| self.sub_bar_contents(ui));
@@ -2065,6 +2288,12 @@ impl ImageEditorApp {
         let mut show_custom = self.show_custom_color;
         let mut custom = [current.r, current.g, current.b];
         let mut custom_changed = false;
+        let mut hex_draft = self.hex_input.clone();
+        let mut hex_focused = false;
+        let mut alpha = self.picker_alpha;
+        let mut cancel_custom = false;
+        let recent = self.recent_colors.clone();
+        let pal2 = pal;
         let lang = self.language.clone();
         egui::Popup::menu(&response)
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
@@ -2113,42 +2342,207 @@ impl ImageEditorApp {
                 {
                     show_custom = !show_custom;
                 }
-                if show_custom {
-                    for (index, label) in [
-                        crate::app::pick(&lang, "Merah", "Red"),
-                        crate::app::pick(&lang, "Hijau", "Green"),
-                        crate::app::pick(&lang, "Biru", "Blue"),
-                    ]
-                    .iter()
-                    .enumerate()
-                    {
-                        ui.horizontal(|ui| {
-                            ui.add_sized(egui::vec2(52.0, 24.0), egui::Label::new(*label));
-                            if ui
-                                .add(
-                                    egui::Slider::new(&mut custom[index], 0..=255).show_value(true),
-                                )
+                if !recent.is_empty() {
+                    ui.label(crate::app::pick(&lang, "Terakhir dipakai", "Recently used"));
+                    ui.horizontal(|ui| {
+                        for color in &recent {
+                            let (swatch, resp) = ui
+                                .allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::click());
+                            ui.painter().rect_filled(
+                                swatch,
+                                egui::CornerRadius::same(5),
+                                editor_to_egui(*color),
+                            );
+                            if resp
                                 .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .changed()
+                                .on_hover_text(format!(
+                                    "#{:02X}{:02X}{:02X}",
+                                    color.r, color.g, color.b
+                                ))
+                                .clicked()
                             {
+                                picked = Some(*color);
+                            }
+                        }
+                    });
+                }
+                if show_custom {
+                    // RC10: kotak gradien HSV 2D (S horizontal, V vertikal).
+                    let (hue, sat, val) = rgb_to_hsv(custom[0], custom[1], custom[2]);
+                    let (box_rect, box_resp) = ui.allocate_exact_size(
+                        egui::vec2(168.0, 112.0),
+                        egui::Sense::click_and_drag(),
+                    );
+                    {
+                        let painter = ui.painter();
+                        let cols = 28;
+                        let rows = 18;
+                        for row in 0..rows {
+                            for col in 0..cols {
+                                let s_v = col as f32 / (cols - 1) as f32;
+                                let v_v = 1.0 - row as f32 / (rows - 1) as f32;
+                                let (r, g, b) = hsv_to_rgb(hue, s_v, v_v);
+                                let cell = egui::Rect::from_min_size(
+                                    egui::pos2(
+                                        box_rect.left()
+                                            + col as f32 * box_rect.width() / cols as f32,
+                                        box_rect.top()
+                                            + row as f32 * box_rect.height() / rows as f32,
+                                    ),
+                                    egui::vec2(
+                                        box_rect.width() / cols as f32 + 1.0,
+                                        box_rect.height() / rows as f32 + 1.0,
+                                    ),
+                                );
+                                painter.rect_filled(
+                                    cell,
+                                    egui::CornerRadius::ZERO,
+                                    egui::Color32::from_rgb(r, g, b),
+                                );
+                            }
+                        }
+                        let marker = egui::pos2(
+                            box_rect.left() + sat * box_rect.width(),
+                            box_rect.top() + (1.0 - val) * box_rect.height(),
+                        );
+                        painter.circle_stroke(
+                            marker,
+                            6.0,
+                            egui::Stroke::new(2.0, egui::Color32::WHITE),
+                        );
+                        painter.circle_stroke(
+                            marker,
+                            7.5,
+                            egui::Stroke::new(1.0, egui::Color32::BLACK),
+                        );
+                    }
+                    if (box_resp.dragged() || box_resp.clicked())
+                        && let Some(pos) = box_resp.interact_pointer_pos()
+                    {
+                        let s_v = ((pos.x - box_rect.left()) / box_rect.width()).clamp(0.0, 1.0);
+                        let v_v =
+                            1.0 - ((pos.y - box_rect.top()) / box_rect.height()).clamp(0.0, 1.0);
+                        let (r, g, b) = hsv_to_rgb(hue, s_v, v_v);
+                        custom = [r, g, b];
+                        custom_changed = true;
+                    }
+                    // Slider Hue gradien pelangi.
+                    let (hue_rect, hue_resp) = ui.allocate_exact_size(
+                        egui::vec2(168.0, 18.0),
+                        egui::Sense::click_and_drag(),
+                    );
+                    {
+                        let painter = ui.painter();
+                        for i in 0..56 {
+                            let (r, g, b) = hsv_to_rgb(i as f32 * 360.0 / 56.0, 1.0, 1.0);
+                            let x = hue_rect.left() + i as f32 * hue_rect.width() / 56.0;
+                            painter.rect_filled(
+                                egui::Rect::from_min_size(
+                                    egui::pos2(x, hue_rect.top()),
+                                    egui::vec2(hue_rect.width() / 56.0 + 1.0, hue_rect.height()),
+                                ),
+                                egui::CornerRadius::ZERO,
+                                egui::Color32::from_rgb(r, g, b),
+                            );
+                        }
+                        let mx = hue_rect.left() + hue / 360.0 * hue_rect.width();
+                        painter.rect_stroke(
+                            egui::Rect::from_center_size(
+                                egui::pos2(mx, hue_rect.center().y),
+                                egui::vec2(8.0, 22.0),
+                            ),
+                            egui::CornerRadius::same(3),
+                            egui::Stroke::new(2.0, egui::Color32::WHITE),
+                            egui::StrokeKind::Outside,
+                        );
+                    }
+                    if (hue_resp.dragged() || hue_resp.clicked())
+                        && let Some(pos) = hue_resp.interact_pointer_pos()
+                    {
+                        let new_hue =
+                            ((pos.x - hue_rect.left()) / hue_rect.width()).clamp(0.0, 1.0) * 360.0;
+                        let (r, g, b) = hsv_to_rgb(new_hue, sat.max(0.01), val.max(0.01));
+                        custom = [r, g, b];
+                        custom_changed = true;
+                    }
+                    for (index, label) in ["R", "G", "B"].iter().enumerate() {
+                        ui.horizontal(|ui| {
+                            ui.add_sized(egui::vec2(20.0, 24.0), egui::Label::new(*label));
+                            let mut v = custom[index] as f32;
+                            let (changed, _) = contrast_slider(ui, pal2, &mut v, 0.0, 255.0, 110.0);
+                            if changed {
+                                custom[index] = v.round().clamp(0.0, 255.0) as u8;
                                 custom_changed = true;
                             }
+                            ui.label(format!("{}", custom[index]));
                         });
                     }
-                    ui.label(format!(
-                        "#{:02X}{:02X}{:02X}",
-                        custom[0], custom[1], custom[2]
-                    ));
+                    ui.horizontal(|ui| {
+                        ui.add_sized(
+                            egui::vec2(52.0, 24.0),
+                            egui::Label::new(crate::app::pick(&lang, "Opasitas", "Opacity")),
+                        );
+                        let (changed, _) = contrast_slider(ui, pal2, &mut alpha, 0.0, 255.0, 110.0);
+                        if changed {
+                            custom_changed = true;
+                        }
+                        ui.label(format!("{:.0}%", alpha / 255.0 * 100.0));
+                    });
+                    ui.horizontal(|ui| {
+                        let resp = ui.add_sized(
+                            egui::vec2(96.0, 28.0),
+                            egui::TextEdit::singleline(&mut hex_draft).hint_text("#RRGGBB"),
+                        );
+                        hex_focused = resp.has_focus();
+                        if ui
+                            .button(crate::app::pick(&lang, "Terapkan", "Apply"))
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                            && let Some((r, g, b)) = parse_hex_color(&hex_draft)
+                        {
+                            custom = [r, g, b];
+                            custom_changed = true;
+                        }
+                        if ui
+                            .button(crate::app::pick(&lang, "Batal", "Cancel"))
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            cancel_custom = true;
+                        }
+                    });
                 }
             });
+        if show_custom && !self.show_custom_color {
+            self.color_before_custom = Some(current);
+            self.hex_input = format!("#{:02X}{:02X}{:02X}", current.r, current.g, current.b);
+        }
         self.show_custom_color = show_custom;
-        if let Some(color) = picked {
+        self.hex_input = hex_draft;
+        self.subbar_text_focused = hex_focused;
+        self.picker_alpha = alpha;
+        if cancel_custom {
+            let ctx = ui.ctx().clone();
+            egui::Popup::close_all(&ctx);
+            self.show_custom_color = false;
+            if let Some(previous) = self.color_before_custom.take() {
+                self.apply_picked_color(previous, &ctx);
+            }
+        } else if let Some(color) = picked {
             let ctx = ui.ctx().clone();
             egui::Popup::close_all(&ctx);
             self.apply_picked_color(color, &ctx);
         } else if custom_changed {
             let ctx = ui.ctx().clone();
-            self.apply_picked_color(EditorColor::rgb(custom[0], custom[1], custom[2]), &ctx);
+            self.apply_picked_color(
+                EditorColor::rgba(
+                    custom[0],
+                    custom[1],
+                    custom[2],
+                    alpha.round().clamp(0.0, 255.0) as u8,
+                ),
+                &ctx,
+            );
         }
         // Pipet: klik lalu klik kanvas mengambil warna asli.
         let eyedropper_label = if self.eyedropper_active {
@@ -2264,7 +2658,73 @@ impl ImageEditorApp {
                 ) && self.document.delete_selected()
                 {
                     let ctx = ui.ctx().clone();
-                    self.mark_dirty(&ctx);
+                    self.mark_objects_dirty(&ctx);
+                }
+                if self.action_button(
+                    ui,
+                    "⧉",
+                    egui::vec2(40.0, 32.0),
+                    0,
+                    has_selection,
+                    self.t("Duplikat objek (Ctrl+D)", "Duplicate object (Ctrl+D)"),
+                ) && self.document.duplicate_selected().is_some()
+                {
+                    let ctx = ui.ctx().clone();
+                    self.mark_objects_dirty(&ctx);
+                }
+                if self.action_button(
+                    ui,
+                    "↑",
+                    egui::vec2(34.0, 32.0),
+                    0,
+                    has_selection,
+                    self.t("Layer naik (PageUp)", "Bring forward (PageUp)"),
+                ) && self.document.move_selected_layer(1)
+                {
+                    let ctx = ui.ctx().clone();
+                    self.mark_objects_dirty(&ctx);
+                }
+                if self.action_button(
+                    ui,
+                    "↓",
+                    egui::vec2(34.0, 32.0),
+                    0,
+                    has_selection,
+                    self.t("Layer turun (PageDown)", "Send backward (PageDown)"),
+                ) && self.document.move_selected_layer(-1)
+                {
+                    let ctx = ui.ctx().clone();
+                    self.mark_objects_dirty(&ctx);
+                }
+                // RC10: stempel vektor di tengah gambar.
+                let mut stamp_pick: Option<StampKind> = None;
+                egui::ComboBox::from_id_salt("editor-stamp")
+                    .width(96.0)
+                    .selected_text(self.t("Stempel", "Stamp"))
+                    .show_ui(ui, |ui| {
+                        for kind in [
+                            StampKind::Check,
+                            StampKind::Cross,
+                            StampKind::Star,
+                            StampKind::Exclaim,
+                            StampKind::Callout,
+                        ] {
+                            if ui.selectable_label(false, kind.label_lang(&lang)).clicked() {
+                                stamp_pick = Some(kind);
+                            }
+                        }
+                    })
+                    .response
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                if let Some(kind) = stamp_pick {
+                    let (w, h) = self.document.document_dimensions();
+                    self.document.add_stamp(
+                        kind,
+                        Point::new(w as f32 / 2.0, h as f32 / 2.0),
+                        self.settings.color,
+                    );
+                    let ctx = ui.ctx().clone();
+                    self.mark_objects_dirty(&ctx);
                 }
             }
             EditorTool::Text => {
@@ -2303,6 +2763,22 @@ impl ImageEditorApp {
                         .size(14.0)
                         .color(pal.text),
                 );
+                if self.action_button(
+                    ui,
+                    self.t("Gaya Teks", "Text Style"),
+                    egui::vec2(92.0, 32.0),
+                    if self.show_text_style { 1 } else { 0 },
+                    true,
+                    self.t(
+                        "Font, tebal, miring, garis bawah, stroke, bayangan, latar",
+                        "Font, bold, italic, underline, stroke, shadow, background",
+                    ),
+                ) {
+                    self.show_text_style = !self.show_text_style;
+                }
+                if self.show_text_style {
+                    self.text_style_popup(ui, &pal);
+                }
                 if edited && self.document.selected_text().is_some() {
                     // Saat inline aktif draft kanvas yang berlaku.
                     if let Some(edit) = &self.inline_text {
@@ -2393,6 +2869,145 @@ impl ImageEditorApp {
         }
     }
 
+    fn text_style_popup(&mut self, ui: &mut egui::Ui, pal: &Palette) {
+        let lang = self.language.clone();
+        let mut changed = false;
+        let mut style = self.settings.text_style;
+        egui::Window::new(crate::app::pick(&lang, "Gaya Teks", "Text Style"))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::LEFT_TOP, egui::vec2(12.0, 104.0))
+            .show(ui.ctx(), |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(crate::app::pick(&lang, "Font", "Font"));
+                    egui::ComboBox::from_id_salt("text-font")
+                        .width(130.0)
+                        .selected_text(style.family.label())
+                        .show_ui(ui, |ui| {
+                            for family in [FontFamily::Sans, FontFamily::Serif, FontFamily::Mono] {
+                                if ui
+                                    .selectable_value(&mut style.family, family, family.label())
+                                    .clicked()
+                                {
+                                    changed = true;
+                                }
+                            }
+                        });
+                });
+                ui.horizontal(|ui| {
+                    for (flag, label) in [
+                        (&mut style.bold, "B"),
+                        (&mut style.italic, "I"),
+                        (&mut style.underline, "U"),
+                    ] {
+                        if ui
+                            .selectable_label(*flag, label)
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            *flag = !*flag;
+                            changed = true;
+                        }
+                    }
+                    ui.separator();
+                    for (align, label) in [
+                        (TextAlign::Left, "⇤"),
+                        (TextAlign::Center, "↔"),
+                        (TextAlign::Right, "⇥"),
+                    ] {
+                        if ui
+                            .selectable_label(style.align == align, label)
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            style.align = align;
+                            changed = true;
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    let mut stroke_on = style.stroke.is_some();
+                    if ui
+                        .checkbox(&mut stroke_on, "Stroke")
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .changed()
+                    {
+                        style.stroke = if stroke_on {
+                            Some(EditorColor::rgb(0, 0, 0))
+                        } else {
+                            None
+                        };
+                        changed = true;
+                    }
+                    if ui
+                        .checkbox(
+                            &mut style.shadow,
+                            crate::app::pick(&lang, "Bayangan", "Shadow"),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label(crate::app::pick(&lang, "Warna latar", "Background colour"));
+                    let bg = self.settings.text_bg_color;
+                    let (rect, resp) =
+                        ui.allocate_exact_size(egui::vec2(30.0, 26.0), egui::Sense::click());
+                    ui.painter()
+                        .rect_filled(rect, egui::CornerRadius::same(6), editor_to_egui(bg));
+                    if resp
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(crate::app::pick(
+                            &lang,
+                            "Klik: putih/hitam bergantian; warna bebas lewat picker Warna",
+                            "Click: toggle white/black",
+                        ))
+                        .clicked()
+                    {
+                        self.settings.text_bg_color = if bg.r > 127 {
+                            EditorColor::rgb(0x11, 0x18, 0x27)
+                        } else {
+                            EditorColor::WHITE
+                        };
+                        changed = true;
+                    }
+                    let mut opacity = self.settings.text_bg_color.a as f32;
+                    let (c, _) = contrast_slider(ui, pal, &mut opacity, 0.0, 255.0, 90.0);
+                    if c {
+                        self.settings.text_bg_color.a = opacity.round().clamp(0.0, 255.0) as u8;
+                        changed = true;
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Radius");
+                    let (c, _) = contrast_slider(ui, pal, &mut style.bg_radius, 0.0, 24.0, 90.0);
+                    if c {
+                        changed = true;
+                    }
+                    ui.label(format!("{:.0}", style.bg_radius));
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Padding");
+                    let (c, _) = contrast_slider(ui, pal, &mut style.bg_padding, 0.0, 32.0, 90.0);
+                    if c {
+                        changed = true;
+                    }
+                    ui.label(format!("{:.0}", style.bg_padding));
+                });
+            });
+        if changed {
+            self.settings.text_style = style;
+            if self.document.selected_text().is_some() {
+                if let Some(edit) = &self.inline_text {
+                    self.settings.text = edit.draft.clone();
+                }
+                self.apply_text_draft_live(ui.ctx());
+            }
+        }
+    }
+
     fn thickness_slider(&mut self, ui: &mut egui::Ui, pal: &Palette) {
         // Line-weight icon (three strokes) instead of the odd white
         // capsule the slider value box used to draw next to "Tebal".
@@ -2416,7 +3031,7 @@ impl ImageEditorApp {
         let (response_changed, finished) =
             contrast_slider(ui, pal, &mut self.settings.thickness, 1.0, 24.0, 120.0);
         ui.label(
-            egui::RichText::new(format!("{:.1}", self.settings.thickness))
+            egui::RichText::new(format!("{:.0}", self.settings.thickness))
                 .size(14.0)
                 .color(pal.text),
         );
@@ -2438,7 +3053,11 @@ impl ImageEditorApp {
     /// RC9 1.3: satu jalur menerapkan warna pilihan (preset,
     /// Warna Lain..., eyedropper) ke alat + objek terpilih.
     fn apply_picked_color(&mut self, color: EditorColor, ctx: &egui::Context) {
-        self.settings.color = EditorColor::rgb(color.r, color.g, color.b);
+        self.settings.color = color;
+        self.picker_alpha = color.a as f32;
+        self.recent_colors.retain(|c| *c != color);
+        self.recent_colors.insert(0, color);
+        self.recent_colors.truncate(8);
         if self.document.selection().is_some() {
             if !self.property_snapshot_taken {
                 self.document.record_history_snapshot();
@@ -2475,7 +3094,9 @@ impl ImageEditorApp {
             background,
             self.settings.font_size,
         );
-        self.mark_dirty(ctx);
+        self.document
+            .set_selected_text_style_live(self.settings.text_style);
+        self.mark_objects_dirty(ctx);
     }
 
     fn save_options_sub_bar(&mut self, ui: &mut egui::Ui) {
@@ -2525,9 +3146,9 @@ impl ImageEditorApp {
                     // (slider custom yang sama dengan Tebal), bukan
                     // kapsul putih slider bawaan.
                     let mut quality = self.jpeg_quality as f32;
-                    let (changed, _) = contrast_slider(ui, &pal, &mut quality, 40.0, 100.0, 110.0);
+                    let (changed, _) = contrast_slider(ui, &pal, &mut quality, 95.0, 100.0, 110.0);
                     if changed {
-                        self.jpeg_quality = quality.round().clamp(40.0, 100.0) as u8;
+                        self.jpeg_quality = quality.round().clamp(95.0, 100.0) as u8;
                         let ctx = ui.ctx().clone();
                         self.schedule_estimate(&ctx);
                     }
@@ -2603,10 +3224,10 @@ impl ImageEditorApp {
                             "−",
                             egui::vec2(30.0, 28.0),
                             0,
-                            self.last_effective_scale > 0.051,
+                            self.last_effective_scale > 0.101,
                             self.t("Perkecil", "Zoom out"),
                         ) {
-                            self.zoom = Some((self.last_effective_scale / 1.25).clamp(0.05, 8.0));
+                            self.zoom = Some((self.last_effective_scale / 1.25).clamp(0.1, 8.0));
                         }
                         let percent = (self.last_effective_scale * 100.0).round() as i32;
                         if self.action_button(
@@ -2628,7 +3249,18 @@ impl ImageEditorApp {
                             self.last_effective_scale < 7.99,
                             self.t("Perbesar", "Zoom in"),
                         ) {
-                            self.zoom = Some((self.last_effective_scale * 1.25).clamp(0.05, 8.0));
+                            self.zoom = Some((self.last_effective_scale * 1.25).clamp(0.1, 8.0));
+                        }
+                        if self.action_button(
+                            ui,
+                            "100%",
+                            egui::vec2(52.0, 28.0),
+                            if self.zoom == Some(1.0) { 1 } else { 0 },
+                            true,
+                            self.t("Zoom 100% (1:1 tajam)", "Zoom 100% (sharp 1:1)"),
+                        ) {
+                            self.zoom = Some(1.0);
+                            self.pan = egui::Vec2::ZERO;
                         }
                         if self.action_button(
                             ui,
@@ -2688,7 +3320,7 @@ impl ImageEditorApp {
                             }
                             let color = if self.status_is_error {
                                 egui::Color32::from_rgb(0xDC, 0x26, 0x26)
-                            } else if self.copied.is_active(self.frame_now_ms) {
+                            } else if self.status_is_copied {
                                 // Status hijau seirama tombol Salin.
                                 egui::Color32::from_rgb(0x15, 0x80, 0x3D)
                             } else {
@@ -2868,7 +3500,8 @@ fn contrast_slider(
     if (response.dragged() || response.clicked())
         && let Some(pos) = response.interact_pointer_pos()
     {
-        let t = ((pos.x - slider_rect.left()) / slider_rect.width()).clamp(0.0, 1.0);
+        let t = ((pos.x - slider_rect.left() - 9.0) / (slider_rect.width() - 18.0).max(1.0))
+            .clamp(0.0, 1.0);
         let new_value = min_v + t * (max_v - min_v);
         if (new_value - *value).abs() > f32::EPSILON {
             *value = new_value;
@@ -2894,9 +3527,9 @@ fn contrast_slider(
         egui::pos2(slider_rect.left(), cy - 3.0),
         egui::pos2(slider_rect.right(), cy + 3.0),
     );
-    painter.rect_filled(track, egui::CornerRadius::same(3), pal.muted);
+    painter.rect_filled(track, egui::CornerRadius::same(3), pal.border);
     let t = ((*value - min_v) / (max_v - min_v)).clamp(0.0, 1.0);
-    let thumb_x = slider_rect.left() + t * slider_rect.width();
+    let thumb_x = slider_rect.left() + 9.0 + t * (slider_rect.width() - 18.0).max(1.0);
     let filled = egui::Rect::from_min_max(track.min, egui::pos2(thumb_x, track.bottom()));
     painter.rect_filled(filled, egui::CornerRadius::same(3), TEAL);
     let thumb_center = egui::pos2(thumb_x, cy);
@@ -2958,7 +3591,7 @@ impl ImageEditorApp {
                 let fit = ((available.x - 24.0).max(50.0) / image_width.max(1) as f32)
                     .min((available.y - 24.0).max(50.0) / image_height.max(1) as f32)
                     .clamp(0.01, 4.0);
-                let px = self.zoom.unwrap_or(fit).clamp(0.01, 8.0);
+                let px = self.zoom.map(|z| z.clamp(0.1, 8.0)).unwrap_or(fit);
                 self.last_effective_scale = px;
                 let canvas_size = egui::vec2(image_width as f32 * px, image_height as f32 * px);
                 let (rect, response) =
@@ -2994,8 +3627,12 @@ impl ImageEditorApp {
                 }
                 let censor_ready = self.censor_revision == Some(self.document.revision())
                     && self.document.has_censor_objects();
+                let rotated_ready = self.rotated_revision == Some(self.document.revision())
+                    && self.rotated_texture.is_some();
                 let texture = if self.crop.is_some() {
                     self.base_texture.as_ref().or(self.texture.as_ref())
+                } else if rotated_ready {
+                    self.rotated_texture.as_ref().or(self.texture.as_ref())
                 } else if censor_ready {
                     self.censor_texture.as_ref().or(self.texture.as_ref())
                 } else {
@@ -3079,7 +3716,12 @@ impl ImageEditorApp {
         } else {
             None
         };
+        let rotated_ready = self.rotated_revision == Some(self.document.revision())
+            && self.rotated_texture.is_some();
         for object in self.document.objects() {
+            if rotated_ready {
+                continue;
+            }
             if Some(object.id) == editing_text_id {
                 continue;
             }
@@ -3141,9 +3783,13 @@ impl ImageEditorApp {
             );
             for corner in [
                 rect.left_top(),
+                egui::pos2(rect.center().x, rect.top()),
                 rect.right_top(),
+                egui::pos2(rect.right(), rect.center().y),
                 rect.right_bottom(),
+                egui::pos2(rect.center().x, rect.bottom()),
                 rect.left_bottom(),
+                egui::pos2(rect.left(), rect.center().y),
             ] {
                 painter.rect_filled(
                     egui::Rect::from_center_size(corner, egui::vec2(7.0, 7.0)),
@@ -3151,6 +3797,25 @@ impl ImageEditorApp {
                     TEAL_ACCENT,
                 );
             }
+            // Handle rotasi di atas tengah + garis penghubung.
+            let rotate_handle = egui::pos2(rect.center().x, rect.top() - 26.0);
+            painter.line_segment(
+                [egui::pos2(rect.center().x, rect.top()), rotate_handle],
+                egui::Stroke::new(1.5, TEAL_ACCENT),
+            );
+            painter.circle_filled(rotate_handle, 8.0, TEAL_ACCENT);
+            painter.circle_stroke(
+                rotate_handle,
+                8.0,
+                egui::Stroke::new(2.0, egui::Color32::WHITE),
+            );
+            painter.text(
+                rotate_handle,
+                egui::Align2::CENTER_CENTER,
+                "↻",
+                egui::FontId::new(12.0, egui::FontFamily::Proportional),
+                egui::Color32::WHITE,
+            );
         }
     }
 
@@ -3302,7 +3967,17 @@ impl ImageEditorApp {
             && canvas_rect.contains(pos)
         {
             if scroll != 0.0 {
-                self.zoom = Some((view.px * (scroll * 0.0015).exp()).clamp(0.05, 8.0));
+                // RC10: zoom ke kursor, titik dokumen di bawah
+                // kursor tetap di tempat; rentang 10%..800%.
+                let new_px = (view.px * (scroll * 0.0015).exp()).clamp(0.1, 8.0);
+                let frac = egui::vec2(
+                    (pos.x - view.image_rect.left()) / view.image_rect.width().max(1.0),
+                    (pos.y - view.image_rect.top()) / view.image_rect.height().max(1.0),
+                );
+                let new_size = view.image_rect.size() * (new_px / view.px.max(0.0001));
+                let new_min = pos - egui::vec2(frac.x * new_size.x, frac.y * new_size.y);
+                self.pan += new_min - view.image_rect.min;
+                self.zoom = Some(new_px);
             }
             // Preview warna pipet real-time di sub-bar.
             if self.eyedropper_active {
@@ -3312,6 +3987,12 @@ impl ImageEditorApp {
                 self.canvas_press(&ctx, view, pos, middle_pressed || (space_down && !typing));
             }
             self.update_cursor(&ctx, view, pos);
+        }
+        if hover.is_none() || hover.is_some_and(|pos| !canvas_rect.contains(pos)) {
+            self.eyedropper_preview = None;
+        }
+        if let Some(drag) = &mut self.drag {
+            drag.shift_down = ui.input(|input| input.modifiers.shift);
         }
         if (self.drag.is_some() || self.crop_drag.is_some())
             && let Some(pos) = interact
@@ -3404,6 +4085,11 @@ impl ImageEditorApp {
                 last_screen: pos,
                 text_click_candidate: false,
                 start_screen: pos,
+                rotating_object: false,
+                rotate_start_angle: 0.0,
+                rotate_start_deg: 0.0,
+                shift_down: false,
+                resizing: None,
             });
             return;
         }
@@ -3435,6 +4121,75 @@ impl ImageEditorApp {
         );
         match self.tool {
             EditorTool::Select => {
+                // RC10: 8 handle resize objek terpilih.
+                if let Some(object) = self.document.selected_object() {
+                    let bounds = object.bounds();
+                    let min = view.doc_to_screen(Point::new(bounds.x, bounds.y));
+                    let max = view.doc_to_screen(Point::new(bounds.right(), bounds.bottom()));
+                    let rect = egui::Rect::from_two_pos(min, max).expand(4.0);
+                    let corners = [
+                        rect.left_top(),
+                        egui::pos2(rect.center().x, rect.top()),
+                        rect.right_top(),
+                        egui::pos2(rect.right(), rect.center().y),
+                        rect.right_bottom(),
+                        egui::pos2(rect.center().x, rect.bottom()),
+                        rect.left_bottom(),
+                        egui::pos2(rect.left(), rect.center().y),
+                    ];
+                    if let Some(index) = corners.iter().position(|c| c.distance(pos) <= 9.0) {
+                        let opposite = corners[(index + 4) % 8];
+                        let anchor = view.screen_to_doc(opposite);
+                        self.drag = Some(DragState {
+                            start: raw,
+                            current: raw,
+                            pen_points: Vec::new(),
+                            moving_object: true,
+                            history_taken: false,
+                            panning: false,
+                            last_screen: pos,
+                            text_click_candidate: false,
+                            start_screen: pos,
+                            rotating_object: false,
+                            rotate_start_angle: 0.0,
+                            rotate_start_deg: 0.0,
+                            shift_down: false,
+                            resizing: Some((anchor, bounds, object.shape.clone(), index)),
+                        });
+                        return;
+                    }
+                }
+                // RC10: handle rotasi objek terpilih.
+                if let Some(object) = self.document.selected_object() {
+                    let bounds = object.bounds();
+                    let min = view.doc_to_screen(Point::new(bounds.x, bounds.y));
+                    let max = view.doc_to_screen(Point::new(bounds.right(), bounds.bottom()));
+                    let rect = egui::Rect::from_two_pos(min, max).expand(4.0);
+                    let handle = egui::pos2(rect.center().x, rect.top() - 26.0);
+                    if handle.distance(pos) <= 12.0 {
+                        let center = Point::new(
+                            bounds.x + bounds.width / 2.0,
+                            bounds.y + bounds.height / 2.0,
+                        );
+                        self.drag = Some(DragState {
+                            start: center,
+                            current: raw,
+                            pen_points: Vec::new(),
+                            moving_object: true,
+                            history_taken: false,
+                            panning: false,
+                            last_screen: pos,
+                            text_click_candidate: false,
+                            start_screen: pos,
+                            rotating_object: true,
+                            rotate_start_angle: (raw.y - center.y).atan2(raw.x - center.x),
+                            rotate_start_deg: object.rotation_deg,
+                            shift_down: false,
+                            resizing: None,
+                        });
+                        return;
+                    }
+                }
                 let hit = self.document.select_at(raw);
                 if hit.is_some() {
                     self.sync_text_draft();
@@ -3449,6 +4204,11 @@ impl ImageEditorApp {
                     last_screen: pos,
                     text_click_candidate: false,
                     start_screen: pos,
+                    rotating_object: false,
+                    rotate_start_angle: 0.0,
+                    rotate_start_deg: 0.0,
+                    shift_down: false,
+                    resizing: None,
                 });
             }
             EditorTool::Text => {
@@ -3468,6 +4228,11 @@ impl ImageEditorApp {
                         last_screen: pos,
                         text_click_candidate: true,
                         start_screen: pos,
+                        rotating_object: false,
+                        rotate_start_angle: 0.0,
+                        rotate_start_deg: 0.0,
+                        shift_down: false,
+                        resizing: None,
                     });
                     return;
                 }
@@ -3495,6 +4260,11 @@ impl ImageEditorApp {
                     last_screen: pos,
                     text_click_candidate: false,
                     start_screen: pos,
+                    rotating_object: false,
+                    rotate_start_angle: 0.0,
+                    rotate_start_deg: 0.0,
+                    shift_down: false,
+                    resizing: None,
                 });
             }
             EditorTool::Number => {
@@ -3512,6 +4282,11 @@ impl ImageEditorApp {
                     last_screen: pos,
                     text_click_candidate: false,
                     start_screen: pos,
+                    rotating_object: false,
+                    rotate_start_angle: 0.0,
+                    rotate_start_deg: 0.0,
+                    shift_down: false,
+                    resizing: None,
                 });
             }
         }
@@ -3559,6 +4334,40 @@ impl ImageEditorApp {
         }
         drag.last_screen = pos;
         let point = view.screen_to_doc(pos);
+        if let Some((anchor, start_bounds, start_shape, index)) = drag.resizing.clone() {
+            if !drag.history_taken {
+                self.document.record_history_snapshot();
+                drag.history_taken = true;
+            }
+            let fx = if matches!(index, 1 | 5) || start_bounds.width <= 0.0 {
+                1.0
+            } else {
+                ((point.x - anchor.x) / (drag.start.x - anchor.x)).clamp(0.05, 20.0)
+            };
+            let fy = if matches!(index, 3 | 7) || start_bounds.height <= 0.0 {
+                1.0
+            } else {
+                ((point.y - anchor.y) / (drag.start.y - anchor.y)).clamp(0.05, 20.0)
+            };
+            let mut shape = start_shape;
+            shape.scale(anchor, fx, fy);
+            self.document.set_selected_shape_live(shape);
+            drag.current = point;
+            return;
+        }
+        if drag.rotating_object {
+            if !drag.history_taken {
+                self.document.record_history_snapshot();
+                drag.history_taken = true;
+            }
+            let angle = (point.y - drag.start.y).atan2(point.x - drag.start.x);
+            let delta_deg = (angle - drag.rotate_start_angle).to_degrees();
+            let snap = drag.shift_down;
+            self.document
+                .set_selected_rotation_live(drag.rotate_start_deg + delta_deg, snap);
+            drag.current = point;
+            return;
+        }
         if drag.moving_object {
             let (dx, dy) = (point.x - drag.current.x, point.y - drag.current.y);
             if dx != 0.0 || dy != 0.0 {
@@ -3778,23 +4587,148 @@ fn draw_shape(
             text,
             font_size,
             background,
+            style,
         } => {
             let pos = view.doc_to_screen(*position);
-            let font = egui::FontId::new(
-                (font_size * factor).max(6.0),
-                egui::FontFamily::Proportional,
-            );
-            let galley = painter.layout_no_wrap(text.clone(), font, color);
+            let family = match style.family {
+                FontFamily::Sans => egui::FontFamily::Proportional,
+                FontFamily::Serif => egui::FontFamily::Name("Georgia".into()),
+                FontFamily::Mono => egui::FontFamily::Monospace,
+            };
+            let font = egui::FontId::new((font_size * factor).max(6.0), family);
+            let galley = painter.layout_no_wrap(text.clone(), font.clone(), color);
             if let Some(background) = background {
-                let pad = (font_size * 0.25 * factor).max(2.0);
+                let pad = (style.bg_padding * factor).max(2.0);
                 painter.rect_filled(
                     egui::Rect::from_min_size(pos - egui::vec2(pad, pad), galley.size())
                         .expand(pad),
-                    egui::CornerRadius::same(3),
+                    egui::CornerRadius::same((style.bg_radius * factor).round() as u8),
                     editor_to_egui(*background),
                 );
             }
-            painter.galley(pos, galley, color);
+            let draw_at = |offset: egui::Vec2, c: egui::Color32| {
+                let g = painter.layout_no_wrap(text.clone(), font.clone(), c);
+                painter.galley(pos + offset, g, c);
+                if style.bold {
+                    let g2 = painter.layout_no_wrap(text.clone(), font.clone(), c);
+                    painter.galley(pos + offset + egui::vec2(1.0, 0.0), g2, c);
+                }
+            };
+            if style.shadow {
+                draw_at(
+                    egui::vec2(2.0, 2.0),
+                    egui::Color32::from_rgba_unmultiplied(0, 0, 0, 160),
+                );
+            }
+            if let Some(stroke_color) = style.stroke {
+                for offset in [
+                    egui::vec2(-1.5, 0.0),
+                    egui::vec2(1.5, 0.0),
+                    egui::vec2(0.0, -1.5),
+                    egui::vec2(0.0, 1.5),
+                ] {
+                    draw_at(offset, editor_to_egui(stroke_color));
+                }
+            }
+            draw_at(egui::Vec2::ZERO, color);
+            if style.underline {
+                let y = pos.y + galley.size().y + 2.0;
+                painter.line_segment(
+                    [egui::pos2(pos.x, y), egui::pos2(pos.x + galley.size().x, y)],
+                    egui::Stroke::new(2.0, color),
+                );
+            }
+        }
+        Shape::Stamp {
+            center,
+            radius,
+            kind,
+        } => {
+            let center = view.doc_to_screen(*center);
+            let r = radius * factor;
+            let stroke = egui::Stroke::new((thickness * factor).max(2.0), color);
+            match kind {
+                StampKind::Check => {
+                    painter.line_segment(
+                        [
+                            center + egui::vec2(-r * 0.7, 0.0),
+                            center + egui::vec2(-r * 0.2, r * 0.6),
+                        ],
+                        stroke,
+                    );
+                    painter.line_segment(
+                        [
+                            center + egui::vec2(-r * 0.2, r * 0.6),
+                            center + egui::vec2(r * 0.8, -r * 0.7),
+                        ],
+                        stroke,
+                    );
+                }
+                StampKind::Cross => {
+                    painter.line_segment(
+                        [
+                            center + egui::vec2(-r * 0.6, -r * 0.6),
+                            center + egui::vec2(r * 0.6, r * 0.6),
+                        ],
+                        stroke,
+                    );
+                    painter.line_segment(
+                        [
+                            center + egui::vec2(r * 0.6, -r * 0.6),
+                            center + egui::vec2(-r * 0.6, r * 0.6),
+                        ],
+                        stroke,
+                    );
+                }
+                StampKind::Star => {
+                    let mut pts = Vec::new();
+                    for i in 0..10 {
+                        let angle =
+                            -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::PI / 5.0;
+                        let rad = if i % 2 == 0 { r } else { r * 0.45 };
+                        pts.push(center + egui::vec2(angle.cos() * rad, angle.sin() * rad));
+                    }
+                    painter.add(egui::Shape::convex_polygon(pts, color, egui::Stroke::NONE));
+                }
+                StampKind::Exclaim => {
+                    painter.circle_stroke(center, r, stroke);
+                    painter.line_segment(
+                        [
+                            center + egui::vec2(0.0, -r * 0.55),
+                            center + egui::vec2(0.0, r * 0.2),
+                        ],
+                        stroke,
+                    );
+                    painter.circle_filled(
+                        center + egui::vec2(0.0, r * 0.55),
+                        (thickness * factor).max(2.5),
+                        color,
+                    );
+                }
+                StampKind::Callout => {
+                    let rect = egui::Rect::from_center_size(center, egui::vec2(r * 2.0, r * 1.4));
+                    painter.rect_stroke(
+                        rect,
+                        egui::CornerRadius::same(8),
+                        stroke,
+                        egui::StrokeKind::Inside,
+                    );
+                    painter.line_segment(
+                        [
+                            center + egui::vec2(-r * 0.3, r * 0.7),
+                            center + egui::vec2(-r * 0.5, r * 1.2),
+                        ],
+                        stroke,
+                    );
+                    painter.line_segment(
+                        [
+                            center + egui::vec2(-r * 0.5, r * 1.2),
+                            center + egui::vec2(r * 0.2, r * 0.7),
+                        ],
+                        stroke,
+                    );
+                }
+            }
         }
         Shape::NumberedStep {
             center,
@@ -3887,6 +4821,18 @@ impl eframe::App for ImageEditorApp {
         self.poll_estimate(&ctx);
         // S7: preview blur/pixelate dari worker latar.
         self.poll_censor_preview(&ctx);
+        self.poll_io(&ctx);
+        self.poll_rotated_preview(&ctx);
+        // RC10: nama berkas di title bar.
+        let title = if self.source_name.is_empty() {
+            "Luke Capture — Editor".to_string()
+        } else {
+            format!("{} — Luke Capture Editor", self.source_name)
+        };
+        if title != self.last_title {
+            self.last_title = title.clone();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+        }
         // X with unsaved changes: confirm Simpan / Buang & Keluar / Batal
         // instead of silently killing the editor.
         if ctx.input(|input| input.viewport().close_requested())

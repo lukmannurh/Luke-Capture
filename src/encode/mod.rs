@@ -1101,12 +1101,34 @@ pub fn normalize_encoder_dimensions(width: u32, height: u32) -> Option<EncoderDi
     })
 }
 
-/// FPS rekam yang didukung pipeline i3 lama: hanya 24/1 atau 30/1.
-/// Permintaan di atas 30 (mis. preset Tajam 60) diturunkan ke 30 dan frame
-/// berlebih dibuang oleh [`VideoTimeline`] berdasarkan timestamp, sehingga
-/// durasi dan sinkron audio tetap benar, bukan melambat dua kali.
+/// FPS rekam yang didukung (RC10 S096): pilihan UI 24/30/60/90/120
+/// kini BENAR-BENAR dipakai encoder/pacer, tidak lagi dijepit
+/// diam-diam ke 30. Nilai lain di-snap ke terdekat (seri memilih
+/// beban lebih rendah).
 pub fn normalize_record_fps(requested_fps: u32) -> u32 {
-    if requested_fps <= 24 { 24 } else { 30 }
+    const ALLOWED: [u32; 5] = [24, 30, 60, 90, 120];
+    let mut best = 30;
+    let mut best_diff = u32::MAX;
+    for fps in ALLOWED {
+        let diff = fps.abs_diff(requested_fps);
+        if diff < best_diff {
+            best = fps;
+            best_diff = diff;
+        }
+    }
+    best
+}
+
+/// Estimator bitrate tunggal RC10 (dulu dua kurva berbeda di
+/// capture::estimate_video_bitrate_bps dan
+/// normalize_video_bitrate_bps): basis 720p30 per preset,
+/// faktor piksel pangkat 0,55, faktor fps akar (fps nyata
+/// sampai 120).
+pub fn estimate_bitrate_bps(width: u32, height: u32, fps: u32, base_720p30: f64) -> u32 {
+    let pixels = width.max(1) as f64 * height.max(1) as f64;
+    let pixel_factor = (pixels / (1_280.0 * 720.0)).powf(0.55);
+    let fps_factor = (fps.clamp(1, 120) as f64 / 30.0).sqrt();
+    (base_720p30 * pixel_factor * fps_factor).round() as u32
 }
 
 /// Bitrate video wajar RC9: 0 berarti estimasi anti-burik
@@ -1118,10 +1140,7 @@ pub fn normalize_video_bitrate_bps(
     dimensions: EncoderDimensions,
     fps: u32,
 ) -> u32 {
-    let pixels = dimensions.width as f64 * dimensions.height as f64;
-    let estimate = (5_000_000.0
-        * (pixels / (1_280.0 * 720.0)).powf(0.55)
-        * (fps.clamp(1, 30) as f64 / 30.0).sqrt()) as u32;
+    let estimate = estimate_bitrate_bps(dimensions.width, dimensions.height, fps, 5_000_000.0);
     let chosen = if requested_bps == 0 {
         estimate
     } else {
@@ -1437,45 +1456,49 @@ pub fn scale_bgra_sharp_into(
         }
         return true;
     }
-    let x_ratio = sw as f64 / tw as f64;
-    let y_ratio = sh as f64 / th as f64;
+    // RC10: fixed-point integer (bobot 1/256) ringan untuk
+    // i3 Gen 2; tanpa f64 per piksel.
+    let x_ratio_q = ((sw as u64) << 16) / tw as u64;
+    let y_ratio_q = ((sh as u64) << 16) / th as u64;
     for ty in 0..th {
-        // Rentang sumber vertikal [y0, y1) untuk baris tujuan ini.
-        let y0 = ty as f64 * y_ratio;
-        let y1 = ((ty + 1) as f64 * y_ratio).min(sh as f64);
-        let sy_start = y0.floor() as usize;
-        let sy_end = (y1.ceil() as usize).min(sh).max(sy_start + 1);
+        let y0_q = ty as u64 * y_ratio_q;
+        let y1_q = (((ty + 1) as u64 * y_ratio_q).min((sh as u64) << 16)).max(y0_q + 1);
+        let sy_start = (y0_q >> 16) as usize;
+        let sy_end = (((y1_q + 0xFFFF) >> 16) as usize).min(sh).max(sy_start + 1);
         for tx in 0..tw {
-            let x0 = tx as f64 * x_ratio;
-            let x1 = ((tx + 1) as f64 * x_ratio).min(sw as f64);
-            let sx_start = x0.floor() as usize;
-            let sx_end = (x1.ceil() as usize).min(sw).max(sx_start + 1);
-            let mut acc = [0.0f64; 4];
-            let mut weight_sum = 0.0f64;
+            let x0_q = tx as u64 * x_ratio_q;
+            let x1_q = (((tx + 1) as u64 * x_ratio_q).min((sw as u64) << 16)).max(x0_q + 1);
+            let sx_start = (x0_q >> 16) as usize;
+            let sx_end = (((x1_q + 0xFFFF) >> 16) as usize).min(sw).max(sx_start + 1);
+            let mut acc = [0u64; 4];
+            let mut weight_sum = 0u64;
             for sy in sy_start..sy_end {
-                let wy = (y1.min((sy + 1) as f64) - y0.max(sy as f64)).max(0.0);
-                if wy <= 0.0 {
+                let wy = (y1_q.min(((sy + 1) as u64) << 16))
+                    .saturating_sub(y0_q.max((sy as u64) << 16))
+                    >> 8;
+                if wy == 0 {
                     continue;
                 }
                 let row = sy * source_stride;
                 for sx in sx_start..sx_end {
-                    let wx = (x1.min((sx + 1) as f64) - x0.max(sx as f64)).max(0.0);
-                    if wx <= 0.0 {
+                    let wx = (x1_q.min(((sx + 1) as u64) << 16))
+                        .saturating_sub(x0_q.max((sx as u64) << 16))
+                        >> 8;
+                    if wx == 0 {
                         continue;
                     }
                     let weight = wx * wy;
                     let pixel = row + sx * 4;
                     for channel in 0..4 {
-                        acc[channel] += source[pixel + channel] as f64 * weight;
+                        acc[channel] += source[pixel + channel] as u64 * weight;
                     }
                     weight_sum += weight;
                 }
             }
             let dst = (ty * tw + tx) * 4;
-            if weight_sum > 0.0 {
-                for channel in 0..4 {
-                    out[dst + channel] =
-                        (acc[channel] / weight_sum).round().clamp(0.0, 255.0) as u8;
+            for channel in 0..4 {
+                if let Some(value) = (acc[channel] + weight_sum / 2).checked_div(weight_sum) {
+                    out[dst + channel] = value.min(255) as u8;
                 }
             }
             out[dst + 3] = 255;
@@ -1859,6 +1882,9 @@ pub fn remove_empty_review_files(directory: &Path) -> Vec<PathBuf> {
 pub enum EncodeTestScenario {
     VideoOnly,
     VideoAudio,
+    /// RC10: 1366x768 (lebar tidak kelipatan 16) pola belah
+    /// putih|hitam vertikal untuk uji piksel anti-diagonal CI.
+    VideoAudio1366,
 }
 
 impl EncodeTestScenario {
@@ -1866,6 +1892,7 @@ impl EncodeTestScenario {
         match self {
             Self::VideoOnly => "video-only",
             Self::VideoAudio => "video+audio",
+            Self::VideoAudio1366 => "video+audio-1366x768",
         }
     }
 
@@ -1873,6 +1900,7 @@ impl EncodeTestScenario {
         match self {
             Self::VideoOnly => "video-only",
             Self::VideoAudio => "video-audio",
+            Self::VideoAudio1366 => "video-audio-1366x768",
         }
     }
 }
@@ -1885,6 +1913,7 @@ pub enum EncodeTestRequest {
     Both(PathBuf),
     VideoOnly(PathBuf),
     VideoAudio(PathBuf),
+    VideoAudio1366(PathBuf),
 }
 
 impl EncodeTestRequest {
@@ -1903,6 +1932,9 @@ impl EncodeTestRequest {
             ],
             Self::VideoOnly(path) => vec![(EncodeTestScenario::VideoOnly, path.clone())],
             Self::VideoAudio(path) => vec![(EncodeTestScenario::VideoAudio, path.clone())],
+            Self::VideoAudio1366(path) => {
+                vec![(EncodeTestScenario::VideoAudio1366, path.clone())]
+            }
         }
     }
 }
@@ -1932,6 +1964,7 @@ pub fn parse_encode_test_args(args: &[String]) -> Option<Result<EncodeTestReques
         "--encode-test" => Some(path().map(EncodeTestRequest::Both)),
         "--encode-test-video-only" => Some(path().map(EncodeTestRequest::VideoOnly)),
         "--encode-test-video-audio" => Some(path().map(EncodeTestRequest::VideoAudio)),
+        "--encode-test-1366" => Some(path().map(EncodeTestRequest::VideoAudio1366)),
         _ => None,
     }
 }
@@ -1998,7 +2031,10 @@ mod nv12_tests {
     fn fps_and_bitrates_are_normalized() {
         assert_eq!(normalize_record_fps(24), 24);
         assert_eq!(normalize_record_fps(30), 30);
-        assert_eq!(normalize_record_fps(60), 30);
+        assert_eq!(normalize_record_fps(60), 60);
+        assert_eq!(normalize_record_fps(90), 90);
+        assert_eq!(normalize_record_fps(120), 120);
+        assert_eq!(normalize_record_fps(999), 120);
         assert_eq!(normalize_record_fps(0), 24);
 
         let dims = normalize_encoder_dimensions(1280, 720).unwrap();

@@ -1,6 +1,6 @@
-# Luke Capture v2.0.0-rc9 — Physical Test Checklist
+# Luke Capture v2.0.0-rc10 — Physical Test Checklist
 
-Status: AWAITING PHYSICAL TEST on Windows 10 LTSC / Core i3 Gen 2 (rc9 has not been tested on physical hardware; green CI is not physical proof).
+Status: AWAITING PHYSICAL TEST on Windows 10 LTSC / Core i3 Gen 2 (rc10 has not been tested on physical hardware; green CI is not physical proof).
 
 Target: Windows 10 LTSC, Intel Core i3 Gen 2, 8 GB RAM. Record results and take screenshots on failure.
 
@@ -54,3 +54,14 @@ Target: Windows 10 LTSC, Intel Core i3 Gen 2, 8 GB RAM. Record results and take 
 - [ ] Drag overlay: no trails/ghosting, one border and one label.
 - [ ] Release drag: editor appears and saved toast is visible.
 - [ ] Setup.exe: no UAC, installs to %LOCALAPPDATA%, per-user Start Menu shortcut, desktop unchecked by default.
+
+## RC10 regression
+- [ ] Record the full 1366x768 screen: video is straight, no diagonal shear or dark segments; colors look right (BT.709).
+- [ ] Click Check for Updates: no "settings saved" toast appears; the update dialog is modal.
+- [ ] Export at 0.5x, 1.5x, 2x: loudness matches the source (no +2.5 dB jump, no clipping).
+- [ ] Image editor at 1024x768: Save button fully visible, also right after Copy shows "Copied!".
+- [ ] Stamps, duplicate (Ctrl+D), layer up/down (PageUp/PageDown), free rotation handle; text styles (font/bold/italic/underline/stroke/shadow).
+- [ ] Color picker: HSV area, hue strip, RGB sliders, HEX input, recent colors.
+- [ ] Video editor: timeline zoom/ruler/waveform, inspector, Space/J/K/L, post-export Open Folder/Play/Copy Path.
+- [ ] Pause recording: toolbar timer freezes; Review summary is human-readable with a Detail toggle.
+- [ ] Upgrade rc9 -> rc10 (setup and MSI): config/captures intact, autostart Run entry (if enabled) survives the MSI upgrade, media survives uninstall.

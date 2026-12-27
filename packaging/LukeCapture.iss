@@ -1,11 +1,11 @@
 #ifndef AppVersion
-  #define AppVersion "2.0.0-rc9"
+  #define AppVersion "2.0.0-rc10"
 #endif
 ; Versi numerik x.x.x.x untuk VersionInfoVersion (AppVersion boleh
 ; mengandung suffix -rcN). build-release-assets.ps1 menghitungnya:
-; 2.0.0-rc9 -> 2.0.0.9.
+; 2.0.0-rc10 -> 2.0.0.10.
 #ifndef AppVersionNumeric
-  #define AppVersionNumeric "2.0.0.9"
+  #define AppVersionNumeric "2.0.0.10"
 #endif
 #ifndef SourceDir
   #define SourceDir "..\dist"
@@ -315,6 +315,20 @@ begin
   if MemoTasksInfo <> '' then
     Memo := Memo + MemoTasksInfo + NewLine;
   Result := Memo;
+end;
+
+{ RC10: wizard dibatalkan -> folder Captures kosong yang
+  sempat dibuat halaman media dihapus lagi. }
+procedure DeinitializeSetup;
+var
+  CapturesDir: String;
+begin
+  if not WasUpgradeInstall then
+  begin
+    CapturesDir := AddBackslash(WizardDirValue) + 'Captures';
+    if DirExists(CapturesDir) then
+      RemoveDir(CapturesDir);
+  end;
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);

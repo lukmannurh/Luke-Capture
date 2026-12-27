@@ -435,8 +435,73 @@ pub fn config_backup_path(path: &Path) -> PathBuf {
 }
 
 fn backup_config_file(path: &Path) -> Option<PathBuf> {
-    let backup = config_backup_path(path);
+    // RC10: .bak lama tidak ditimpa; pakai suffix timestamp bila
+    // .bak sudah ada.
+    let mut backup = config_backup_path(path);
+    if backup.exists() {
+        let stamp = crate::utils::timestamp_stem("%Y%m%d-%H%M%S");
+        backup = PathBuf::from(format!("{}.{stamp}.bak", path.display()));
+    }
     fs::copy(path, &backup).ok().map(|_| backup)
+}
+
+/// RC10: deduplikasi peringatan config yang sama per proses.
+fn log_warning_once(message: &str) {
+    use std::collections::HashSet;
+    use std::sync::Mutex;
+    static SEEN: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+    let mut guard = SEEN.lock().unwrap_or_else(|poison| poison.into_inner());
+    let seen = guard.get_or_insert_with(HashSet::new);
+    if seen.insert(message.to_string()) {
+        crate::logging::log(message);
+    }
+}
+
+/// Snap countdown ke pilihan UI 0/3/5 (seri memilih lebih kecil).
+pub fn normalize_countdown(seconds: u32) -> u32 {
+    let mut best = 0u32;
+    for candidate in [0u32, 3, 5] {
+        if seconds.abs_diff(candidate) < seconds.abs_diff(best) {
+            best = candidate;
+        }
+    }
+    best
+}
+
+/// Clamp angka negatif field numerik recording ke 0 sebelum
+/// deserialisasi u32 (fps/volume/countdown).
+fn sanitize_negative_numbers(text: &str) -> String {
+    let Ok(mut table) = text.parse::<toml::Table>() else {
+        return text.to_string();
+    };
+    let mut changed = false;
+    if let Some(recording) = table
+        .get_mut("recording")
+        .and_then(|value| value.as_table_mut())
+    {
+        for field in [
+            "fps",
+            "countdown_seconds",
+            "microphone_volume_percent",
+            "system_volume_percent",
+        ] {
+            if let Some(value) = recording.get_mut(field)
+                && let Some(number) = value.as_integer()
+                && number < 0
+            {
+                crate::logging::log(&format!(
+                    "config: recording.{field}={number} negatif, di-clamp ke 0"
+                ));
+                *value = toml::Value::Integer(0);
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        toml::to_string(&table).unwrap_or_else(|_| text.to_string())
+    } else {
+        text.to_string()
+    }
 }
 
 /// Perilaku tombol X / Keluar sesuai toggle `close_to_tray`.
@@ -504,7 +569,12 @@ impl Config {
     /// bukan dibuang diam-diam. Keduanya non-blocking: config tetap
     /// dimuat. Volume mic di-clamp 0-300%, sistem 0-150%.
     pub fn parse(text: &str) -> Result<Self, ConfigError> {
-        let mut config: Self = toml::from_str(text)?;
+        // RC10: BOM UTF-8 ditoleransi.
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+        // RC10: nilai negatif untuk field u32 di-clamp ke 0 dengan
+        // peringatan, bukan menggagalkan seluruh config.
+        let sanitized = sanitize_negative_numbers(text);
+        let mut config: Self = toml::from_str(&sanitized)?;
         let clamped = clamp_fps(config.recording.fps);
         if clamped != config.recording.fps {
             crate::logging::log(&format!(
@@ -536,8 +606,17 @@ impl Config {
                 *value = clamped;
             }
         }
+        // RC10: countdown seragam Hub/record: snap ke 0/3/5.
+        let countdown = normalize_countdown(config.recording.countdown_seconds);
+        if countdown != config.recording.countdown_seconds {
+            crate::logging::log(&format!(
+                "config: recording.countdown_seconds={} di-snap ke {countdown} (pilihan 0/3/5)",
+                config.recording.countdown_seconds
+            ));
+            config.recording.countdown_seconds = countdown;
+        }
         if let Some(warning) = unknown_keys_warning(text) {
-            crate::logging::log(&warning);
+            log_warning_once(&warning);
         }
         Ok(config)
     }
@@ -553,7 +632,7 @@ impl Config {
             // log sebelum save menimpanya (non-blocking, save lanjut);
             // banner-nya ditampilkan Hub dari unknown_keys_warning.
             if let Some(warning) = unknown_keys_warning(&existing) {
-                crate::logging::log(&format!("config save {}: {warning}", path.display()));
+                log_warning_once(&format!("config save {}: {warning}", path.display()));
             }
             if let Err(error) = Self::parse(&existing) {
                 return Err(ConfigError::CorruptExisting {
@@ -1838,5 +1917,39 @@ mod tests {
                 .t(TextKey::FooterCloseQuits)
                 .contains("sepenuhnya")
         );
+    }
+}
+
+#[cfg(test)]
+mod rc10_config_tests {
+    use super::*;
+    #[test]
+    fn bom_ditoleransi() {
+        let config = Config::parse("\u{feff}language = \"en\"\n").unwrap();
+        assert_eq!(format!("{:?}", config.language), "En");
+    }
+    #[test]
+    fn fps_negatif_di_clamp_bukan_gagal() {
+        let config = Config::parse("[recording]\nfps = -30\n").unwrap();
+        assert_eq!(config.recording.fps, 24);
+    }
+    #[test]
+    fn volume_negatif_di_clamp() {
+        let config = Config::parse("[recording]\nmicrophone_volume_percent = -5\n").unwrap();
+        assert_eq!(config.recording.microphone_volume_percent, 0);
+    }
+    #[test]
+    fn countdown_snap_035() {
+        assert_eq!(normalize_countdown(0), 0);
+        assert_eq!(normalize_countdown(1), 0);
+        assert_eq!(normalize_countdown(2), 3);
+        assert_eq!(normalize_countdown(4), 3);
+        assert_eq!(normalize_countdown(10), 5);
+        let config = Config::parse("[recording]\ncountdown_seconds = 4\n").unwrap();
+        assert_eq!(config.recording.countdown_seconds, 3);
+    }
+    #[test]
+    fn tipe_salah_tetap_error() {
+        assert!(Config::parse("[recording]\nfps = \"cepat\"\n").is_err());
     }
 }

@@ -80,3 +80,9 @@ Status: AWAITING PHYSICAL TEST on Windows 10 LTSC / Core i3 Gen 2. Final figures
 - Exe: 5,334,528 bytes = 5.087 MiB (+0.130 MiB from rc8's 4.957 MiB).
 - Exe SHA-256: de28951b5fce76a7b30b9978ac796bd31a5fa95002da7eb54139a55ff6acae1e (matches the release assets' SHA256SUMS-v2.0.0-rc9.txt).
 - rc9 performance changes: egui repaint is not continuous while idle (Hub/Video Editor repaint only periodically when background work exists: update check, level meter, toast, playback, export, unfinished thumbnail/preview); overlay paint no longer clones full-screen background/dimmed/clean buffers on every WM_PAINT; Image/Video Editor textures stay cached and update only when the document/frame changes.
+
+## v2.0.0-rc10
+
+Status: AWAITING PHYSICAL TEST on Windows 10 LTSC / Core i3 Gen 2. Final figures (exe bytes/MiB and delta from rc9 5.087 MiB, exe SHA-256, CI run link, ffprobe bit_rate/avg_frame_rate/nb_frames, tray RAM, shutdown time) are filled in from the official rc10 CI/release assets after the green run — not claimed before that.
+
+- Root-cause fixes measured in unit tests: WSOLA sine RMS 0.353553 in -> 0.353553 (0.5x) / 0.353462 (1.5x) / 0.353373 (2x) out (was +2.5 dB); WSOLA lookahead lag 3840/1280/960 frames at 0.5x/1.5x/2x compensated; editor compact top bar needs 970 px of 972 px available at 1024x768 (was 992 px, Save clipped); effective stride 1366x768 NV12 pitch 1376 / RGB32 pitch 5472 derived from buffer length.

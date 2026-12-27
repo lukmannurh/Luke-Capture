@@ -525,6 +525,99 @@ impl fmt::Display for VideoEditError {
     }
 }
 
+impl VideoEditError {
+    /// RC10: pesan dwibahasa untuk jalur tampil UI.
+    pub fn display_lang(&self, language: &str) -> String {
+        let en = language == "en";
+        match self {
+            Self::ZeroSourceDuration => if en {
+                "Source video duration is zero."
+            } else {
+                "Durasi video sumber nol."
+            }
+            .to_string(),
+            Self::ZeroSourceDimensions { width, height } => {
+                if en {
+                    format!("Invalid source video dimensions: {width}x{height}.")
+                } else {
+                    format!("Dimensi video sumber tidak valid: {width}x{height}.")
+                }
+            }
+            Self::EmptyRange { start, end } => {
+                if en {
+                    format!("Empty time range: {start:?} to {end:?}.")
+                } else {
+                    format!("Rentang waktu kosong: {start:?} sampai {end:?}.")
+                }
+            }
+            Self::InvalidTrim {
+                start,
+                end,
+                source_duration,
+            } => {
+                if en {
+                    format!(
+                        "Trim {start:?} to {end:?} is outside the source duration {source_duration:?}."
+                    )
+                } else {
+                    format!(
+                        "Trim {start:?} sampai {end:?} di luar durasi sumber {source_duration:?}."
+                    )
+                }
+            }
+            Self::InvalidRemovedRange {
+                range,
+                source_duration,
+            } => {
+                if en {
+                    format!(
+                        "Cut {:?} to {:?} is outside the source duration {source_duration:?}.",
+                        range.start, range.end
+                    )
+                } else {
+                    format!(
+                        "Potongan {:?} sampai {:?} di luar durasi sumber {source_duration:?}.",
+                        range.start, range.end
+                    )
+                }
+            }
+            Self::NothingKept => if en {
+                "All video parts were removed; no output."
+            } else {
+                "Semua bagian video dibuang; tidak ada output."
+            }
+            .to_string(),
+            Self::InvalidCrop {
+                crop,
+                source_width,
+                source_height,
+            } => {
+                if en {
+                    format!(
+                        "Crop {crop:?} is outside the source frame {source_width}x{source_height}."
+                    )
+                } else {
+                    format!("Crop {crop:?} di luar frame sumber {source_width}x{source_height}.")
+                }
+            }
+            Self::InvalidVolume(volume) => {
+                if en {
+                    format!("Volume must be between 0.0 and 2.0, got {volume}.")
+                } else {
+                    format!("Volume harus antara 0.0 dan 2.0, diterima {volume}.")
+                }
+            }
+            Self::InvalidFps(fps) => {
+                if en {
+                    format!("Invalid timeline FPS: {fps}.")
+                } else {
+                    format!("FPS timeline tidak valid: {fps}.")
+                }
+            }
+        }
+    }
+}
+
 impl std::error::Error for VideoEditError {}
 
 /// Format frame mentah yang dapat diminta dari Source Reader
@@ -536,14 +629,33 @@ pub enum RawFrameFormat {
     Yuy2,
 }
 
-fn yuv_to_rgba(y: f32, u: f32, v: f32) -> [u8; 4] {
-    // BT.601 limited range (standar MF untuk H.264 layar).
+/// Matriks warna fallback NV12/YUY2 (RC10 S080): BT.709 untuk
+/// tinggi >= 720 (konten HD layar, sama dengan encoder rekam),
+/// BT.601 di bawahnya. Hardcode BT.601 membuat warna 1366x768
+/// bergeser (merah jadi oranye kusam).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum YuvMatrix {
+    Bt601,
+    Bt709,
+}
+
+pub fn yuv_matrix_for_height(height: u32) -> YuvMatrix {
+    if height >= 720 {
+        YuvMatrix::Bt709
+    } else {
+        YuvMatrix::Bt601
+    }
+}
+
+fn yuv_to_rgba_matrix(y: f32, u: f32, v: f32, matrix: YuvMatrix) -> [u8; 4] {
+    // Limited range; koefisien per matriks.
     let y = (y - 16.0) * 1.164;
     let u = u - 128.0;
     let v = v - 128.0;
-    let r = y + 1.596 * v;
-    let g = y - 0.813 * v - 0.391 * u;
-    let b = y + 2.018 * u;
+    let (r, g, b) = match matrix {
+        YuvMatrix::Bt601 => (y + 1.596 * v, y - 0.813 * v - 0.391 * u, y + 2.018 * u),
+        YuvMatrix::Bt709 => (y + 1.793 * v, y - 0.533 * v - 0.213 * u, y + 2.115 * u),
+    };
     [
         r.clamp(0.0, 255.0).round() as u8,
         g.clamp(0.0, 255.0).round() as u8,
@@ -557,6 +669,12 @@ fn yuv_to_rgba(y: f32, u: f32, v: f32) -> [u8; 4] {
 /// baris Y dalam byte (>= width); UV plane mulai sesudah
 /// `stride * height` byte. Mengembalikan None bila buffer kurang.
 pub fn nv12_to_rgba(bytes: &[u8], width: u32, height: u32, stride: usize) -> Option<Vec<u8>> {
+    // RC10 S135: dimensi ganjil ditolak bersih (NV12 4:2:0
+    // butuh genap; 3x3 dulu bisa panic di indeks UV).
+    if !width.is_multiple_of(2) || !height.is_multiple_of(2) {
+        return None;
+    }
+    let matrix = yuv_matrix_for_height(height);
     let width = width as usize;
     let height = height as usize;
     if width == 0 || height == 0 || stride < width {
@@ -574,7 +692,7 @@ pub fn nv12_to_rgba(bytes: &[u8], width: u32, height: u32, stride: usize) -> Opt
             let uv_index = uv_offset + (row / 2) * stride + (column / 2) * 2;
             let u = bytes[uv_index] as f32;
             let v = bytes[uv_index + 1] as f32;
-            rgba.extend_from_slice(&yuv_to_rgba(y, u, v));
+            rgba.extend_from_slice(&yuv_to_rgba_matrix(y, u, v, matrix));
         }
     }
     Some(rgba)
@@ -583,6 +701,10 @@ pub fn nv12_to_rgba(bytes: &[u8], width: u32, height: u32, stride: usize) -> Opt
 /// Konversi frame YUY2 (packed Y0 U Y1 V) menjadi RGBA rapat
 /// top-down. `stride` pitch baris dalam byte (>= width * 2).
 pub fn yuy2_to_rgba(bytes: &[u8], width: u32, height: u32, stride: usize) -> Option<Vec<u8>> {
+    if !width.is_multiple_of(2) {
+        return None;
+    }
+    let matrix = yuv_matrix_for_height(height);
     let width = width as usize;
     let height = height as usize;
     if width == 0 || height == 0 || stride < width * 2 {
@@ -598,7 +720,7 @@ pub fn yuy2_to_rgba(bytes: &[u8], width: u32, height: u32, stride: usize) -> Opt
             let y = bytes[pair + (column % 2) * 2] as f32;
             let u = bytes[pair + 1] as f32;
             let v = bytes[pair + 3] as f32;
-            rgba.extend_from_slice(&yuv_to_rgba(y, u, v));
+            rgba.extend_from_slice(&yuv_to_rgba_matrix(y, u, v, matrix));
         }
     }
     Some(rgba)
@@ -624,6 +746,9 @@ pub fn format_mm_ss(duration: Duration) -> String {
 /// `|stride| * height` byte dengan orientasi yang sama.
 /// Mengembalikan `None` bila buffer kurang — tidak pernah panic.
 pub fn normalize_nv12(bytes: &[u8], width: u32, height: u32, stride: i32) -> Option<Vec<u8>> {
+    if !width.is_multiple_of(2) || !height.is_multiple_of(2) {
+        return None;
+    }
     let width = width as usize;
     let height = height as usize;
     let pitch = stride.unsigned_abs() as usize;
@@ -681,6 +806,77 @@ pub fn crop_nv12(bytes: &[u8], width: u32, height: u32, crop: Rect) -> Option<Ve
             .copy_from_slice(&bytes[source..source + cw]);
     }
     Some(out)
+}
+
+/// RC10 akar bug diagonal 1366x768: pitch baris SEBENARNYA dari
+/// panjang buffer sample. MF video processor meng-align pitch
+/// (NV12 1366 -> 1376, RGB32 1366x4 -> 5472), tetapi
+/// MF_MT_DEFAULT_STRIDE tidak selalu ada di media type hasil
+/// SetCurrentMediaType; fallback lama mengasumsikan rapat
+/// (= lebar) sehingga tiap baris bergeser = garis diagonal +
+/// segmen gelap. Bila buffer lebih panjang dari rapat dan
+/// habis dibagi jumlah baris, pitch hasil bagi itulah yang
+/// benar. Stride terdeklarasi yang lebih besar tetap menang;
+/// tanda negatif (bottom-up) dipertahankan.
+pub fn effective_stride(
+    declared: i32,
+    buffer_len: usize,
+    width: u32,
+    height: u32,
+    format: RawFrameFormat,
+) -> i32 {
+    let row_bytes = match format {
+        RawFrameFormat::Rgb32 => width as usize * 4,
+        RawFrameFormat::Nv12 => width as usize,
+        RawFrameFormat::Yuy2 => width as usize * 2,
+    };
+    let rows = match format {
+        RawFrameFormat::Nv12 => height as usize * 3 / 2,
+        _ => height as usize,
+    };
+    let declared_pitch = declared.unsigned_abs() as usize;
+    let inferred = if rows > 0 && buffer_len.is_multiple_of(rows) {
+        buffer_len / rows
+    } else {
+        0
+    };
+    let pitch = if inferred > row_bytes && inferred > declared_pitch {
+        inferred
+    } else if declared_pitch >= row_bytes && declared_pitch > 0 {
+        declared_pitch
+    } else {
+        row_bytes
+    };
+    if declared < 0 {
+        -(pitch as i32)
+    } else {
+        pitch as i32
+    }
+}
+
+/// Durasi dari hns (100 ns) tanpa overflow: `hns * 100` mentah
+/// overflow untuk hns raksasa dari file rusak (RC10 S135).
+pub fn duration_from_hns(hns: i64) -> Duration {
+    Duration::from_nanos((hns.max(0) as u64).saturating_mul(100))
+}
+
+/// Timestamp hns dari Duration tanpa overflow i64.
+pub fn hns_from_duration(duration: Duration) -> i64 {
+    (duration.as_nanos() / 100).min(i64::MAX as u128) as i64
+}
+
+/// Path sama secara kanonis + case-insensitive (Windows):
+/// `C:\Video\A.mp4` vs `c:\video\a.MP4` adalah file yang
+/// sama dan export tidak boleh menghapus sumbernya (RC10 H-4).
+pub fn same_path(a: &std::path::Path, b: &std::path::Path) -> bool {
+    let canon = |path: &std::path::Path| {
+        std::fs::canonicalize(path)
+            .unwrap_or_else(|_| path.to_path_buf())
+            .to_string_lossy()
+            .replace('/', "\\")
+            .to_lowercase()
+    };
+    canon(a) == canon(b)
 }
 
 /// Segmen di antara titik split/trim yang memuat `playhead`,
@@ -897,5 +1093,210 @@ mod tests {
         // Tanpa split, segmen = seluruh trim -> tidak boleh hapus.
         assert_eq!(segment_at(&edit, &[], secs(10)), None);
         assert_eq!(segment_at(&edit, &splits, secs(56)), None);
+    }
+}
+
+#[cfg(test)]
+mod rc10_tests {
+    use super::*;
+
+    #[test]
+    fn stride_efektif_1366_tidak_diagonal() {
+        // NV12 1366x768 pitch MF 1376: buffer 1376*1152.
+        let len = 1376 * 768 * 3 / 2;
+        assert_eq!(
+            effective_stride(1366, len, 1366, 768, RawFrameFormat::Nv12),
+            1376
+        );
+        // RGB32 1366 pitch 5472.
+        assert_eq!(
+            effective_stride(1366 * 4, 5472 * 768, 1366, 768, RawFrameFormat::Rgb32),
+            5472
+        );
+        // YUY2 1282 pitch 2576 (align 16 dari 2564).
+        assert_eq!(
+            effective_stride(1282 * 2, 2576 * 722, 1282, 722, RawFrameFormat::Yuy2),
+            2576
+        );
+        // Buffer rapat tetap rapat; stride negatif dipertahankan.
+        assert_eq!(
+            effective_stride(640, 640 * 360 * 3 / 2, 640, 360, RawFrameFormat::Nv12),
+            640
+        );
+        assert_eq!(
+            effective_stride(-1366, len, 1366, 768, RawFrameFormat::Nv12),
+            -1376
+        );
+        // 1002x502 NV12 pitch 1008.
+        assert_eq!(
+            effective_stride(1002, 1008 * 502 * 3 / 2, 1002, 502, RawFrameFormat::Nv12),
+            1008
+        );
+    }
+
+    #[test]
+    fn normalize_nv12_lebar_non_kelipatan_16_lurus() {
+        // Pola vertikal: kolom 0 putih, sisanya hitam, pitch 1376.
+        let (width, height, pitch) = (1366usize, 768usize, 1376usize);
+        let mut bytes = vec![16u8; pitch * height * 3 / 2];
+        for row in 0..height {
+            bytes[row * pitch] = 235;
+            bytes[row * pitch + width - 1] = 235;
+        }
+        let tight = normalize_nv12(&bytes, width as u32, height as u32, pitch as i32).unwrap();
+        for row in 0..height {
+            assert_eq!(tight[row * width], 235, "baris {row} kolom 0 bergeser");
+            assert_eq!(
+                tight[row * width + width - 1],
+                235,
+                "baris {row} kolom akhir"
+            );
+            assert_eq!(tight[row * width + 500], 16);
+        }
+    }
+
+    #[test]
+    fn dimensi_ganjil_ditolak_tanpa_panic() {
+        assert!(normalize_nv12(&[0u8; 64], 3, 3, 4).is_none());
+        assert!(normalize_nv12(&[0u8; 4096], 1365, 767, 1366).is_none());
+        assert!(nv12_to_rgba(&[0u8; 64], 3, 3, 4).is_none());
+        assert!(yuy2_to_rgba(&[0u8; 64], 3, 2, 8).is_none());
+    }
+
+    #[test]
+    fn matriks_bt709_untuk_hd() {
+        assert_eq!(yuv_matrix_for_height(720), YuvMatrix::Bt709);
+        assert_eq!(yuv_matrix_for_height(768), YuvMatrix::Bt709);
+        assert_eq!(yuv_matrix_for_height(719), YuvMatrix::Bt601);
+        assert_eq!(yuv_matrix_for_height(360), YuvMatrix::Bt601);
+    }
+
+    #[test]
+    fn hns_overflow_aman() {
+        assert_eq!(duration_from_hns(i64::MAX), Duration::from_nanos(u64::MAX));
+        assert_eq!(duration_from_hns(-5), Duration::ZERO);
+        assert_eq!(hns_from_duration(Duration::MAX), i64::MAX);
+        assert_eq!(hns_from_duration(Duration::from_secs(1)), 10_000_000);
+    }
+
+    #[test]
+    fn same_path_case_insensitive() {
+        assert!(same_path(
+            std::path::Path::new("C:\\Video\\A.mp4"),
+            std::path::Path::new("c:\\video\\a.MP4")
+        ));
+        assert!(!same_path(
+            std::path::Path::new("C:\\Video\\A.mp4"),
+            std::path::Path::new("C:\\Video\\B.mp4")
+        ));
+    }
+
+    #[test]
+    fn crop_nv12_genap_xywh() {
+        let (width, height) = (64u32, 64u32);
+        let bytes = vec![128u8; (width * height * 3 / 2) as usize];
+        // x/y ganjil digeser ke genap di bawahnya, w/h genap.
+        let cropped = crop_nv12(&bytes, width, height, Rect::new(5, 7, 31, 21)).unwrap();
+        assert_eq!(cropped.len(), 30 * 20 * 3 / 2);
+    }
+}
+
+/// Path parsial export: ekstensi mengikuti tujuan
+/// (`.partial.mp4` / `.partial.gif`, RC10 — GIF dulu salah
+/// memakai `.partial.mp4`).
+pub fn partial_path(output: &std::path::Path) -> PathBufAlias {
+    let mut name = output
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    let extension = output
+        .extension()
+        .map(|ext| ext.to_string_lossy().to_lowercase())
+        .unwrap_or_else(|| "mp4".to_string());
+    name.push_str(".partial.");
+    name.push_str(&extension);
+    output.with_file_name(name)
+}
+
+/// Alias agar helper di atas terbaca ringkas.
+pub type PathBufAlias = std::path::PathBuf;
+
+/// RC10 H-4: ganti output lama HANYA sesudah hasil baru siap,
+/// tanpa menghapus output lama sebelum rename sukses. Output
+/// lama dipindah ke nama cadangan, parsial di-rename ke tujuan,
+/// cadangan dihapus; bila rename gagal cadangan dipulihkan
+/// sehingga pengguna tidak kehilangan file sebelumnya.
+pub fn replace_output_atomic(
+    partial: &std::path::Path,
+    output: &std::path::Path,
+) -> std::io::Result<()> {
+    if !output.exists() {
+        return std::fs::rename(partial, output);
+    }
+    let backup = {
+        let mut name = output
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        name.push_str(".luke-backup");
+        output.with_file_name(name)
+    };
+    let _ = std::fs::remove_file(&backup);
+    std::fs::rename(output, &backup)?;
+    match std::fs::rename(partial, output) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&backup);
+            Ok(())
+        }
+        Err(error) => {
+            // Pulihkan output lama; parsial dibiarkan untuk
+            // dibersihkan pemanggil.
+            let _ = std::fs::rename(&backup, output);
+            Err(error)
+        }
+    }
+}
+
+/// RC10 waveform: puncak PCM16 stereo -> bucket 0..1.
+pub fn peaks_from_pcm16_stereo(bytes: &[u8], buckets: usize) -> Vec<f32> {
+    if buckets == 0 {
+        return Vec::new();
+    }
+    let frames = bytes.len() / 4;
+    let mut peaks = vec![0.0f32; buckets];
+    if frames == 0 {
+        return peaks;
+    }
+    for frame in 0..frames {
+        let bucket = (frame * buckets / frames).min(buckets - 1);
+        for channel in 0..2 {
+            let offset = frame * 4 + channel * 2;
+            let sample = i16::from_le_bytes([bytes[offset], bytes[offset + 1]]);
+            let value = (sample as f32 / 32768.0).abs();
+            if value > peaks[bucket] {
+                peaks[bucket] = value;
+            }
+        }
+    }
+    peaks
+}
+
+#[cfg(test)]
+mod rc10_peak_tests {
+    use super::*;
+    #[test]
+    fn peaks_buckets() {
+        let mut bytes = Vec::new();
+        for sample in [0i16, 16384, -32768, 8192] {
+            bytes.extend_from_slice(&sample.to_le_bytes());
+            bytes.extend_from_slice(&0i16.to_le_bytes());
+        }
+        let peaks = peaks_from_pcm16_stereo(&bytes, 2);
+        assert_eq!(peaks.len(), 2);
+        assert!((peaks[0] - 0.5).abs() < 0.01);
+        assert!((peaks[1] - 1.0).abs() < 0.01);
+        assert!(peaks_from_pcm16_stereo(&[], 4).iter().all(|p| *p == 0.0));
     }
 }

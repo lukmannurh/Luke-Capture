@@ -290,3 +290,24 @@ mod tests {
         assert!(unique.to_string_lossy().chars().count() <= MAX_SAFE_PATH_CHARS);
     }
 }
+
+#[cfg(test)]
+mod rc10_path_tests {
+    use super::*;
+    #[test]
+    fn reserved_names_diamankan() {
+        assert_eq!(sanitize_file_stem("CON"), "_CON");
+        assert_eq!(sanitize_file_stem("aux.txt"), "_aux.txt");
+        assert_eq!(sanitize_file_stem("COM1"), "_COM1");
+    }
+    #[test]
+    fn emoji_dan_bidi_aman() {
+        let out = sanitize_file_stem("halo \u{1F600} \u{202E}tes");
+        assert!(!out.is_empty());
+        assert!(!out.contains(['<', '>', ':', '"', '/', '\\', '|', '?', '*']));
+    }
+    #[test]
+    fn karakter_ilegal_diganti() {
+        assert_eq!(sanitize_file_stem("a/b:c*d"), "a_b_c_d");
+    }
+}

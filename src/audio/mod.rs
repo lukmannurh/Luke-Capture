@@ -405,6 +405,49 @@ impl StatefulResampler {
         output
     }
 
+    /// RC10: kuras ekor resample di akhir stream. Frame keluar
+    /// yang posisinya masih di dalam data diterima dikeluarkan
+    /// dengan frame terakhir ditahan (bukan hilang), lalu state
+    /// fase direset agar stream berikutnya mulai bersih.
+    pub fn flush(&mut self) -> Vec<f32> {
+        if !self.format.is_valid() || self.received_frames == 0 {
+            self.reset();
+            return Vec::new();
+        }
+        let channels = self.format.channels as usize;
+        let rate = self.format.sample_rate as f64;
+        let target = ((self.received_frames as f64 * TARGET_SAMPLE_RATE as f64 / rate).round()
+            as u64)
+            .max(self.emitted_frames);
+        let mut output = Vec::new();
+        while self.emitted_frames < target {
+            let source_position = self.emitted_frames as f64 * rate / TARGET_SAMPLE_RATE as f64;
+            let first = (source_position.floor() as u64).min(self.received_frames - 1);
+            let fraction = (source_position - first as f64) as f32;
+            let mut interpolated = [0.0f32; 8];
+            for (channel, slot) in interpolated.iter_mut().enumerate().take(channels.min(8)) {
+                let a = self.sample_at(first, channel);
+                let b = self.sample_at((first + 1).min(self.received_frames - 1), channel);
+                *slot = a + (b - a) * fraction;
+            }
+            let (left, right) = downmix_frame_to_stereo(&interpolated[..channels.min(8)]);
+            output.push(clamp_sample(left));
+            output.push(clamp_sample(right));
+            self.emitted_frames += 1;
+        }
+        self.reset();
+        output
+    }
+
+    /// Reset fase/antrean tanpa mengubah format.
+    pub fn reset(&mut self) {
+        self.received_frames = 0;
+        self.emitted_frames = 0;
+        self.last_frame.clear();
+        self.pending.clear();
+        self.pending_start = 0;
+    }
+
     fn sample_at(&self, frame: u64, channel: usize) -> f32 {
         let channels = self.format.channels as usize;
         if frame < self.pending_start {
@@ -623,7 +666,10 @@ pub fn decode_pcm_bytes_to_f32(
     let channels = channels as usize;
     let sample_bytes = format.bytes_per_sample();
     let block_align = block_align as usize;
-    if block_align < channels * sample_bytes {
+    // RC10: block_align harus persis channels*sample_bytes;
+    // padding tak dikenal berarti layout frame tidak dapat
+    // dipercaya (offset channel berikutnya bisa bergeser).
+    if block_align != channels * sample_bytes {
         return None;
     }
     let frames = bytes.len() / block_align;
@@ -692,12 +738,18 @@ pub fn downmix_frame_to_stereo(frame: &[f32]) -> (f32, f32) {
         2 => (get(0), get(1)),
         _ => {
             const SIDE: f32 = std::f32::consts::FRAC_1_SQRT_2;
-            let center = get(2);
-            // 3.0/4.0 (FL FR FC [LFE]) tidak punya surround.
-            let (back_left, back_right, side_left, side_right) = if frame.len() >= 6 {
-                (get(4), get(5), get(6), get(7))
-            } else {
-                (0.0, 0.0, 0.0, 0.0)
+            // RC10 mapping eksplisit per jumlah kanal WASAPI:
+            // 3 = 2.1 (FL FR LFE, LFE dibuang), 4 = quad
+            // (FL FR BL BR), 5 = 5.0 (FL FR FC BL BR),
+            // 6 = 5.1 (FL FR FC LFE BL BR), 7 = 6.1,
+            // 8 = 7.1 (FL FR FC LFE BL BR SL SR).
+            let (center, back_left, back_right, side_left, side_right) = match frame.len() {
+                3 => (0.0, 0.0, 0.0, 0.0, 0.0),
+                4 => (0.0, get(2), get(3), 0.0, 0.0),
+                5 => (get(2), get(3), get(4), 0.0, 0.0),
+                6 => (get(2), get(4), get(5), 0.0, 0.0),
+                7 => (get(2), get(4), get(5), get(6), get(6)),
+                _ => (get(2), get(4), get(5), get(6), get(7)),
             };
             let left = get(0) + SIDE * (center + back_left + side_left);
             let right = get(1) + SIDE * (center + back_right + side_right);
@@ -705,8 +757,15 @@ pub fn downmix_frame_to_stereo(frame: &[f32]) -> (f32, f32) {
             // kanal aktif agar 7.1 penuh tidak 3x lebih keras
             // dari stereo, tetapi center-saja tetap terdengar
             // jelas (~0,41 per telinga dari sinyal 1,0).
-            let active = 1.0
-                + 0.5 * SIDE * (1.0 + f32::from(frame.len() >= 6) + f32::from(frame.len() >= 8));
+            // RC10: normalisasi mengikuti kanal yang benar-benar
+            // dilipat (2.1 tanpa center tidak boleh dilemahkan).
+            let folded = match frame.len() {
+                3 => 0.0,
+                4 | 5 => 1.0,
+                6 | 7 => 2.0,
+                _ => 3.0,
+            };
+            let active = 1.0 + 0.5 * SIDE * folded;
             (soft_limit(left / active), soft_limit(right / active))
         }
     }
@@ -737,7 +796,9 @@ impl MicAgc {
     /// Target envelope peak bicara (~-7 dBFS).
     pub const TARGET_PEAK: f32 = 0.45;
     /// Di bawah ini dianggap sunyi/desir: jangan boost.
-    pub const NOISE_GATE: f32 = 0.004;
+    /// RC10: -40 dBFS (naik dari -48 dBFS) agar desis kipas
+    /// laptop tidak diangkat AGC selama jeda bicara.
+    pub const NOISE_GATE: f32 = 0.01;
     /// Batas total gain mic (slider x AGC).
     pub const MAX_TOTAL_GAIN: f32 = 3.0;
 
@@ -779,7 +840,8 @@ impl MicAgc {
         self.gain = self.gain.clamp(1.0, max_agc);
         if (self.gain - 1.0).abs() > f32::EPSILON {
             for sample in samples.iter_mut() {
-                *sample = clamp_sample(*sample * self.gain);
+                // RC10: soft limiter, bukan hard-clip.
+                *sample = soft_limit(*sample * self.gain);
             }
         }
         self.gain
@@ -808,6 +870,14 @@ pub struct StereoTimeStretch {
     output: std::collections::VecDeque<f32>,
     overlap: Vec<f32>,
     emitted_frames: u64,
+    /// RC10: frame keluaran awal yang dibuang untuk kompensasi
+    /// lookahead OLA (energi jendela pertama berpusat ~1920
+    /// frame sumber sesudah onset; dalam frame keluaran itu
+    /// 1920/speed = 80 ms @0,5x, 26,7 ms @1,5x, 20 ms @2x).
+    lag_skip_remaining: u64,
+    /// Kontinuasi alami segmen analisis terakhir (256 frame
+    /// stereo) sebagai target pencarian WSOLA berikutnya.
+    wsola_target: Vec<f32>,
 }
 
 impl StereoTimeStretch {
@@ -815,12 +885,18 @@ impl StereoTimeStretch {
     pub const HOP: usize = 512;
 
     pub fn new(speed: f64) -> Self {
+        let speed = if speed.is_finite() && speed > 0.0 {
+            speed.clamp(0.25, 4.0)
+        } else {
+            1.0
+        };
+        let lag = if (speed - 1.0).abs() < f64::EPSILON {
+            0
+        } else {
+            (1920.0 / speed).round() as u64
+        };
         Self {
-            speed: if speed.is_finite() && speed > 0.0 {
-                speed.clamp(0.25, 4.0)
-            } else {
-                1.0
-            },
+            speed,
             input: std::collections::VecDeque::new(),
             input_start: 0,
             analysis_pos: 0.0,
@@ -828,7 +904,33 @@ impl StereoTimeStretch {
             output: std::collections::VecDeque::new(),
             overlap: vec![0.0; Self::WINDOW * 2],
             emitted_frames: 0,
+            lag_skip_remaining: lag,
+            wsola_target: Vec::new(),
         }
+    }
+
+    /// Frame keluaran kompensasi lookahead untuk kecepatan ini.
+    pub fn lag_frames(&self) -> u64 {
+        if (self.speed - 1.0).abs() < f64::EPSILON {
+            0
+        } else {
+            (1920.0 / self.speed).round() as u64
+        }
+    }
+
+    /// RC10: reset penuh per segmen split (flush state lama
+    /// tidak boleh bocor ke segmen berikutnya) + arm kompensasi
+    /// lag untuk segmen baru.
+    pub fn reset(&mut self) {
+        self.input.clear();
+        self.input_start = 0;
+        self.analysis_pos = 0.0;
+        self.received_frames = 0;
+        self.output.clear();
+        self.overlap.iter_mut().for_each(|value| *value = 0.0);
+        self.emitted_frames = 0;
+        self.lag_skip_remaining = self.lag_frames();
+        self.wsola_target.clear();
     }
 
     pub fn speed(&self) -> f64 {
@@ -856,7 +958,8 @@ impl StereoTimeStretch {
             self.render(true);
             // Sisa overlap sesudah hop terakhir tetap bagian
             // dari ekor suara; keluarkan sampai target durasi.
-            let target = (self.received_frames as f64 / self.speed).round() as u64;
+            let target =
+                (self.received_frames as f64 / self.speed).round() as u64 + self.lag_frames();
             while self.emitted_frames < target {
                 let take = ((target - self.emitted_frames) as usize).min(Self::HOP);
                 for frame in 0..take {
@@ -872,6 +975,13 @@ impl StereoTimeStretch {
     }
 
     pub fn take_output(&mut self) -> Vec<f32> {
+        // RC10 kompensasi lag: buang frame keluaran paling awal
+        // sejumlah lag_frames() agar onset audio sejajar video.
+        if self.lag_skip_remaining > 0 {
+            let skip = (self.lag_skip_remaining as usize).min(self.output.len() / 2);
+            self.output.drain(..skip * 2);
+            self.lag_skip_remaining -= skip as u64;
+        }
         self.output.drain(..).collect()
     }
 
@@ -879,16 +989,65 @@ impl StereoTimeStretch {
         self.output.len() / 2
     }
 
+    fn wsola_search(&self, nominal: i64, available_end: u64) -> u64 {
+        const SEARCH: i64 = 128;
+        const COMPARE: usize = 512;
+        let low = (nominal - SEARCH).max(self.input_start as i64);
+        let high =
+            (nominal + SEARCH).min((available_end as i64 - Self::WINDOW as i64).max(nominal));
+        if high <= low {
+            return nominal.max(0) as u64;
+        }
+        // Target: kontinuasi alami segmen analisis sebelumnya
+        // (input[start_prev + HOP .. +COMPARE]) — kandidat yang
+        // paling mirip dengannya selaras fase dengan gelombang
+        // asli, sehingga overlap-add tidak saling membatalkan.
+        let mut best = nominal;
+        let mut best_score = f32::MIN;
+        let mut candidate = low;
+        while candidate <= high {
+            let base = (candidate as u64 - self.input_start) as usize * 2;
+            let mut score = 0.0f32;
+            let mut energy = 0.0f32;
+            for frame in 0..COMPARE {
+                let target_l = self.wsola_target.get(frame * 2).copied().unwrap_or(0.0);
+                let target_r = self.wsola_target.get(frame * 2 + 1).copied().unwrap_or(0.0);
+                let cand_l = self.input.get(base + frame * 2).copied().unwrap_or(0.0);
+                let cand_r = self.input.get(base + frame * 2 + 1).copied().unwrap_or(0.0);
+                score += target_l * cand_l + target_r * cand_r;
+                energy += cand_l * cand_l + cand_r * cand_r;
+            }
+            let normalized = score / (energy.sqrt() + 1e-9);
+            if normalized > best_score {
+                best_score = normalized;
+                best = candidate;
+            }
+            candidate += 1;
+        }
+        best.max(0) as u64
+    }
+
     fn render(&mut self, flush: bool) {
         loop {
-            let start = self.analysis_pos.floor() as u64;
+            let nominal = self.analysis_pos.floor() as i64;
             let available_end = self.input_start + (self.input.len() / 2) as u64;
-            if start + Self::WINDOW as u64 > available_end && !flush {
+            if nominal < 0 || (nominal as u64 + Self::WINDOW as u64 > available_end && !flush) {
                 break;
             }
-            if start >= self.received_frames {
+            if nominal as u64 >= self.received_frames {
                 break;
             }
+            // RC10 WSOLA sungguhan: cari offset analisis di
+            // sekitar nominal yang paling selaras fase dengan
+            // ekor overlap yang sudah tersintesis. OLA polos
+            // membatalkan fase (RMS sinus 440 Hz @0,5x jatuh ke
+            // 0,23x); pencarian korelasi silang ±384 frame
+            // dengan panjang banding 256 frame menjaga RMS ~1,0.
+            let start = if self.wsola_target.is_empty() || flush {
+                nominal as u64
+            } else {
+                self.wsola_search(nominal, available_end)
+            };
             // Tambahkan jendela Hann ke akumulator overlap.
             for frame in 0..Self::WINDOW {
                 let source = start + frame as u64;
@@ -900,11 +1059,26 @@ impl StereoTimeStretch {
                 };
                 let phase = frame as f32 / Self::WINDOW as f32;
                 let window = 0.5 - 0.5 * (2.0 * std::f32::consts::PI * phase).cos();
-                // Hann hop W/4: jumlah jendela = 1,5; bagi agar
-                // amplitudo asli dipertahankan.
-                let scale = window / 1.5;
+                // RC10 fix +2,5 dB: empat jendela Hann periodik
+                // pada hop W/4 berjumlah 2,0 (bukan 1,5), jadi
+                // pembagi wajib 2,0 agar RMS asli dipertahankan
+                // dan puncak tidak terpotong clamp_sample.
+                let scale = window / 2.0;
                 self.overlap[frame * 2] += left * scale;
                 self.overlap[frame * 2 + 1] += right * scale;
+            }
+            // Simpan kontinuasi alami untuk pencarian berikutnya.
+            self.wsola_target.clear();
+            for frame in 0..512usize {
+                let source = start + Self::HOP as u64 + frame as u64;
+                let (left, right) = if source >= self.input_start && source < available_end {
+                    let index = (source - self.input_start) as usize * 2;
+                    (self.input[index], self.input[index + 1])
+                } else {
+                    (0.0, 0.0)
+                };
+                self.wsola_target.push(left);
+                self.wsola_target.push(right);
             }
             for frame in 0..Self::HOP {
                 self.output.push_back(clamp_sample(self.overlap[frame * 2]));
@@ -914,7 +1088,7 @@ impl StereoTimeStretch {
             self.overlap.drain(..Self::HOP * 2);
             self.overlap.resize(Self::WINDOW * 2, 0.0);
             self.emitted_frames += Self::HOP as u64;
-            self.analysis_pos += Self::HOP as f64 * self.speed;
+            self.analysis_pos = start as f64 + Self::HOP as f64 * self.speed;
             // Buang input yang sudah dilewati posisi analisis.
             let keep_from = (self.analysis_pos.floor() as u64).min(available_end);
             if keep_from > self.input_start {
@@ -1347,5 +1521,153 @@ mod tests {
         stretch.push(&[0.1, -0.1, 0.2, -0.2]);
         stretch.finish();
         assert_eq!(stretch.take_output(), vec![0.1, -0.1, 0.2, -0.2]);
+    }
+}
+
+#[cfg(test)]
+mod rc10_tests {
+    use super::*;
+
+    fn sine_stereo(frames: usize, freq: f32, amplitude: f32) -> Vec<f32> {
+        let mut out = Vec::with_capacity(frames * 2);
+        for frame in 0..frames {
+            let value =
+                amplitude * (2.0 * std::f32::consts::PI * freq * frame as f32 / 48_000.0).sin();
+            out.push(value);
+            out.push(value);
+        }
+        out
+    }
+
+    fn rms(samples: &[f32]) -> f32 {
+        if samples.is_empty() {
+            return 0.0;
+        }
+        (samples.iter().map(|s| s * s).sum::<f32>() / samples.len() as f32).sqrt()
+    }
+
+    #[test]
+    fn wsola_rms_tidak_naik_2_5db_di_semua_kecepatan() {
+        // RC10 H-3: pembagi 1,5 membuat RMS 1,333x (+2,5 dB).
+        for speed in [0.5, 1.5, 2.0] {
+            let input = sine_stereo(48_000, 440.0, 0.5);
+            let mut stretch = StereoTimeStretch::new(speed);
+            stretch.push(&input);
+            stretch.finish();
+            let output = stretch.take_output();
+            let expected_frames = (48_000.0 / speed) as usize;
+            assert!(
+                (output.len() / 2).abs_diff(expected_frames) < 2_048,
+                "speed {speed}: {} frame, perlu ~{expected_frames}",
+                output.len() / 2
+            );
+            // RMS bagian tengah (hindari ramp tepi jendela).
+            let mid = &output[output.len() / 4..output.len() * 3 / 4];
+            let ratio = rms(mid) / rms(&input);
+            assert!(
+                (0.85..=1.15).contains(&ratio),
+                "speed {speed}: rasio RMS {ratio}, harus ~1,0 bukan 1,333"
+            );
+            assert!(output.iter().all(|s| s.abs() <= 1.0));
+        }
+    }
+
+    #[test]
+    fn wsola_lag_kompensasi_sesuai_spesifikasi() {
+        assert_eq!(StereoTimeStretch::new(0.5).lag_frames(), 3_840); // 80 ms
+        assert_eq!(StereoTimeStretch::new(1.5).lag_frames(), 1_280); // 26,7 ms
+        assert_eq!(StereoTimeStretch::new(2.0).lag_frames(), 960); // 20 ms
+        assert_eq!(StereoTimeStretch::new(1.0).lag_frames(), 0);
+    }
+
+    #[test]
+    fn wsola_reset_per_segmen_tidak_bocor() {
+        let mut stretch = StereoTimeStretch::new(2.0);
+        stretch.push(&sine_stereo(48_000, 440.0, 0.9));
+        stretch.finish();
+        let _ = stretch.take_output();
+        stretch.reset();
+        stretch.push(&vec![0.0f32; 48_000 * 2]);
+        stretch.finish();
+        let output = stretch.take_output();
+        assert!(
+            rms(&output) < 0.001,
+            "sisa segmen lama bocor: {}",
+            rms(&output)
+        );
+    }
+
+    #[test]
+    fn noise_gate_minus_40dbfs_dan_agc_soft_limit() {
+        assert_eq!(MicAgc::NOISE_GATE, 0.01);
+        // Desis 0,006 (-44 dBFS) tidak diangkat.
+        let mut agc = MicAgc::new();
+        let mut hiss = vec![0.006f32; 960];
+        for _ in 0..50 {
+            agc.process(&mut hiss, 1.0);
+        }
+        assert!(agc.current_gain() < 1.05, "gain {}", agc.current_gain());
+        // Sinyal keras tidak hard-clip rata di 1,0.
+        let mut agc = MicAgc::new();
+        let mut loud = sine_stereo(960, 440.0, 0.95);
+        for _ in 0..20 {
+            loud = sine_stereo(960, 440.0, 0.95);
+            agc.process(&mut loud, 3.0);
+        }
+        assert!(loud.iter().all(|s| s.abs() < 1.0));
+    }
+
+    #[test]
+    fn downmix_2_1_dan_quad_benar() {
+        // 2.1: FL FR LFE -> LFE dibuang.
+        assert_eq!(downmix_frame_to_stereo(&[0.5, -0.5, 1.0]), (0.5, -0.5));
+        // Quad: FL FR BL BR -> belakang dilipat -3 dB.
+        let (left, right) = downmix_frame_to_stereo(&[0.0, 0.0, 1.0, 0.0]);
+        assert!(left > 0.3 && right.abs() < 0.001, "{left} {right}");
+        let (left, right) = downmix_frame_to_stereo(&[0.0, 0.0, 0.0, 1.0]);
+        assert!(right > 0.3 && left.abs() < 0.001, "{left} {right}");
+        // 5.0 center ke dua telinga.
+        let (left, right) = downmix_frame_to_stereo(&[0.0, 0.0, 1.0, 0.0, 0.0]);
+        assert!(left > 0.3 && right > 0.3);
+    }
+
+    #[test]
+    fn block_align_padding_ditolak() {
+        // block_align 6 untuk stereo PCM16 (perlu 4): layout
+        // tak dikenal -> None, bukan decode bergeser.
+        assert!(decode_pcm_bytes_to_f32(&[0; 12], PcmSampleFormat::Pcm16, 2, 6).is_none());
+        assert!(decode_pcm_bytes_to_f32(&[0; 12], PcmSampleFormat::Pcm16, 2, 4).is_some());
+    }
+
+    #[test]
+    fn resampler_flush_menguras_ekor_dan_reset() {
+        let format = AudioFormat {
+            sample_rate: 44_100,
+            channels: 2,
+        };
+        let mut resampler = StatefulResampler::new(format);
+        let mut input = Vec::new();
+        for frame in 0..4_410 {
+            let value = (2.0 * std::f32::consts::PI * 440.0 * frame as f32 / 44_100.0).sin() * 0.5;
+            input.push(value);
+            input.push(value);
+        }
+        let main = resampler.process(&input);
+        let tail = resampler.flush();
+        let total_frames = (main.len() + tail.len()) / 2;
+        assert!(
+            (4_750..=4_850).contains(&total_frames),
+            "total {total_frames} frame, perlu ~4800"
+        );
+        // Sesudah flush state bersih: flush kedua kosong.
+        assert!(resampler.flush().is_empty());
+    }
+
+    #[test]
+    fn soft_limit_batas_dan_nan_inf() {
+        assert_eq!(soft_limit(f32::NAN), 0.0);
+        assert_eq!(soft_limit(f32::INFINITY), 0.0);
+        assert!(soft_limit(9.0) < 1.0 && soft_limit(9.0) > 0.99);
+        assert!(soft_limit(-9.0) > -1.0);
     }
 }

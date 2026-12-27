@@ -12,7 +12,14 @@ pub struct ImageBuffer {
 }
 
 impl ImageBuffer {
+    /// RC10: batas aman dimensi (100 Mpx) agar berkas jahat tidak
+    /// mengalokasikan memori tak terbatas.
+    pub const MAX_PIXELS: u64 = 100_000_000;
+
     pub fn new(width: u32, height: u32, rgba: Vec<u8>) -> Result<Self, ImageError> {
+        if width as u64 * height as u64 > Self::MAX_PIXELS {
+            return Err(ImageError::TooLarge { width, height });
+        }
         let expected = width as usize * height as usize * 4;
         if rgba.len() != expected {
             return Err(ImageError::InvalidBuffer {
@@ -88,10 +95,15 @@ impl ImageBuffer {
         Ok(())
     }
 
+    /// RGB untuk JPEG: alpha dikomposit di atas putih (JPEG tidak
+    /// punya transparansi; tanpa ini piksel transparan jadi hitam).
     fn to_rgb(&self) -> Vec<u8> {
         let mut rgb = Vec::with_capacity(self.width as usize * self.height as usize * 3);
         for pixel in self.rgba.as_chunks::<4>().0 {
-            rgb.extend_from_slice(&pixel[..3]);
+            let a = pixel[3] as u32;
+            for channel in &pixel[..3] {
+                rgb.push(((*channel as u32 * a + 255 * (255 - a)) / 255) as u8);
+            }
         }
         rgb
     }
@@ -108,6 +120,12 @@ pub enum ImageError {
     /// menulis (`Io`) agar pesannya tidak tertukar.
     Read(std::io::Error),
     Encode(image::ImageError),
+    /// RC10: galat decode terpisah dari encode.
+    Decode(image::ImageError),
+    TooLarge {
+        width: u32,
+        height: u32,
+    },
 }
 
 impl std::fmt::Display for ImageError {
@@ -122,6 +140,30 @@ impl std::fmt::Display for ImageError {
             Self::Io(error) => write!(f, "File gambar tidak dapat ditulis: {error}"),
             Self::Read(error) => write!(f, "File gambar tidak dapat dibaca: {error}"),
             Self::Encode(error) => write!(f, "Gambar tidak dapat di-encode: {error}"),
+            Self::Decode(error) => write!(f, "Gambar tidak dapat di-decode: {error}"),
+            Self::TooLarge { width, height } => {
+                write!(f, "Gambar terlalu besar: {width}×{height} (maks 100 Mpx)")
+            }
+        }
+    }
+}
+
+impl ImageError {
+    pub fn display_lang(&self, language: &str) -> String {
+        if language != "en" {
+            return self.to_string();
+        }
+        match self {
+            Self::InvalidBuffer { expected, actual } => {
+                format!("Invalid image buffer: needs {expected} bytes, got {actual}")
+            }
+            Self::Io(error) => format!("Image file could not be written: {error}"),
+            Self::Read(error) => format!("Image file could not be read: {error}"),
+            Self::Encode(error) => format!("Image could not be encoded: {error}"),
+            Self::Decode(error) => format!("Image could not be decoded: {error}"),
+            Self::TooLarge { width, height } => {
+                format!("Image too large: {width}×{height} (max 100 Mpx)")
+            }
         }
     }
 }
@@ -312,5 +354,31 @@ mod tests {
         let small = ImageBuffer::new(320, 240, vec![1u8; 320 * 240 * 4]).unwrap();
         let same = small.downscale_max_width(480);
         assert_eq!((same.width, same.height), (320, 240));
+    }
+}
+
+#[cfg(test)]
+mod rc10_tests {
+    use super::*;
+    #[test]
+    fn rejects_over_100_megapixels() {
+        assert!(matches!(
+            ImageBuffer::new(20000, 6000, Vec::new()),
+            Err(ImageError::TooLarge { .. })
+        ));
+    }
+    #[test]
+    fn jpeg_rgb_composites_alpha_over_white() {
+        let img = ImageBuffer::new(2, 1, vec![0, 0, 0, 0, 255, 0, 0, 128]).unwrap();
+        assert_eq!(img.to_rgb(), vec![255, 255, 255, 255, 127, 127]);
+    }
+    #[test]
+    fn error_display_english() {
+        let e = ImageError::TooLarge {
+            width: 20000,
+            height: 6000,
+        };
+        assert!(e.display_lang("en").contains("too large"));
+        assert!(e.display_lang("id").contains("terlalu besar"));
     }
 }

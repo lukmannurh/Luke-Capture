@@ -226,6 +226,97 @@ impl Padding {
 
 pub type ObjectId = u64;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FontFamily {
+    #[default]
+    Sans,
+    Serif,
+    Mono,
+}
+
+impl FontFamily {
+    pub const ALL: [Self; 3] = [Self::Sans, Self::Serif, Self::Mono];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Sans => "Segoe UI",
+            Self::Serif => "Georgia",
+            Self::Mono => "Consolas",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TextAlign {
+    #[default]
+    Left,
+    Center,
+    Right,
+}
+
+/// Gaya teks lengkap RC10: font, bold/italic/underline,
+/// perataan, garis tepi, bayangan, radius+padding latar.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TextStyle {
+    pub family: FontFamily,
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub align: TextAlign,
+    pub stroke: Option<Color>,
+    pub shadow: bool,
+    pub bg_radius: f32,
+    pub bg_padding: f32,
+}
+
+impl Default for TextStyle {
+    fn default() -> Self {
+        Self {
+            family: FontFamily::Sans,
+            bold: false,
+            italic: false,
+            underline: false,
+            align: TextAlign::Left,
+            stroke: None,
+            shadow: false,
+            bg_radius: 6.0,
+            bg_padding: 8.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StampKind {
+    Check,
+    Cross,
+    Star,
+    Exclaim,
+    Callout,
+}
+
+impl StampKind {
+    pub const ALL: [Self; 5] = [
+        Self::Check,
+        Self::Cross,
+        Self::Star,
+        Self::Exclaim,
+        Self::Callout,
+    ];
+    pub fn label_lang(self, language: &str) -> &'static str {
+        match (self, language == "en") {
+            (Self::Check, false) => "Centang",
+            (Self::Check, true) => "Check",
+            (Self::Cross, false) => "Silang",
+            (Self::Cross, true) => "Cross",
+            (Self::Star, false) => "Bintang",
+            (Self::Star, true) => "Star",
+            (Self::Exclaim, false) => "Tanda Seru",
+            (Self::Exclaim, true) => "Exclamation",
+            (Self::Callout, false) => "Callout",
+            (Self::Callout, true) => "Callout",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Shape {
     Line {
@@ -255,6 +346,12 @@ pub enum Shape {
         text: String,
         font_size: f32,
         background: Option<Color>,
+        style: TextStyle,
+    },
+    Stamp {
+        center: Point,
+        radius: f32,
+        kind: StampKind,
     },
     NumberedStep {
         center: Point,
@@ -289,12 +386,58 @@ impl Shape {
                 let (w, h) = text_extent(text, *font_size);
                 RectF::new(position.x, position.y, w, h)
             }
-            Shape::NumberedStep { center, radius, .. } => RectF::new(
-                center.x - radius,
-                center.y - radius,
-                radius * 2.0,
-                radius * 2.0,
-            ),
+            Shape::NumberedStep { center, radius, .. } | Shape::Stamp { center, radius, .. } => {
+                RectF::new(
+                    center.x - radius,
+                    center.y - radius,
+                    radius * 2.0,
+                    radius * 2.0,
+                )
+            }
+        }
+    }
+
+    /// RC10: skala bentuk terhadap titik jangkar (handle resize).
+    /// Faktor dijepit agar tidak kolaps/negatif.
+    pub fn scale(&mut self, anchor: Point, fx: f32, fy: f32) {
+        let fx = fx.clamp(0.05, 20.0);
+        let fy = fy.clamp(0.05, 20.0);
+        fn map(p: &mut Point, anchor: Point, fx: f32, fy: f32) {
+            p.x = anchor.x + (p.x - anchor.x) * fx;
+            p.y = anchor.y + (p.y - anchor.y) * fy;
+        }
+        match self {
+            Shape::Line { from, to } | Shape::Arrow { from, to } => {
+                map(from, anchor, fx, fy);
+                map(to, anchor, fx, fy);
+            }
+            Shape::Rectangle { rect, .. }
+            | Shape::Ellipse { rect, .. }
+            | Shape::Blur { rect, .. }
+            | Shape::Pixelate { rect, .. } => {
+                let mut a = Point::new(rect.x, rect.y);
+                let mut b = Point::new(rect.right(), rect.bottom());
+                map(&mut a, anchor, fx, fy);
+                map(&mut b, anchor, fx, fy);
+                *rect = RectF::from_corners(a, b);
+            }
+            Shape::Pen { points } | Shape::Highlighter { points } => {
+                for point in points {
+                    map(point, anchor, fx, fy);
+                }
+            }
+            Shape::Text {
+                position,
+                font_size,
+                ..
+            } => {
+                map(position, anchor, fx, fy);
+                *font_size = (*font_size * fy).clamp(6.0, 400.0);
+            }
+            Shape::NumberedStep { center, radius, .. } | Shape::Stamp { center, radius, .. } => {
+                map(center, anchor, fx, fy);
+                *radius = (*radius * fx.max(fy)).clamp(4.0, 600.0);
+            }
         }
     }
 
@@ -320,7 +463,9 @@ impl Shape {
                 }
             }
             Shape::Text { position, .. } => shift(position, dx, dy),
-            Shape::NumberedStep { center, .. } => shift(center, dx, dy),
+            Shape::NumberedStep { center, .. } | Shape::Stamp { center, .. } => {
+                shift(center, dx, dy)
+            }
         }
     }
 }
@@ -360,6 +505,8 @@ pub struct EditorObject {
     pub shape: Shape,
     pub color: Color,
     pub thickness: f32,
+    /// Rotasi objek derajat searah jarum jam (RC10 handle putar).
+    pub rotation_deg: f32,
 }
 
 impl EditorObject {
@@ -409,8 +556,8 @@ pub struct EditorDocument {
     base_height: u32,
     state: DocumentState,
     selection: Option<ObjectId>,
-    undo_stack: Vec<DocumentState>,
-    redo_stack: Vec<DocumentState>,
+    undo_stack: Vec<(DocumentState, Option<ObjectId>)>,
+    redo_stack: Vec<(DocumentState, Option<ObjectId>)>,
     /// Monotonic mutation counter (K2). Every document mutation goes
     /// through `mark_dirty`, so the UI can tell "changed since save /
     /// since the size estimate was computed" without guessing.
@@ -509,7 +656,9 @@ impl EditorDocument {
     fn record_history(&mut self) {
         // Every history-recorded mutation is a document change (K2).
         self.mark_dirty();
-        self.undo_stack.push(self.state.clone());
+        // RC10 S247: seleksi ikut disimpan agar Undo
+        // memulihkan seleksi, bukan menghilangkannya.
+        self.undo_stack.push((self.state.clone(), self.selection));
         if self.undo_stack.len() > HISTORY_LIMIT {
             self.undo_stack.remove(0);
         }
@@ -517,22 +666,24 @@ impl EditorDocument {
     }
 
     pub fn undo(&mut self) -> bool {
-        let Some(previous) = self.undo_stack.pop() else {
+        let Some((previous, selection)) = self.undo_stack.pop() else {
             return false;
         };
         let current = std::mem::replace(&mut self.state, previous);
-        self.redo_stack.push(current);
+        self.redo_stack.push((current, self.selection));
+        self.selection = selection;
         self.prune_selection();
         self.mark_dirty();
         true
     }
 
     pub fn redo(&mut self) -> bool {
-        let Some(next) = self.redo_stack.pop() else {
+        let Some((next, selection)) = self.redo_stack.pop() else {
             return false;
         };
         let current = std::mem::replace(&mut self.state, next);
-        self.undo_stack.push(current);
+        self.undo_stack.push((current, self.selection));
+        self.selection = selection;
         self.prune_selection();
         self.mark_dirty();
         true
@@ -625,6 +776,7 @@ impl EditorDocument {
             shape,
             color,
             thickness: thickness.max(0.5),
+            rotation_deg: 0.0,
         });
         self.selection = Some(id);
         id
@@ -679,6 +831,84 @@ impl EditorDocument {
         self.state.objects.retain(|o| o.id != id);
         self.selection = None;
         true
+    }
+
+    /// Duplikasi objek terpilih (Ctrl+D), digeser 16 px.
+    pub fn duplicate_selected(&mut self) -> Option<ObjectId> {
+        let object = self.selected_object()?.clone();
+        self.record_history();
+        let id = self.state.next_id;
+        self.state.next_id += 1;
+        let mut copy = object;
+        copy.id = id;
+        copy.shape.translate(16.0, 16.0);
+        self.state.objects.push(copy);
+        self.selection = Some(id);
+        Some(id)
+    }
+
+    /// Urutan layer: naik (+1, ke depan) / turun (-1).
+    pub fn move_selected_layer(&mut self, delta: i32) -> bool {
+        let Some(id) = self.selection else {
+            return false;
+        };
+        let Some(index) = self.state.objects.iter().position(|o| o.id == id) else {
+            return false;
+        };
+        let target = index as i32 + delta;
+        if target < 0 || target >= self.state.objects.len() as i32 {
+            return false;
+        }
+        self.record_history();
+        self.state.objects.swap(index, target as usize);
+        true
+    }
+
+    /// Putar objek terpilih; Shift snap 15 derajat.
+    pub fn rotate_selected(&mut self, degrees: f32, snap_15: bool) -> bool {
+        let Some(id) = self.selection else {
+            return false;
+        };
+        self.record_history();
+        if let Some(object) = self.state.objects.iter_mut().find(|o| o.id == id) {
+            let mut value = (object.rotation_deg + degrees).rem_euclid(360.0);
+            if snap_15 {
+                value = (value / 15.0).round() * 15.0;
+            }
+            object.rotation_deg = value;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn set_selected_rotation_live(&mut self, degrees: f32, snap_15: bool) -> bool {
+        let Some(id) = self.selection else {
+            return false;
+        };
+        if let Some(object) = self.state.objects.iter_mut().find(|o| o.id == id) {
+            let mut value = degrees.rem_euclid(360.0);
+            if snap_15 {
+                value = (value / 15.0).round() * 15.0;
+            }
+            object.rotation_deg = value;
+            self.mark_dirty();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn add_stamp(&mut self, kind: StampKind, center: Point, color: Color) -> ObjectId {
+        self.add_object(
+            Shape::Stamp {
+                center,
+                radius: 28.0,
+                kind,
+            },
+            color,
+            5.0,
+        )
     }
 
     pub fn move_selected(&mut self, dx: f32, dy: f32) -> bool {
@@ -739,6 +969,22 @@ impl EditorDocument {
     }
 
     /// Moves the selected object without recording history (see above).
+    /// RC10: ganti bentuk objek terpilih (resize dari salinan awal
+    /// gestur) tanpa mencatat history.
+    pub fn set_selected_shape_live(&mut self, shape: Shape) -> bool {
+        let Some(id) = self.selection else {
+            return false;
+        };
+        match self.state.objects.iter_mut().find(|o| o.id == id) {
+            Some(object) => {
+                object.shape = shape;
+                self.mark_dirty();
+                true
+            }
+            None => false,
+        }
+    }
+
     pub fn translate_selected_live(&mut self, dx: f32, dy: f32) -> bool {
         let Some(id) = self.selection else {
             return false;
@@ -778,6 +1024,23 @@ impl EditorDocument {
                 *current = text.to_string();
                 *current_bg = background;
                 *current_size = font_size.max(8.0);
+                self.mark_dirty();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub fn set_selected_text_style_live(&mut self, style: TextStyle) -> bool {
+        let Some(id) = self.selection else {
+            return false;
+        };
+        match self.state.objects.iter_mut().find(|o| o.id == id) {
+            Some(EditorObject {
+                shape: Shape::Text { style: current, .. },
+                ..
+            }) => {
+                *current = style;
                 self.mark_dirty();
                 true
             }
@@ -955,7 +1218,7 @@ impl EditorDocument {
         }
 
         for object in &self.state.objects {
-            draw_object(&mut canvas, object);
+            draw_object_rotated(&mut canvas, object);
         }
 
         // Resize scale (nearest neighbour keeps screenshot text crisp).
@@ -1203,6 +1466,160 @@ impl Canvas {
     }
 }
 
+fn draw_styled_text(
+    canvas: &mut Canvas,
+    position: Point,
+    text: &str,
+    font_size: f32,
+    color: Color,
+    style: TextStyle,
+) {
+    let (width, _height) = text_extent(text, font_size);
+    let line_height = 7.0 * (font_size / 7.0).max(1.0);
+    for (index, line) in text.lines().enumerate() {
+        let (line_width, _) = text_extent(line, font_size);
+        let x = match style.align {
+            TextAlign::Left => position.x,
+            TextAlign::Center => position.x + (width - line_width) / 2.0,
+            TextAlign::Right => position.x + (width - line_width),
+        };
+        let y = position.y + index as f32 * line_height;
+        let shear = if style.italic { font_size * 0.12 } else { 0.0 };
+        let origin = Point::new(x + shear, y);
+        if style.shadow {
+            draw_block_text(
+                canvas,
+                Point::new(origin.x + 2.0, origin.y + 2.0),
+                line,
+                font_size,
+                Color::rgba(0, 0, 0, 160),
+            );
+        }
+        if let Some(stroke) = style.stroke {
+            for (dx, dy) in [(-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0)] {
+                draw_block_text(
+                    canvas,
+                    Point::new(origin.x + dx, origin.y + dy),
+                    line,
+                    font_size,
+                    stroke,
+                );
+            }
+        }
+        draw_block_text(canvas, origin, line, font_size, color);
+        if style.bold {
+            draw_block_text(
+                canvas,
+                Point::new(origin.x + 1.0, origin.y),
+                line,
+                font_size,
+                color,
+            );
+        }
+        if style.underline {
+            canvas.draw_line(
+                Point::new(x, y + line_height + 1.0),
+                Point::new(x + line_width, y + line_height + 1.0),
+                (font_size / 14.0).max(1.0),
+                color,
+            );
+        }
+    }
+}
+
+fn draw_stamp(
+    canvas: &mut Canvas,
+    center: Point,
+    radius: f32,
+    kind: StampKind,
+    color: Color,
+    thickness: f32,
+) {
+    let r = radius.max(6.0);
+    let p = |dx: f32, dy: f32| Point::new(center.x + dx * r, center.y + dy * r);
+    match kind {
+        StampKind::Check => {
+            canvas.draw_polyline(
+                &[p(-0.7, 0.0), p(-0.2, 0.55), p(0.75, -0.6)],
+                thickness,
+                color,
+            );
+        }
+        StampKind::Cross => {
+            canvas.draw_line(p(-0.6, -0.6), p(0.6, 0.6), thickness, color);
+            canvas.draw_line(p(0.6, -0.6), p(-0.6, 0.6), thickness, color);
+        }
+        StampKind::Star => {
+            let mut points = Vec::new();
+            for i in 0..=10 {
+                let angle = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::PI / 5.0;
+                let dist = if i % 2 == 0 { 1.0 } else { 0.45 };
+                points.push(p(dist * angle.cos(), dist * angle.sin()));
+            }
+            canvas.draw_polyline(&points, thickness, color);
+        }
+        StampKind::Exclaim => {
+            canvas.draw_line(p(0.0, -0.75), p(0.0, 0.25), thickness * 1.4, color);
+            canvas.stamp(p(0.0, 0.65), thickness * 0.9, color);
+        }
+        StampKind::Callout => {
+            let rect = RectF::new(center.x - r, center.y - r * 0.7, r * 2.0, r * 1.1);
+            let corners = [
+                Point::new(rect.x, rect.y),
+                Point::new(rect.right(), rect.y),
+                Point::new(rect.right(), rect.bottom()),
+                Point::new(center.x + r * 0.2, rect.bottom()),
+                p(-0.1, 0.95),
+                Point::new(center.x - r * 0.35, rect.bottom()),
+                Point::new(rect.x, rect.bottom()),
+            ];
+            for i in 0..corners.len() {
+                canvas.draw_line(
+                    corners[i],
+                    corners[(i + 1) % corners.len()],
+                    thickness,
+                    color,
+                );
+            }
+        }
+    }
+}
+
+/// Gambar objek dengan rotasi: render ke overlay transparan lalu
+/// putar piksel di sekitar pusat bounds (nearest-neighbour).
+fn draw_object_rotated(canvas: &mut Canvas, object: &EditorObject) {
+    if object.rotation_deg.abs() < 0.01
+        || matches!(object.shape, Shape::Blur { .. } | Shape::Pixelate { .. })
+    {
+        draw_object(canvas, object);
+        return;
+    }
+    let mut overlay = Canvas::new(canvas.width, canvas.height);
+    draw_object(&mut overlay, object);
+    let bounds = object.bounds();
+    let center = bounds.center();
+    let angle = object.rotation_deg.to_radians();
+    let (sin, cos) = angle.sin_cos();
+    let reach = (bounds.width.hypot(bounds.height) / 2.0 + 4.0).ceil() as i32;
+    for y in (center.y as i32 - reach)..=(center.y as i32 + reach) {
+        for x in (center.x as i32 - reach)..=(center.x as i32 + reach) {
+            let dx = x as f32 - center.x;
+            let dy = y as f32 - center.y;
+            let source_x = center.x + dx * cos + dy * sin;
+            let source_y = center.y - dx * sin + dy * cos;
+            let sx = source_x.round() as i32;
+            let sy = source_y.round() as i32;
+            if sx < 0 || sy < 0 || sx >= overlay.width as i32 || sy >= overlay.height as i32 {
+                continue;
+            }
+            let pixel = overlay.pixel(sx as u32, sy as u32);
+            if pixel.a > 0 {
+                canvas.blend_pixel(x, y, pixel);
+            }
+        }
+    }
+}
+
 fn draw_object(canvas: &mut Canvas, object: &EditorObject) {
     let color = object.color;
     let thickness = object.thickness;
@@ -1280,22 +1697,45 @@ fn draw_object(canvas: &mut Canvas, object: &EditorObject) {
             text,
             font_size,
             background,
+            style,
         } => {
+            let (w, h) = text_extent(text, *font_size);
             if let Some(bg) = background {
-                let (w, h) = text_extent(text, *font_size);
-                let pad = (*font_size * 0.25).max(2.0);
-                canvas.fill_rect(
-                    RectF::new(
-                        position.x - pad,
-                        position.y - pad,
-                        w + pad * 2.0,
-                        h + pad * 2.0,
-                    ),
-                    *bg,
+                // Latar membulat: rect + potong sudut radius.
+                let pad = style.bg_padding.max(0.0);
+                let rect = RectF::new(
+                    position.x - pad,
+                    position.y - pad,
+                    w + pad * 2.0,
+                    h + pad * 2.0,
                 );
+                let radius = style.bg_radius.clamp(0.0, rect.height / 2.0);
+                let x0 = rect.x.floor() as i32;
+                let x1 = rect.right().ceil() as i32;
+                let y0 = rect.y.floor() as i32;
+                let y1 = rect.bottom().ceil() as i32;
+                for y in y0..y1 {
+                    for x in x0..x1 {
+                        let cx = (x as f32).clamp(rect.x + radius, rect.right() - radius);
+                        let cy = (y as f32).clamp(rect.y + radius, rect.bottom() - radius);
+                        let dx = x as f32 - cx;
+                        let dy = y as f32 - cy;
+                        if dx * dx + dy * dy <= radius * radius + 1.0 {
+                            canvas.blend_pixel(x, y, *bg);
+                        }
+                    }
+                }
             }
-            draw_block_text(canvas, *position, text, *font_size, color);
+            // Perataan multi-baris + gaya: bayangan, garis tepi,
+            // bold (geser 1px), italic (shear per baris di
+            // draw_block_text_styled), underline.
+            draw_styled_text(canvas, *position, text, *font_size, color, *style);
         }
+        Shape::Stamp {
+            center,
+            radius,
+            kind,
+        } => draw_stamp(canvas, *center, *radius, *kind, color, thickness),
         Shape::NumberedStep {
             center,
             radius,
@@ -2081,6 +2521,8 @@ pub struct ToolSettings {
     pub font_size: f32,
     pub text: String,
     pub text_background: bool,
+    pub text_style: TextStyle,
+    pub text_bg_color: Color,
     pub blur_radius: u32,
     pub pixelate_block: u32,
     pub number_radius: f32,
@@ -2094,7 +2536,11 @@ impl Default for ToolSettings {
             filled: false,
             font_size: 28.0,
             text: "Teks".to_string(),
-            text_background: true,
+            // RC10: latar teks default OFF (transparan), bukan
+            // kotak putih paksa.
+            text_background: false,
+            text_style: TextStyle::default(),
+            text_bg_color: Color::WHITE,
             blur_radius: 12,
             pixelate_block: 14,
             number_radius: 18.0,
@@ -2124,13 +2570,7 @@ impl ToolSettings {
         if !self.text_background {
             return None;
         }
-        let luminance =
-            0.299 * self.color.r as f32 + 0.587 * self.color.g as f32 + 0.114 * self.color.b as f32;
-        Some(if luminance > 170.0 {
-            Color::BLACK
-        } else {
-            Color::WHITE
-        })
+        Some(self.text_bg_color)
     }
 
     /// Shape a drag from `start` to `end` creates, if the tool drags.
@@ -2211,6 +2651,7 @@ impl ToolSettings {
                 text,
                 font_size: self.font_size,
                 background: self.text_background_color(),
+                style: self.text_style,
             },
             self.color,
             self.thickness,
@@ -2358,17 +2799,21 @@ impl EditorTopBarLayout {
         if available_width >= normal.required_content_width(true) {
             return normal;
         }
+        // RC10 S240: jendela 992 (layar 1024) isi tersedia
+        // 972 px; kebutuhan kompak lama 992 px sehingga Simpan
+        // terpotong ScrollArea. Spacing naik ke 6, tombol
+        // dirampingkan: total tersalin 970 <= 972.
         Self {
             compact: true,
-            spacing: 4.0,
-            menu_width: 112.0,
-            tool_width: 34.0,
-            crop_width: 34.0,
-            icon_width: 34.0,
-            copy_width: 76.0,
-            copy_copied_width: 108.0,
-            save_as_width: 124.0,
-            save_width: 92.0,
+            spacing: 6.0,
+            menu_width: 100.0,
+            tool_width: 32.0,
+            crop_width: 32.0,
+            icon_width: 32.0,
+            copy_width: 72.0,
+            copy_copied_width: 100.0,
+            save_as_width: 116.0,
+            save_width: 88.0,
         }
     }
 }
@@ -2844,6 +3289,7 @@ mod tests {
                 text: "OK 1".to_string(),
                 font_size: 14.0,
                 background: Some(Color::YELLOW),
+                style: TextStyle::default(),
             },
             Color::BLACK,
             1.0,
@@ -3355,5 +3801,203 @@ mod tests {
         // Layout normal memang tidak muat di 1024 (akar overlap
         // screenshot CI), jadi ambang kompak tidak boleh naik.
         assert!(at_1366.required_content_width(false) > 1004.0);
+    }
+}
+
+#[cfg(test)]
+mod rc10_tests {
+    use super::*;
+
+    #[test]
+    fn top_bar_muat_di_semua_lebar_wajib() {
+        for window in [760.0, 800.0, 992.0, 1024.0, 1180.0, 1366.0, 1920.0] {
+            let available = window - 20.0;
+            let layout = EditorTopBarLayout::for_available_width(available);
+            if window >= 992.0 {
+                assert!(
+                    layout.required_content_width(true) <= available,
+                    "jendela {window}: perlu {} > {available}",
+                    layout.required_content_width(true)
+                );
+                assert!(layout.required_content_width(false) <= available);
+            }
+        }
+        // S240 persis: 992 isi 972, Simpan utuh termasuk tersalin.
+        let layout = EditorTopBarLayout::for_available_width(972.0);
+        assert!(layout.compact);
+        assert!(layout.spacing >= 6.0);
+        assert!(layout.required_content_width(true) <= 972.0);
+    }
+
+    #[test]
+    fn latar_teks_default_off() {
+        let settings = ToolSettings::default();
+        assert!(!settings.text_background);
+        assert_eq!(settings.text_background_color(), None);
+    }
+
+    #[test]
+    fn duplikat_layer_rotasi_stempel_dan_undo_seleksi() {
+        let mut doc = EditorDocument::new(200, 200);
+        let first = doc.add_object(
+            Shape::Rectangle {
+                rect: RectF::new(10.0, 10.0, 40.0, 30.0),
+                filled: true,
+            },
+            Color::RED,
+            2.0,
+        );
+        let copy = doc.duplicate_selected().unwrap();
+        assert_ne!(first, copy);
+        assert_eq!(doc.objects().len(), 2);
+        assert!(doc.move_selected_layer(-1));
+        assert_eq!(doc.objects()[0].id, copy);
+        assert!(doc.rotate_selected(17.0, true));
+        assert_eq!(doc.selected_object().unwrap().rotation_deg, 15.0);
+        let stamp = doc.add_stamp(StampKind::Check, Point::new(100.0, 100.0), Color::BLACK);
+        assert_eq!(doc.selection(), Some(stamp));
+        // Undo menghapus stempel dan memulihkan seleksi copy.
+        assert!(doc.undo());
+        assert_eq!(doc.selection(), Some(copy));
+        assert!(doc.redo());
+        assert_eq!(doc.selection(), Some(stamp));
+    }
+
+    #[test]
+    fn rotasi_objek_ter_render() {
+        let base = ImageBuffer::new(100, 100, vec![255u8; 100 * 100 * 4]).unwrap();
+        let mut doc = EditorDocument::new(100, 100);
+        doc.add_object(
+            Shape::Line {
+                from: Point::new(20.0, 50.0),
+                to: Point::new(80.0, 50.0),
+            },
+            Color::BLACK,
+            3.0,
+        );
+        assert!(doc.rotate_selected(90.0, false));
+        let out = doc.render(&base).unwrap();
+        let dark = |x: u32, y: u32| out.rgba[((y * 100 + x) * 4) as usize] < 100;
+        // Garis horizontal diputar 90 derajat menjadi vertikal.
+        assert!(dark(50, 25), "ujung atas garis vertikal");
+        assert!(dark(50, 75), "ujung bawah garis vertikal");
+        assert!(!dark(25, 50), "bekas horizontal harus kosong");
+    }
+
+    #[test]
+    fn gaya_teks_bold_underline_shadow_ter_render() {
+        let base = ImageBuffer::new(160, 80, vec![255u8; 160 * 80 * 4]).unwrap();
+        let mut doc = EditorDocument::new(160, 80);
+        doc.add_object(
+            Shape::Text {
+                position: Point::new(10.0, 10.0),
+                text: "OK".to_string(),
+                font_size: 28.0,
+                background: None,
+                style: TextStyle {
+                    bold: true,
+                    underline: true,
+                    shadow: true,
+                    ..TextStyle::default()
+                },
+            },
+            Color::BLACK,
+            1.0,
+        );
+        let out = doc.render(&base).unwrap();
+        let dark = out
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|pixel| pixel[0] < 100)
+            .count();
+        assert!(dark > 50, "piksel gelap {dark}");
+    }
+}
+
+/// RC10 color picker: RGB -> HSV (h 0..360, s/v 0..1).
+pub fn rgb_to_hsv(r: u8, g: u8, b: u8) -> (f32, f32, f32) {
+    let (r, g, b) = (r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0);
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let d = max - min;
+    let h = if d == 0.0 {
+        0.0
+    } else if max == r {
+        60.0 * (((g - b) / d) % 6.0)
+    } else if max == g {
+        60.0 * ((b - r) / d + 2.0)
+    } else {
+        60.0 * ((r - g) / d + 4.0)
+    };
+    let h = if h < 0.0 { h + 360.0 } else { h };
+    let s = if max == 0.0 { 0.0 } else { d / max };
+    (h, s, max)
+}
+
+/// RC10 color picker: HSV -> RGB.
+pub fn hsv_to_rgb(h: f32, s: f32, v: f32) -> (u8, u8, u8) {
+    let h = h.rem_euclid(360.0);
+    let s = s.clamp(0.0, 1.0);
+    let v = v.clamp(0.0, 1.0);
+    let c = v * s;
+    let x = c * (1.0 - ((h / 60.0) % 2.0 - 1.0).abs());
+    let m = v - c;
+    let (r, g, b) = match (h / 60.0) as i32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    (
+        ((r + m) * 255.0).round() as u8,
+        ((g + m) * 255.0).round() as u8,
+        ((b + m) * 255.0).round() as u8,
+    )
+}
+
+/// RC10: parse "#RRGGBB" / "RRGGBB" / "#RGB".
+pub fn parse_hex_color(text: &str) -> Option<(u8, u8, u8)> {
+    let t = text.trim().trim_start_matches('#');
+    let expand = |s: &str| -> Option<String> {
+        match s.len() {
+            6 => Some(s.to_string()),
+            3 => Some(s.chars().flat_map(|c| [c, c]).collect()),
+            _ => None,
+        }
+    };
+    let t = expand(t)?;
+    let v = u32::from_str_radix(&t, 16).ok()?;
+    Some(((v >> 16) as u8, (v >> 8) as u8, v as u8))
+}
+
+#[cfg(test)]
+mod rc10_color_tests {
+    use super::*;
+    #[test]
+    fn hsv_roundtrip_primaries() {
+        for (r, g, b) in [
+            (255, 0, 0),
+            (0, 255, 0),
+            (0, 0, 255),
+            (20, 184, 166),
+            (128, 128, 128),
+        ] {
+            let (h, s, v) = rgb_to_hsv(r, g, b);
+            let (r2, g2, b2) = hsv_to_rgb(h, s, v);
+            assert!((r as i32 - r2 as i32).abs() <= 1, "{r} vs {r2}");
+            assert!((g as i32 - g2 as i32).abs() <= 1);
+            assert!((b as i32 - b2 as i32).abs() <= 1);
+        }
+    }
+    #[test]
+    fn hex_parse_forms() {
+        assert_eq!(parse_hex_color("#14B8A6"), Some((0x14, 0xB8, 0xA6)));
+        assert_eq!(parse_hex_color("fff"), Some((255, 255, 255)));
+        assert_eq!(parse_hex_color("#xyz"), None);
+        assert_eq!(parse_hex_color(""), None);
     }
 }

@@ -277,6 +277,7 @@ jobs:
           $left = @(Get-Process LukeCapture -ErrorAction SilentlyContinue)
           Write-Host "Shutdown close_to_tray=false: $($left.Count) proses tersisa setelah $([math]::Round($sw.Elapsed.TotalSeconds,2)) dtk"
           if ($left.Count -ne 0) { throw "Masih ada $($left.Count) proses LukeCapture setelah WM_CLOSE: $(Get-LukeProcesses)" }
+          if ($sw.Elapsed.TotalSeconds -gt 0.5) { throw "Shutdown close_to_tray=false $($sw.Elapsed.TotalSeconds) dtk > 0,5 dtk (RC10)" }
 
           # Skenario B: close_to_tray=true -> Hub keluar, hanya --tray tersisa.
           Write-CiConfig $true
@@ -299,6 +300,8 @@ jobs:
             $ws = [math]::Round($proc.WorkingSet64 / 1MB, 2)
             $priv = [math]::Round($proc.PrivateMemorySize64 / 1MB, 2)
             Write-Host "Tray RAM PID $($proc.Id): Working Set $ws MiB, Private Bytes $priv MiB"
+            if ($ws -gt 40) { throw "Tray Working Set $ws MiB > 40 MiB (RC10)" }
+            if ($priv -gt 15) { throw "Tray Private Bytes $priv MiB > 15 MiB (RC10)" }
           }
           Get-Process LukeCapture -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
           Start-Sleep -Seconds 1
@@ -312,7 +315,8 @@ jobs:
           # Kontrak CLI (src/encode): flag per skenario, path output eksplisit.
           $scenarios = @(
             @{ Flag = '--encode-test-video-only';  File = 'encode-video-only.mp4';  Audio = $false },
-            @{ Flag = '--encode-test-video-audio'; File = 'encode-video-audio.mp4'; Audio = $true }
+            @{ Flag = '--encode-test-video-audio'; File = 'encode-video-audio.mp4'; Audio = $true },
+            @{ Flag = '--encode-test-1366'; File = 'encode-1366x768.mp4'; Audio = $true; Width = 1366; Height = 768 }
           )
           foreach ($scenario in $scenarios) {
             # Path absolut + tangkap stdout/stderr: exe subsystem GUI tidak
@@ -329,7 +333,7 @@ jobs:
             }
             if (-not (Test-Path $scenario.File)) { throw "Encode output missing: $($scenario.File)" }
 
-            $probeJson = ffprobe -v error -show_entries stream=codec_type,codec_name,profile,pix_fmt,width,height,sample_rate,channels -show_entries format=duration,size -of json $scenario.File
+            $probeJson = ffprobe -v error -show_entries stream=codec_type,codec_name,profile,pix_fmt,width,height,sample_rate,channels,bit_rate,avg_frame_rate,nb_frames,duration -show_entries format=duration,size -of json $scenario.File
             if ($LASTEXITCODE -ne 0) { throw "ffprobe failed: $($scenario.File)" }
             $probe = $probeJson | ConvertFrom-Json
             Write-Host "ffprobe $($scenario.File): $probeJson"
@@ -340,7 +344,12 @@ jobs:
             if ($video[0].codec_name -ne 'h264') { throw "$($scenario.File): codec video $($video[0].codec_name) != h264" }
             if ($video[0].pix_fmt -notin @('yuv420p','yuvj420p','nv12')) { throw "$($scenario.File): pix_fmt $($video[0].pix_fmt) tidak diharapkan" }
             if (-not $video[0].profile) { throw "$($scenario.File): profile H.264 kosong" }
-            if ($video[0].width -ne 640 -or $video[0].height -ne 360) { throw "$($scenario.File): dimensi $($video[0].width)x$($video[0].height) != 640x360" }
+            $wantW = if ($scenario.Width) { $scenario.Width } else { 640 }
+            $wantH = if ($scenario.Height) { $scenario.Height } else { 360 }
+            if ($video[0].width -ne $wantW -or $video[0].height -ne $wantH) { throw "$($scenario.File): dimensi $($video[0].width)x$($video[0].height) != ${wantW}x${wantH}" }
+            if (-not $video[0].bit_rate -or [int64]$video[0].bit_rate -le 0) { throw "$($scenario.File): bit_rate kosong" }
+            if (-not $video[0].avg_frame_rate) { throw "$($scenario.File): avg_frame_rate kosong" }
+            if (-not $video[0].nb_frames -or [int]$video[0].nb_frames -lt 80) { throw "$($scenario.File): nb_frames $($video[0].nb_frames) < 80" }
             $duration = [double]$probe.format.duration
             if ($duration -lt 2.0 -or $duration -gt 4.5) { throw "$($scenario.File): durasi $duration detik di luar 2.0-4.5" }
             if ([int64]$probe.format.size -lt 10000) { throw "$($scenario.File): ukuran $($probe.format.size) byte terlalu kecil" }
@@ -350,6 +359,9 @@ jobs:
               if ($audio[0].codec_name -ne 'aac') { throw "$($scenario.File): codec audio $($audio[0].codec_name) != aac" }
               if ([int]$audio[0].sample_rate -ne 48000) { throw "$($scenario.File): sample_rate $($audio[0].sample_rate) != 48000" }
               if ([int]$audio[0].channels -ne 2) { throw "$($scenario.File): channels $($audio[0].channels) != 2" }
+              $avDiff = [math]::Abs([double]$video[0].duration - [double]$audio[0].duration)
+              Write-Host "$($scenario.File): selisih durasi audio-video $avDiff dtk"
+              if ($avDiff -ge 0.04) { throw "$($scenario.File): selisih audio-video $avDiff dtk >= 40 ms" }
             } else {
               if ($audio.Count -ne 0) { throw "$($scenario.File): video-only tetapi ada stream audio" }
             }
@@ -358,8 +370,28 @@ jobs:
             $decodeLog = ffmpeg -v error -i $scenario.File -f null - 2>&1
             if ($LASTEXITCODE -ne 0) { throw "ffmpeg decode failed $($scenario.File): $decodeLog" }
             if ($decodeLog) { throw "ffmpeg decode menulis error $($scenario.File): $decodeLog" }
-            Write-Host "Encode $($scenario.Flag) OK: h264 $($video[0].profile) $($video[0].pix_fmt) 640x360 ${duration}s, audio=$($scenario.Audio)"
+            Write-Host "Encode $($scenario.Flag) OK: h264 $($video[0].profile) $($video[0].pix_fmt) ${wantW}x${wantH} ${duration}s bit_rate=$($video[0].bit_rate) avg_frame_rate=$($video[0].avg_frame_rate) nb_frames=$($video[0].nb_frames), audio=$($scenario.Audio)"
           }
+
+      - name: Piksel 1366x768 tidak diagonal (RC10 stride)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # Pola encode-1366: kiri putih, kanan hitam, batas vertikal
+          # x=683. Diagonal stride menggeser batas per baris: rata-rata
+          # luma strip kiri-atas/kiri-bawah harus tetap terang dan
+          # kanan-atas/kanan-bawah tetap gelap.
+          function Mean-Luma([string]$Crop) {
+            $out = ffmpeg -v info -i encode-1366x768.mp4 -vf "select='eq(n\,30)',crop=$Crop,signalstats,metadata=print:key=lavfi.signalstats.YAVG" -frames:v 1 -f null - 2>&1 | Out-String
+            if ($out -match 'YAVG=([0-9.]+)') { return [double]$Matches[1] }
+            throw "signalstats gagal untuk crop $Crop : $out"
+          }
+          $lt = Mean-Luma '600:300:20:20'; $lb = Mean-Luma '600:300:20:448'
+          $rt = Mean-Luma '600:300:746:20'; $rb = Mean-Luma '600:300:746:448'
+          Write-Host "luma kiri-atas=$lt kiri-bawah=$lb kanan-atas=$rt kanan-bawah=$rb"
+          if ($lt -lt 200 -or $lb -lt 200) { throw "Sisi putih 1366 tidak terang (diagonal?): $lt/$lb" }
+          if ($rt -gt 60 -or $rb -gt 60) { throw "Sisi hitam 1366 tidak gelap (diagonal?): $rt/$rb" }
+          Write-Host 'OK: batas vertikal 1366x768 lurus, tidak diagonal'
 
       - name: Thumbnail Review tidak kosong + trim tanpa 0xC00D36B4 (RC8 1.1)
         shell: pwsh
@@ -376,6 +408,11 @@ jobs:
             if ($text -match '0xC00D36B4') { throw "thumbnail-test $mp4 masih 0xC00D36B4" }
             if ($p.ExitCode -ne 0) { throw "thumbnail-test $mp4 gagal $($p.ExitCode): $text" }
             if (-not (Test-Path $png) -or (Get-Item $png).Length -lt 1000) { throw "Thumbnail PNG kosong/kecil: $png" }
+            if ($text -match 'thumbnail ok (\d+)x(\d+) format=\S+ non_black=(\d+)') {
+              $pct = 100.0 * [int64]$Matches[3] / ([int64]$Matches[1] * [int64]$Matches[2])
+              Write-Host "thumbnail $mp4 non_black $([math]::Round($pct,1))%"
+              if ($pct -le 50) { throw "thumbnail $mp4 non_black $pct% <= 50%" }
+            } else { throw "thumbnail $mp4: baris non_black tidak terbaca: $text" }
             Write-Host "Thumbnail $png $((Get-Item $png).Length) byte OK"
             $p = Start-Process -FilePath dist/LukeCapture.exe -ArgumentList @('--trim-test', $mp4Path) -PassThru -WindowStyle Hidden -RedirectStandardOutput trim-out.txt -RedirectStandardError trim-err.txt
             if (-not $p.WaitForExit(60000)) { $p.Kill(); throw "trim-test $mp4 timeout" }
@@ -384,6 +421,21 @@ jobs:
             if ($text -match '0xC00D36B4') { throw "trim-test $mp4 masih 0xC00D36B4" }
             if ($p.ExitCode -ne 0) { throw "trim-test $mp4 gagal $($p.ExitCode): $text" }
           }
+
+      - name: Thumbnail klip diawali 0,5 detik hitam (RC10)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          ffmpeg -v error -y -f lavfi -i color=black:s=640x360:r=30:d=0.5 -i encode-video-audio.mp4 -filter_complex "[0:v][1:v]concat=n=2:v=1:a=0[v]" -map "[v]" -map 1:a -c:v libx264 -pix_fmt yuv420p -c:a copy black-head.mp4
+          if ($LASTEXITCODE -ne 0) { throw 'ffmpeg black-head gagal' }
+          $mp4Path = Join-Path (Get-Location) 'black-head.mp4'
+          $pngPath = Join-Path (Get-Location) 'black-head.thumbnail.png'
+          $p = Start-Process -FilePath dist/LukeCapture.exe -ArgumentList @('--thumbnail-test', $mp4Path, $pngPath) -PassThru -WindowStyle Hidden -RedirectStandardOutput thumb-out.txt -RedirectStandardError thumb-err.txt
+          if (-not $p.WaitForExit(60000)) { $p.Kill(); throw 'thumbnail black-head timeout' }
+          $text = ((Get-Content thumb-out.txt -Raw -ErrorAction SilentlyContinue) + (Get-Content thumb-err.txt -Raw -ErrorAction SilentlyContinue))
+          Write-Host "thumbnail black-head (exit $($p.ExitCode)): $text"
+          if ($p.ExitCode -ne 0) { throw "thumbnail black-head gagal: $text" }
+          if ($text -match 'non_black=(\d+)' -and [int64]$Matches[1] -le 0) { throw 'thumbnail black-head masih hitam total' }
 
       - name: Export native trim+crop+volume+speed tanpa FFmpeg (RC9)
         shell: pwsh
@@ -420,6 +472,28 @@ jobs:
           if ($decodeLog) { throw "ffmpeg decode export menulis error: $decodeLog" }
           Write-Host "Export native OK: h264 480x270 ${duration}s aac"
 
+      - name: Export native 1366x768 crop tanpa diagonal (RC10)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $outPath = Join-Path (Get-Location) 'export-native-1366.mp4'
+          $p = Start-Process -FilePath dist/LukeCapture.exe -ArgumentList @('--export-test-1366', $outPath) -PassThru -WindowStyle Hidden -RedirectStandardOutput export-out.txt -RedirectStandardError export-err.txt
+          if (-not $p.WaitForExit(180000)) { $p.Kill(); throw 'export-test-1366 timeout 180s' }
+          $text = ((Get-Content export-out.txt -Raw -ErrorAction SilentlyContinue) + (Get-Content export-err.txt -Raw -ErrorAction SilentlyContinue))
+          Write-Host "export-test-1366 (exit $($p.ExitCode)): $text"
+          if ($text -match '0xC00D36B4') { throw 'export 1366 masih 0xC00D36B4' }
+          if ($p.ExitCode -ne 0) { throw "export-test-1366 gagal: $text" }
+          $probeJson = ffprobe -v error -show_entries stream=codec_type,codec_name,width,height,bit_rate,avg_frame_rate,nb_frames,duration -show_entries format=duration,size -of json $outPath
+          Write-Host "ffprobe export-native-1366.mp4: $probeJson"
+          $probe = $probeJson | ConvertFrom-Json
+          $video = @($probe.streams | Where-Object codec_type -eq 'video')
+          if ($video[0].width -ne 1166 -or $video[0].height -ne 568) { throw "export 1366 dimensi $($video[0].width)x$($video[0].height) != 1166x568" }
+          $duration = [double]$probe.format.duration
+          if ($duration -lt 1.10 -or $duration -gt 1.16) { throw "export 1366 durasi $duration di luar 1,13 +/-2%" }
+          $decodeLog = ffmpeg -v error -i $outPath -f null - 2>&1
+          if ($LASTEXITCODE -ne 0 -or $decodeLog) { throw "ffmpeg decode export 1366 gagal: $decodeLog" }
+          Write-Host "Export native 1366 OK: 1166x568 ${duration}s"
+
       - name: Tidak ada .lcmeta.json di sebelah MP4 (RC9 S030/S032)
         shell: pwsh
         run: |
@@ -454,21 +528,24 @@ jobs:
           }
           if (-not (Test-Path $iscc)) { throw 'Inno Setup ISCC.exe not found' }
           New-Item -ItemType Directory -Force release-assets | Out-Null
-          & $iscc "/DAppVersion=$version" "/DAppVersionNumeric=$numeric" "/DSourceDir=$((Resolve-Path dist).Path)" "/DOutputDir=$((Resolve-Path release-assets).Path)" packaging\LukeCapture.iss | Out-Host
+          $isccOut = & $iscc "/DAppVersion=$version" "/DAppVersionNumeric=$numeric" "/DSourceDir=$((Resolve-Path dist).Path)" "/DOutputDir=$((Resolve-Path release-assets).Path)" packaging\LukeCapture.iss 2>&1 | Out-String
+          Write-Host $isccOut
           if ($LASTEXITCODE -ne 0) { throw 'Inno Setup build failed' }
+          if ($isccOut -match 'Warning:') { throw 'ISCC mengeluarkan Warning (RC10 wajib 0 warning)' }
+          Write-Host 'ISCC 0 warning OK'
           $setup = "release-assets/LukeCapture-v$version-windows-x64-setup.exe"
           if (-not (Test-Path $setup)) { throw "Setup tidak terbuat: $setup" }
 
-          # Instal rilis sebelumnya (RC7) dulu, lalu timpa RC ini tanpa
+          # Instal rilis sebelumnya (RC9) dulu, lalu timpa RC ini tanpa
           # uninstall: persis jalur upgrade pengguna + updater senyap.
           $installDir = Join-Path $env:LOCALAPPDATA 'Programs\LukeCapture-CI-Upgrade'
           if (Test-Path $installDir) { Remove-Item $installDir -Recurse -Force }
           New-Item -ItemType Directory -Force incoming | Out-Null
-          gh release download v2.0.0-rc7 --repo lukmannurh/Luke-Capture --pattern 'LukeCapture-v2.0.0-rc7-windows-x64-setup.exe' --dir incoming
-          if ($LASTEXITCODE -ne 0) { throw 'Installer RC7 tidak dapat diunduh untuk uji upgrade' }
-          $oldSetup = 'incoming/LukeCapture-v2.0.0-rc7-windows-x64-setup.exe'
+          gh release download v2.0.0-rc9 --repo lukmannurh/Luke-Capture --pattern 'LukeCapture-v2.0.0-rc9-windows-x64-setup.exe' --dir incoming
+          if ($LASTEXITCODE -ne 0) { throw 'Installer RC9 tidak dapat diunduh untuk uji upgrade' }
+          $oldSetup = 'incoming/LukeCapture-v2.0.0-rc9-windows-x64-setup.exe'
           $process = Start-Process $oldSetup -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',"/DIR=$installDir" -Wait -PassThru
-          if ($process.ExitCode -ne 0) { throw "Install RC7 gagal: $($process.ExitCode)" }
+          if ($process.ExitCode -ne 0) { throw "Install RC9 gagal: $($process.ExitCode)" }
 
           $configMarker = Join-Path $installDir 'config.toml'
           $resultMarker = Join-Path $installDir 'hasil-pengguna.txt'
@@ -490,7 +567,7 @@ jobs:
             $p = Start-Process (Join-Path $installDir 'LukeCapture.exe') -ArgumentList $mode -Wait -PassThru -WindowStyle Hidden
             if ($p.ExitCode -ne 0) { throw "Hasil upgrade $mode gagal: $($p.ExitCode)" }
           }
-          Write-Host "In-place upgrade RC7 -> $version OK: config utuh, 1 entri uninstall, DisplayVersion $displayVersion"
+          Write-Host "In-place upgrade RC9 -> $version OK: config utuh, 1 entri uninstall, DisplayVersion $displayVersion"
 
           # Anti-background: installer tidak boleh membuat Startup Run,
           # Scheduled Task, atau Windows Service.
@@ -602,19 +679,19 @@ jobs:
             if ($process.ExitCode -ne 0) { throw "Uninstall /LANG=$($langCase.Lang) gagal: $($process.ExitCode)" }
           }
 
-      - name: MSI ProductVersion, upgrade RC8 ke RC9, tanpa background persistence (T4, RC9 S030)
+      - name: MSI ProductVersion, upgrade RC9 ke RC10, tanpa background persistence (RC10)
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           $ErrorActionPreference = 'Stop'
           $version = '${{ steps.version.outputs.tag }}'
-          # MSI hanya membandingkan 3 field pertama ProductVersion:
-          # 2.0.0.8 -> 2.0.0.9 dianggap sama, MajorUpgrade tidak
-          # jalan dan entri ARP dobel (bukti CI rc9). RC dipetakan
-          # ke field ketiga: 2.0.0-rc9 -> MSI 2.0.9.0.
+          # RC10 skema MSI: field ketiga = patch*100+rc (final
+          # patch*100+99): 2.0.0-rc10 -> 2.0.10.0, final 2.0.0 ->
+          # 2.0.99.0, 2.0.1-rc1 -> 2.0.101.0.
           $numeric = if ($version -match '^(\d+)\.(\d+)\.(\d+)(?:-rc\.?(\d+))?$') {
-            if ($Matches[4]) { "$($Matches[1]).$($Matches[2]).$($Matches[4]).0" } else { "$($Matches[1]).$($Matches[2]).$($Matches[3]).0" }
+            $third = [int]$Matches[3] * 100 + $(if ($Matches[4]) { [int]$Matches[4] } else { 99 })
+            "$($Matches[1]).$($Matches[2]).$third.0"
           } else { throw "Versi tidak dikenali: $version" }
           $exeNumeric = if ($version -match '^(\d+\.\d+\.\d+)(?:-rc\.?(\d+))?$') {
             if ($Matches[2]) { "$($Matches[1]).$($Matches[2])" } else { "$($Matches[1]).0" }
@@ -639,19 +716,24 @@ jobs:
           if ($productVersion -ne $numeric) { throw "MSI ProductVersion '$productVersion' != '$numeric'" }
           if ($productVersion -eq '1.0.0.1') { throw 'MSI ProductVersion masih hardcoded 1.0.0.1' }
           $msiDir = Join-Path $env:LOCALAPPDATA 'Programs\LukeCapture-MSI-CI'
-          # RC9 S030: upgrade MSI rilis sebelumnya (RC8) -> RC ini
+          # RC9 S030: upgrade MSI rilis sebelumnya (RC9) -> RC ini
           # tanpa uninstall manual (MajorUpgrade, UpgradeCode sama).
           New-Item -ItemType Directory -Force incoming | Out-Null
-          gh release download v2.0.0-rc8 --repo lukmannurh/Luke-Capture --pattern 'LukeCapture-v2.0.0-rc8-windows-x64.msi' --dir incoming
-          if ($LASTEXITCODE -ne 0) { throw 'MSI RC8 tidak dapat diunduh untuk uji upgrade' }
-          $oldMsi = (Resolve-Path 'incoming/LukeCapture-v2.0.0-rc8-windows-x64.msi').Path
+          gh release download v2.0.0-rc9 --repo lukmannurh/Luke-Capture --pattern 'LukeCapture-v2.0.0-rc9-windows-x64.msi' --dir incoming
+          if ($LASTEXITCODE -ne 0) { throw 'MSI RC9 tidak dapat diunduh untuk uji upgrade' }
+          $oldMsi = (Resolve-Path 'incoming/LukeCapture-v2.0.0-rc9-windows-x64.msi').Path
           $process = Start-Process msiexec.exe -ArgumentList '/i',"`"$oldMsi`"",'/qn','/norestart',"INSTALLFOLDER=`"$msiDir`"" -Wait -PassThru
-          if ($process.ExitCode -ne 0) { throw "MSI RC8 silent install gagal: $($process.ExitCode)" }
+          if ($process.ExitCode -ne 0) { throw "MSI RC9 silent install gagal: $($process.ExitCode)" }
           $oldVersion = (Get-Item (Join-Path $msiDir 'LukeCapture.exe')).VersionInfo.FileVersion
-          if ($oldVersion -ne '2.0.0.8') { throw "MSI RC8 terpasang versi '$oldVersion', bukan 2.0.0.8" }
+          if ($oldVersion -ne '2.0.0.9') { throw "MSI RC9 terpasang versi '$oldVersion', bukan 2.0.0.9" }
           'hasil pengguna' | Out-File -Encoding ascii (Join-Path $msiDir 'hasil-pengguna.txt')
+          # RC10: Run autostart pilihan pengguna WAJIB bertahan
+          # sesudah upgrade MSI (custom action hanya uninstall).
+          $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+          if (-not (Test-Path $runKey)) { New-Item -Path $runKey -Force | Out-Null }
+          New-ItemProperty -Path $runKey -Name 'LukeCapture' -Value '"C:\dummy\LukeCapture.exe" --tray' -Force | Out-Null
           $process = Start-Process msiexec.exe -ArgumentList '/i',"`"$((Resolve-Path $msi).Path)`"",'/qn','/norestart',"INSTALLFOLDER=`"$msiDir`"" -Wait -PassThru
-          if ($process.ExitCode -ne 0) { throw "MSI upgrade RC8 -> $version gagal: $($process.ExitCode)" }
+          if ($process.ExitCode -ne 0) { throw "MSI upgrade RC9 -> $version gagal: $($process.ExitCode)" }
           $newVersion = (Get-Item (Join-Path $msiDir 'LukeCapture.exe')).VersionInfo.FileVersion
           if ($newVersion -ne $exeNumeric) { throw "Setelah upgrade MSI versi exe '$newVersion' != '$exeNumeric'" }
           if (-not (Test-Path (Join-Path $msiDir 'hasil-pengguna.txt'))) { throw 'File hasil pengguna hilang setelah upgrade MSI' }
@@ -665,9 +747,10 @@ jobs:
           } | Where-Object { (Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue).DisplayName -like 'Luke Capture*' })
           $arpEntries | ForEach-Object { Write-Host "ARP: $($_.PSPath) $((Get-ItemProperty $_.PSPath).DisplayName) $((Get-ItemProperty $_.PSPath).DisplayVersion)" }
           if ($arpEntries.Count -ne 1) { throw "Entri Apps & features Luke Capture setelah upgrade MSI: $($arpEntries.Count), harus 1" }
-          Write-Host "Upgrade MSI RC8 (2.0.0.8) -> $version ($numeric) OK: 1 entri, file pengguna utuh"
+          Write-Host "Upgrade MSI RC9 (2.0.0.8) -> $version ($numeric) OK: 1 entri, file pengguna utuh"
           $run = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -ErrorAction SilentlyContinue
-          if ($run -and $run.PSObject.Properties.Name -contains 'LukeCapture') { throw 'MSI membuat entri Startup Run' }
+          if (-not $run -or $run.PSObject.Properties.Name -notcontains 'LukeCapture') { throw 'Run\LukeCapture pilihan pengguna HILANG sesudah upgrade MSI (RC10)' }
+          Write-Host 'Run\LukeCapture bertahan sesudah upgrade MSI OK'
           $tasks = @(Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object { $_.TaskName -match 'Luke' })
           if ($tasks.Count -gt 0) { throw 'MSI membuat Scheduled Task' }
           $services = @(Get-Service -ErrorAction SilentlyContinue | Where-Object { $_.Name -match 'Luke' })
@@ -682,8 +765,13 @@ jobs:
           $run = Get-ItemProperty $runKey
           if ($run.PSObject.Properties.Name -notcontains 'LukeCapture') { throw 'Dummy Run LukeCapture gagal ditulis sebelum uji uninstall MSI' }
           Write-Host "Dummy Run LukeCapture terpasang sebelum uninstall MSI: $($run.LukeCapture)"
+          New-Item -ItemType Directory -Force (Join-Path $msiDir 'Captures') | Out-Null
+          'media pengguna' | Out-File -Encoding ascii (Join-Path $msiDir 'Captures\media-uji.mp4')
           $process = Start-Process msiexec.exe -ArgumentList '/x',"`"$((Resolve-Path $msi).Path)`"",'/qn','/norestart' -Wait -PassThru
           if ($process.ExitCode -ne 0) { throw "MSI silent uninstall gagal: $($process.ExitCode)" }
+          if (-not (Test-Path (Join-Path $msiDir 'Captures\media-uji.mp4'))) { throw 'Media pengguna TERHAPUS uninstall MSI (RC10)' }
+          if (-not (Test-Path (Join-Path $msiDir 'hasil-pengguna.txt'))) { throw 'File pengguna TERHAPUS uninstall MSI (RC10)' }
+          Write-Host 'Media pengguna bertahan sesudah uninstall MSI OK'
           $run = Get-ItemProperty $runKey -ErrorAction SilentlyContinue
           if ($run -and $run.PSObject.Properties.Name -contains 'LukeCapture') {
             throw "Run\LukeCapture TERTINGGAL setelah uninstall MSI: $($run.LukeCapture)"
@@ -876,7 +964,10 @@ jobs:
             @{ Name = '14-editor-swatches'; Theme = 'light'; Args = @('--editor', $testPng); Swatches = $true },
             @{ Name = '15-pengaturan-toast'; Theme = 'light'; Args = @('--hub', '--settings'); SettingsToast = $true },
             @{ Name = '16-video-editor'; Theme = 'light'; Args = @('--video-editor', $reviewMp4) },
-            @{ Name = '17-dialog-cek-update'; Theme = 'light'; Args = @('--hub'); UpdateDialog = $true }
+            @{ Name = '17-dialog-cek-update'; Theme = 'light'; Args = @('--hub'); UpdateDialog = $true },
+            @{ Name = '18-video-editor-1366x768'; Theme = 'light'; Args = @('--video-editor', $reviewMp4); WindowSize = @(1366, 768); WindowTitle = 'Luke Capture Video Editor' },
+            @{ Name = '19-pre-record-1024x768'; Theme = 'light'; Args = @('--hub', '--record'); WindowSize = @(1024, 768); WindowTitle = 'Luke Capture' },
+            @{ Name = '20-editor-select-1024x768'; Theme = 'light'; Args = @('--editor', $testPng); WindowSize = @(1024, 768) }
           )
           foreach ($shot in $shots) {
             Stop-Luke
@@ -919,10 +1010,11 @@ jobs:
             if ($shot.WindowSize) {
               $hwnd = [IntPtr]::Zero
               foreach ($proc in @(Get-Process LukeCapture -ErrorAction SilentlyContinue)) {
-                $hwnd = [Win32.Cursor]::FindVisibleWindow($proc.Id, 'Luke Capture Editor')
+                $wantTitle = if ($shot.WindowTitle) { $shot.WindowTitle } else { 'Luke Capture Editor' }
+                $hwnd = [Win32.Cursor]::FindVisibleWindow($proc.Id, $wantTitle)
                 if ($hwnd -ne [IntPtr]::Zero) { break }
               }
-              if ($hwnd -eq [IntPtr]::Zero) { throw 'Jendela Editor tidak ditemukan untuk resize' }
+              if ($hwnd -eq [IntPtr]::Zero) { throw "Jendela tidak ditemukan untuk resize: $($shot.Name)" }
               # Editor dibuka maximized (RC9 1.2); restore lalu
               # ukuran persis 1366x768 / 1024x768 di pojok kiri atas.
               [Win32.Cursor]::ShowWindow($hwnd, 9) | Out-Null
@@ -1111,6 +1203,9 @@ jobs:
           }
           if ($missing.Count -gt 0) { throw "Screenshot wajib hilang/kecil: $($missing -join ', ')" }
           if ($script:ShotErrors.Count -gt 0) { throw "Screenshot wajib tidak sesuai: $($script:ShotErrors -join '; ')" }
+          $pinLeft = @(Get-ChildItem (Join-Path $env:TEMP 'LukeCapture') -Filter 'pin-*.png' -ErrorAction SilentlyContinue)
+          if ($pinLeft.Count -gt 0) { throw "pin-*.png tertinggal di %TEMP%\LukeCapture: $($pinLeft.Name -join ', ')" }
+          Write-Host "Screenshot $($shots.Count) berkas OK, 0 pin-*.png tertinggal"
 
       - name: Upload screenshots
         if: always()

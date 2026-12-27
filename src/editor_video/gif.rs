@@ -74,7 +74,7 @@ impl<W: Write> GifWriter<W> {
         if width == 0 || height == 0 || width > u16::MAX as u32 || height > u16::MAX as u32 {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                "dimensi GIF tidak valid",
+                "invalid GIF dimensions",
             ));
         }
         writer.write_all(b"GIF89a")?;
@@ -106,7 +106,7 @@ impl<W: Write> GifWriter<W> {
         if frame.width != self.width as u32 || frame.height != self.height as u32 {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                "ukuran frame GIF tidak sama dengan kanvas",
+                "GIF frame size does not match the canvas",
             ));
         }
         let pixels = frame.width as usize * frame.height as usize;

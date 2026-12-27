@@ -1,4 +1,6 @@
-use crate::editor_video::{RawFrameFormat, normalize_nv12, nv12_to_rgba, yuy2_to_rgba};
+use crate::editor_video::{
+    RawFrameFormat, duration_from_hns, effective_stride, normalize_nv12, nv12_to_rgba, yuy2_to_rgba,
+};
 use crate::encode::format_hresult;
 use crate::image_buffer::ImageBuffer;
 use std::path::{Path, PathBuf};
@@ -17,6 +19,8 @@ pub struct VideoInfo {
 
 pub struct SourceReader {
     reader: IMFSourceReader,
+    /// RC10: MFShutdown berpasangan saat reader terakhir lepas.
+    _mf: crate::encode::windows::MfGuard,
     pub info: VideoInfo,
     /// Path lengkap file sumber, wajib disertakan di setiap error (T8).
     pub path: PathBuf,
@@ -44,17 +48,16 @@ impl SourceReader {
         // SAFETY: semua panggilan MF di blok ini memakai handle
         // yang baru dibuat/dimiliki fungsi ini; path UTF-16
         // null-terminated hidup selama pemanggilan.
+        let mf = crate::encode::windows::MfGuard::acquire().map_err(|error| {
+            format!(
+                "{}: {}\n{error}",
+                crate::app::windows::tr("Video tidak dapat dibuka", "Could not open video"),
+                path.display()
+            )
+        })?;
+        // SAFETY: antarmuka MF dimiliki lokal; path UTF-16 hidup
+        // selama pemanggilan.
         unsafe {
-            MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET).map_err(|error| {
-                open_error(
-                    path,
-                    crate::app::windows::tr(
-                        "Media Foundation gagal dimulai",
-                        "Media Foundation failed to start",
-                    ),
-                    error,
-                )
-            })?;
             // RC8 1.1 (root cause thumbnail Review kosong +
             // 0xC00D36B4): Source Reader WAJIB dibuat dengan
             // MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING agar MF
@@ -159,6 +162,19 @@ impl SourceReader {
             })?;
             let width = (frame_size >> 32) as u32;
             let height = frame_size as u32;
+            // RC10 S135: dimensi ganjil/nol ditolak bersih di
+            // pintu masuk, bukan panic di konverter NV12.
+            if width < 2 || height < 2 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
+                return Err(format!(
+                    "{}: {}\n{} {width}x{height}",
+                    crate::app::windows::tr("Video tidak dapat dibuka", "Could not open video"),
+                    path.display(),
+                    crate::app::windows::tr(
+                        "Dimensi video ganjil tidak didukung",
+                        "Odd video dimensions are not supported"
+                    )
+                ));
+            }
             // Coba RGB32 dulu; bila decoder tetap menolak
             // (sebagian LTSC debloat), fallback NV12 lalu YUY2
             // dan konversi sendiri ke RGBA (helper murni).
@@ -184,6 +200,9 @@ impl SourceReader {
                 {
                     continue;
                 }
+                // RC10: frame size eksplisit agar MF melaporkan
+                // stride untuk dimensi sebenarnya (1366x768).
+                let _ = output.SetUINT64(&MF_MT_FRAME_SIZE, ((width as u64) << 32) | height as u64);
                 match reader.SetCurrentMediaType(
                     MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32,
                     None,
@@ -248,13 +267,14 @@ impl SourceReader {
                 .GetPresentationAttribute(MF_SOURCE_READER_MEDIASOURCE.0 as u32, &MF_PD_DURATION)
                 .ok()
                 .map(|value| value.Anonymous.Anonymous.Anonymous.hVal)
-                .map(|hns: i64| Duration::from_nanos((hns.max(0) as u64) * 100))
+                .map(duration_from_hns)
                 .unwrap_or(Duration::from_secs(1));
             let has_audio = reader
                 .GetNativeMediaType(MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32, 0)
                 .is_ok();
             Ok(Self {
                 reader,
+                _mf: mf,
                 path: path.to_path_buf(),
                 info: VideoInfo {
                     duration,
@@ -271,6 +291,29 @@ impl SourceReader {
     /// Format frame terpilih (untuk log/diagnostik CI).
     pub fn frame_format(&self) -> RawFrameFormat {
         self.format
+    }
+
+    /// RC10: thumbnail tidak boleh hitam total hanya karena klip
+    /// diawali layar hitam; coba 0/0,1/0,6/1,0/1,5 detik dan ambil
+    /// frame pertama yang punya piksel non-hitam.
+    pub fn thumbnail_frame(&self) -> Result<ImageBuffer, String> {
+        let mut frame = self.frame_at(Duration::ZERO)?;
+        for millis in [100_u64, 600, 1_000, 1_500] {
+            let non_black = frame
+                .rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|pixel| pixel[0] > 8 || pixel[1] > 8 || pixel[2] > 8)
+                .count();
+            if non_black > 0 {
+                break;
+            }
+            if let Ok(next) = self.frame_at(Duration::from_millis(millis)) {
+                frame = next;
+            }
+        }
+        Ok(frame)
     }
 
     pub fn frame_at(&self, time: Duration) -> Result<ImageBuffer, String> {
@@ -362,10 +405,12 @@ impl SourceReader {
                 let _ = buffer.Unlock();
                 let width = self.info.width;
                 let height = self.info.height;
-                // S038: semua format dinormalisasi dari stride
-                // bertanda (padding + bottom-up) sebelum konversi.
-                let pitch = self.stride.unsigned_abs() as usize;
-                let bottom_up = self.stride < 0;
+                // RC10 akar diagonal: pitch sebenarnya diturunkan
+                // dari panjang buffer bila stride terdeklarasi
+                // mengasumsikan rapat (1366 -> pitch 1376).
+                let stride = effective_stride(self.stride, bytes.len(), width, height, self.format);
+                let pitch = stride.unsigned_abs() as usize;
+                let bottom_up = stride < 0;
                 let converted = match self.format {
                     RawFrameFormat::Rgb32 => {
                         let row_bytes = width as usize * 4;
@@ -395,7 +440,7 @@ impl SourceReader {
                                 .map_err(|error| error.to_string())
                         }
                     }
-                    RawFrameFormat::Nv12 => normalize_nv12(&bytes, width, height, self.stride)
+                    RawFrameFormat::Nv12 => normalize_nv12(&bytes, width, height, stride)
                         .and_then(|tight| nv12_to_rgba(&tight, width, height, width as usize))
                         .and_then(|rgba| ImageBuffer::new(width, height, rgba).ok())
                         .ok_or_else(|| {
@@ -404,7 +449,7 @@ impl SourceReader {
                                 crate::app::windows::tr("buffer NV12", "NV12 buffer"),
                                 bytes.len(),
                                 crate::app::windows::tr("byte", "bytes"),
-                                self.stride,
+                                stride,
                                 crate::app::windows::tr("tidak cukup untuk", "is too small for"),
                                 width,
                                 height
@@ -438,7 +483,7 @@ impl SourceReader {
                                     crate::app::windows::tr("buffer YUY2", "YUY2 buffer"),
                                     bytes.len(),
                                     crate::app::windows::tr("byte", "bytes"),
-                                    self.stride,
+                                    stride,
                                     crate::app::windows::tr(
                                         "tidak cukup untuk",
                                         "is too small for"

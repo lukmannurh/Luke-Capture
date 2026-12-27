@@ -275,7 +275,8 @@ impl Release {
     }
 
     pub fn setup_asset(&self) -> Option<&ReleaseAsset> {
-        self.asset(|name| name.ends_with("-setup.exe"))
+        // RC10: hanya aset x64.
+        self.asset(|name| name.contains("windows-x64") && name.ends_with("-setup.exe"))
     }
 
     /// Exe portable tunggal: `LukeCapture-v<versi>-windows-x64.exe`.
@@ -576,7 +577,10 @@ pub fn download_and_apply(release: &Release) -> Result<InstallKind, UpdateError>
         ))
     })?;
 
-    let downloaded = dir.join(&asset.name);
+    // RC10: sanitasi nama aset (anti path traversal dari JSON).
+    let safe_name = sanitize_asset_name(&asset.name)
+        .ok_or_else(|| UpdateError::Unexpected(format!("nama aset tidak aman: {}", asset.name)))?;
+    let downloaded = dir.join(&safe_name);
     let body = http_get(&asset.download_url, "application/octet-stream")?;
     std::fs::write(&downloaded, &body)?;
     if let Err(error) = verify_sha256(&downloaded, &expected) {
@@ -596,7 +600,11 @@ pub fn download_and_apply(release: &Release) -> Result<InstallKind, UpdateError>
     let mut command = std::process::Command::new(&helper);
     match kind {
         InstallKind::Installer => {
-            command.arg("--update-helper").arg(&downloaded).arg(&exe);
+            command
+                .arg("--update-helper")
+                .arg(&downloaded)
+                .arg(&exe)
+                .arg(&expected);
         }
         InstallKind::Portable => {
             let staged = exe.with_extension("exe.new");
@@ -676,9 +684,37 @@ fn validate_helper_exe_path(
     Ok(())
 }
 
+/// RC10: nama aset hanya nama berkas polos yang aman.
+pub fn sanitize_asset_name(name: &str) -> Option<String> {
+    let file_name = Path::new(name).file_name()?.to_string_lossy().into_owned();
+    if file_name.is_empty()
+        || file_name.contains("..")
+        || !file_name
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_'))
+    {
+        return None;
+    }
+    Some(file_name)
+}
+
 /// Validasi pasangan argumen --update-helper (setup + aplikasi).
 pub fn validate_update_helper_paths(setup: &Path, app_exe: &Path) -> Result<(), String> {
     validate_helper_exe_path(setup, "setup pembaruan", "update setup", false)?;
+    // RC10: setup wajib di %TEMP%\LukeCapture-update.
+    let allowed = update_download_dir();
+    let setup_parent = setup.parent().map(|parent| parent.to_path_buf());
+    let inside = setup_parent.is_some_and(|parent| {
+        parent == allowed
+            || std::fs::canonicalize(&parent).ok() == std::fs::canonicalize(&allowed).ok()
+    });
+    if !inside {
+        return Err(pick(
+            "Setup pembaruan harus berada di folder unduhan pembaruan resmi.",
+            "The update setup must be in the official update download folder.",
+        )
+        .to_string());
+    }
     validate_helper_exe_path(app_exe, "aplikasi", "application", false)?;
     if setup == app_exe {
         return Err(pick(
@@ -715,7 +751,33 @@ pub fn validate_portable_swap_paths(staged_new: &Path, app_exe: &Path) -> Result
 
 /// Mode helper installer: jalankan setup senyap, tunggu selesai, buka lagi.
 pub fn run_update_helper(setup: &Path, app_exe: &Path) -> Result<(), String> {
+    run_update_helper_with_hash(setup, app_exe, None)
+}
+
+/// RC10: helper memverifikasi ulang SHA-256 setup sebelum jalan;
+/// kegagalan dicatat ke log dan setup dihapus.
+pub fn run_update_helper_with_hash(
+    setup: &Path,
+    app_exe: &Path,
+    expected_sha256: Option<&str>,
+) -> Result<(), String> {
+    let result = run_update_helper_inner(setup, app_exe, expected_sha256);
+    if let Err(error) = &result {
+        crate::logging::log(&format!("update-helper gagal: {error}"));
+        let _ = std::fs::remove_file(setup);
+    }
+    result
+}
+
+fn run_update_helper_inner(
+    setup: &Path,
+    app_exe: &Path,
+    expected_sha256: Option<&str>,
+) -> Result<(), String> {
     validate_update_helper_paths(setup, app_exe)?;
+    if let Some(expected) = expected_sha256 {
+        verify_sha256(setup, expected).map_err(|error| error.to_string())?;
+    }
     // Beri proses utama waktu keluar agar AppMutex/CloseApplications
     // tidak bentrok dengan aplikasi yang masih menutup.
     std::thread::sleep(std::time::Duration::from_millis(800));
@@ -1580,7 +1642,10 @@ mod tests {
             std::process::id()
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        let setup = dir.join("LukeCapture-setup.exe");
+        // RC10: setup wajib di folder unduhan pembaruan resmi.
+        let update_dir = update_download_dir();
+        std::fs::create_dir_all(&update_dir).unwrap();
+        let setup = update_dir.join("LukeCapture-setup.exe");
         let app = dir.join("LukeCapture.exe");
         let staged = dir.join("LukeCapture.exe.new");
         for path in [&setup, &app, &staged] {
@@ -1595,11 +1660,51 @@ mod tests {
         assert!(validate_update_helper_paths(&text_file, &app).is_err());
         assert!(validate_update_helper_paths(&dir.join("hilang.exe"), &app).is_err());
         assert!(validate_update_helper_paths(&app, &app).is_err());
-        assert!(validate_portable_swap_paths(&setup, &app).is_ok());
+        assert!(validate_portable_swap_paths(&setup, &app).is_err());
+        // Setup di luar folder unduhan resmi ditolak.
+        let outside = dir.join("outside-setup.exe");
+        std::fs::write(&outside, b"MZ").unwrap();
+        assert!(validate_update_helper_paths(&outside, &app).is_err());
         let other_dir = std::env::temp_dir();
         assert!(
             validate_portable_swap_paths(&other_dir.join("LukeCapture.exe.new"), &app).is_err()
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod rc10_updater_tests {
+    use super::*;
+    #[test]
+    fn sanitize_asset_traversal() {
+        assert_eq!(
+            sanitize_asset_name("../../evil.exe").as_deref(),
+            Some("evil.exe")
+        );
+        assert_eq!(sanitize_asset_name(".."), None);
+        assert_eq!(
+            sanitize_asset_name("LukeCapture-v2.0.0-rc10-windows-x64-setup.exe").as_deref(),
+            Some("LukeCapture-v2.0.0-rc10-windows-x64-setup.exe")
+        );
+    }
+    #[test]
+    fn setup_asset_hanya_x64() {
+        let release = Release {
+            tag: "v2.0.0-rc10".to_string(),
+            version: Version::parse("2.0.0-rc10").unwrap(),
+            prerelease: true,
+            assets: vec![
+                ReleaseAsset {
+                    name: "LukeCapture-v2.0.0-rc10-windows-arm64-setup.exe".to_string(),
+                    download_url: "https://github.com/x".to_string(),
+                },
+                ReleaseAsset {
+                    name: "LukeCapture-v2.0.0-rc10-windows-x64-setup.exe".to_string(),
+                    download_url: "https://github.com/y".to_string(),
+                },
+            ],
+        };
+        assert!(release.setup_asset().unwrap().name.contains("x64"));
     }
 }

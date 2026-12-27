@@ -31,6 +31,18 @@ impl SpecClass {
             Self::Tinggi => "Performa",
         }
     }
+
+    pub fn label_lang(self, language: &str) -> &'static str {
+        if language == "en" {
+            match self {
+                Self::Rendah => "Saver",
+                Self::Menengah => "Balanced",
+                Self::Tinggi => "Performance",
+            }
+        } else {
+            self.label()
+        }
+    }
 }
 
 /// Vendor encoder H.264 hardware hasil probe `MFTEnumEx`.
@@ -222,9 +234,9 @@ impl DeviceProfile {
     pub fn summary_line_lang(&self, language: &str) -> String {
         let pick = |id: &'static str, en: &'static str| crate::config::pick(language, id, en);
         let preset_label = match self.recommended_preset {
-            "hemat" => pick("Hemat 720p", "Saver 720p"),
-            "seimbang" => pick("Seimbang 1080p", "Balanced 1080p"),
-            _ => pick("Tajam native", "Sharp native"),
+            "hemat" => "720p",
+            "seimbang" => "1080p",
+            _ => pick("native tajam", "sharp native"),
         };
         let encoder = match self.facts.hw_encoder_vendor() {
             Some(vendor) => format!("HW encoder {}", vendor.label()),
@@ -242,7 +254,7 @@ impl DeviceProfile {
         format!(
             "{}: {} — {} {} FPS, {}{}",
             pick("Otomatis", "Automatic"),
-            self.class.label(),
+            self.class.label_lang(language),
             preset_label,
             self.recommended_fps,
             encoder,
@@ -443,7 +455,12 @@ mod tests {
         assert_eq!(profile.recommended_preset, "hemat");
         assert_eq!(profile.recommended_fps, 30);
         assert_eq!(profile.fps_options, vec![24, 30, 60]);
-        assert!(profile.summary_line().contains("Hemat 720p 30 FPS"));
+        assert!(profile.summary_line().contains("Hemat — 720p 30 FPS"));
+        assert!(
+            profile
+                .summary_line_lang("en")
+                .contains("Automatic: Saver — 720p 30 FPS")
+        );
         // LTSC 2019: tanpa WGC interop & tanpa exclude-from-capture.
         assert_eq!(
             profile.capture_chain,

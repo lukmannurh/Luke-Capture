@@ -6,7 +6,7 @@ on:
       tag:
         description: Release tag
         required: true
-        default: v2.0.0-rc8
+        default: v2.0.0-rc10
       expected_exe_sha256:
         description: Expected LukeCapture.exe SHA-256 (optional)
         required: false
@@ -65,7 +65,6 @@ jobs:
         run: |
           $tag = '${{ steps.tag.outputs.tag }}'
           $version = $tag.TrimStart('v')
-          $msiStatus = (Get-Content msi-status.txt) -replace 'MSI_STATUS=',''
           $base = "https://github.com/lukmannurh/Luke-Capture/releases/download/$tag"
           $assets = Get-ChildItem release-assets -File | Sort-Object Name
           function Asset-Link([string]$Pattern, [string]$Label) {
@@ -98,18 +97,17 @@ jobs:
 
           Luke Capture $version - screenshot, perekam layar, editor gambar, dan editor video ringan native Rust untuk Windows 10/11, termasuk Windows 10 LTSC dan laptop lama sekelas Intel Core i3 Gen 2 / RAM 8 GB. Lokal/offline, tanpa telemetri, tanpa Electron/Tauri/WebView2, tanpa auto-download FFmpeg.
 
-          Yang baru di RC8:
-          - **Thumbnail Review dan Edit/Trim diperbaiki.** Penyebab kosongnya pratinjau (error 0xC00D36B4) ditemukan dan diperbaiki, dengan jalur cadangan NV12/YUY2 untuk decoder LTSC; CI sekarang gagal bila thumbnail kosong.
-          - **Audio tidak kresek lagi.** Resampling 44,1 ke 48 kHz kini kontinu antar-paket, sampel tidak lagi dipotong, timestamp dari sampel kumulatif, dan boost volume memakai soft limiter.
-          - **Mikrofon kosong tidak diam lagi.** Ada dropdown pilihan perangkat mikrofon dan suara sistem, plus peringatan jelas bila sinyal kosong atau akses ditolak.
-          - **Slider volume vs meter level (VU) kini terpisah dan berlabel**, tombol -/+ aktif, tanda 100% jelas sebelum area boost 150%.
-          - **Kursor ikut terekam secara default** (WGC/DXGI/GDI), dapat dimatikan di layar sebelum rekam.
-          - **Hotkey bebas**: klik lalu tekan kombinasi apa pun atau tombol khusus tunggal (F1-F12, PrintScreen, Pause, Numpad); langsung aktif tanpa restart. Huruf biasa tanpa modifier meminta konfirmasi.
-          - **Toolbar rekam minimalis** 420px semi-transparan yang meredup sendiri dan dapat diseret; tombol Zoom disembunyikan sampai live zoom benar-benar ada.
-          - **Folder hasil bersih**: berkas .lcmeta.json tidak lagi muncul di samping MP4 secara default.
-          - **Installer berbahasa Indonesia/English** (pilihan disimpan), dan folder Pictures mengikuti Known Folder Windows/OneDrive.
-          - Notifikasi simpan/pengaturan/pembaruan lebih jelas; pembaruan tersedia menampilkan dialog Pasang Sekarang / Nanti.
-          - Preset Hemat tepat 1280x720; teks inline editor tidak lagi muncul-hilang saat diklik/diketik.
+          Yang baru di RC10:
+          - **Video 1366x768 tidak miring diagonal lagi.** Pitch baris sebenarnya kini dibaca dari panjang buffer Media Foundation (bukan diasumsikan rapat), matriks warna BT.709 untuk 720p ke atas, dan export/thumbnail memakai stride yang benar. CI menguji piksel batas vertikal 1366x768 agar tidak diagonal.
+          - **Klik Cek Update tidak lagi memunculkan toast "Pengaturan berhasil disimpan".** Dialog pembaruan kini modal dan bersih dari toast simpan.
+          - **Kecepatan video 0,5x/1,5x/2x tidak lagi +2,5 dB.** WSOLA diperbaiki (pembagi jendela Hann dan pencarian korelasi), kompensasi lag lookahead, dan audio per segmen split di-reset bersih.
+          - **Tombol Simpan editor tidak terpotong di layar 1024x768**, termasuk saat label "Tersalin!" aktif.
+          - **Editor gambar**: stempel (centang/silang/bintang/seru/callout), duplikat objek, urutan layer, rotasi bebas dengan handle, gaya teks (font/bold/italic/underline/perataan/stroke/bayangan/latar membulat, latar default mati), color picker HSV + 16 preset + warna terakhir + input HEX, zoom ke kursor dan tombol 100%, Simpan/Salin/Pin di worker thread.
+          - **Editor video**: inspector kontekstual, timeline zoom + ruler waktu + waveform audio, crop interaktif genap, Play/Pause besar, pintasan Space/J/K/L, dan tombol Buka Folder/Putar/Salin Path sesudah export.
+          - **Rekaman**: FPS nyata 24/30/60/90/120 (tidak dijepit 30), bitrate mengikuti resolusi+FPS, timer toolbar membeku saat JEDA, ringkasan Review berbahasa manusia dengan tombol Detail, pemulihan file .partial ditawarkan saat Hub dibuka, dan sapuan berkas pin/sidecar lama.
+          - **Audio**: noise gate -40 dBFS, soft limiter, downmix 2.1/quad/5.0/5.1/6.1/7.1 eksplisit, meter level skala dB dengan gain/AGC, peringatan mic kosong di tengah rekaman.
+          - **Installer/MSI/updater**: skema versi MSI baru (RC10 = 2.0.10.0, final 2.0.0 = 2.0.99.0), Run autostart pilihan pengguna bertahan sesudah upgrade MSI, media bertahan sesudah uninstall, ISCC wajib 0 warning, updater memverifikasi ulang SHA-256 di helper dan menolak nama aset tidak aman.
+          - **Konfigurasi lebih tahan**: BOM UTF-8 ditoleransi, nilai negatif dijepit, countdown di-snap 0/3/5, backup .bak tidak ditimpa. CLI --help dan validasi aritas semua mode.
 
           Jika layar biru SmartScreen muncul: klik **More info -> Run anyway** (file belum di-code-sign).
 
@@ -119,8 +117,6 @@ jobs:
           | Nama File | Ukuran | SHA-256 | Cocok Untuk |
           |---|---:|---|---|
           $($rows -join "`n")
-
-          MSI status: $msiStatus.
 
           Catatan jujur:
           - File belum di-code-sign sehingga Windows SmartScreen kemungkinan memunculkan peringatan "Windows protected your PC".

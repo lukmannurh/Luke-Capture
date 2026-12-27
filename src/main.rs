@@ -4,6 +4,10 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
+    // RC10: panic hook mencatat ke log (tanpa dialog menggantung).
+    std::panic::set_hook(Box::new(|info| {
+        luke_capture::logging::log(&format!("PANIC: {info}"));
+    }));
     let args: Vec<String> = std::env::args().skip(1).collect();
     match run(&args) {
         Ok(()) => ExitCode::SUCCESS,
@@ -18,6 +22,8 @@ fn main() -> ExitCode {
 /// sini dengan pesan ke stderr + exit non-zero, TIDAK membuka dialog
 /// GUI yang menggantung saat dipakai dari skrip/CI.
 const KNOWN_MODES: &[&str] = &[
+    "--help",
+    "-h",
     "--hub",
     // RC9 M2: --settings berdiri sendiri langsung membuka
     // Pengaturan (sama seperti --hub --settings).
@@ -44,9 +50,11 @@ const KNOWN_MODES: &[&str] = &[
     "--encode-test",
     "--encode-test-video-only",
     "--encode-test-video-audio",
+    "--encode-test-1366",
     "--thumbnail-test",
     "--trim-test",
     "--export-test",
+    "--export-test-1366",
 ];
 
 pub fn validate_cli(args: &[String]) -> Result<(), String> {
@@ -82,7 +90,7 @@ pub fn validate_cli(args: &[String]) -> Result<(), String> {
     if mode == "--trim-test" && args.get(1).is_none() {
         return Err("--trim-test membutuhkan <file.mp4>".to_string());
     }
-    if mode == "--export-test" && args.get(1).is_none() {
+    if matches!(mode, "--export-test" | "--export-test-1366") && args.get(1).is_none() {
         return Err("--export-test membutuhkan <out.mp4>".to_string());
     }
     if mode == "--hub"
@@ -90,6 +98,27 @@ pub fn validate_cli(args: &[String]) -> Result<(), String> {
         && !matches!(extra.as_str(), "--settings" | "--record")
     {
         return Err(format!("argumen --hub tidak dikenal: {extra}"));
+    }
+    // RC10: aritas semua mode divalidasi.
+    let required: usize = match mode {
+        "--toast" | "--thumbnail-test" | "--update-helper" | "--portable-swap" => 2,
+        "--monitor"
+        | "--window"
+        | "--review"
+        | "--trim-test"
+        | "--export-test"
+        | "--export-test-1366"
+        | "--encode-test"
+        | "--encode-test-video-only"
+        | "--encode-test-video-audio"
+        | "--encode-test-1366" => 1,
+        _ => 0,
+    };
+    if args.len() - 1 < required {
+        return Err(format!(
+            "{mode} membutuhkan {required} argumen, diterima {}",
+            args.len() - 1
+        ));
     }
     Ok(())
 }
@@ -103,6 +132,13 @@ fn run(args: &[String]) -> Result<(), String> {
     // Mode updater ditangani di sini (lintas platform) sebelum delegasi
     // ke app Windows, agar helper tidak membuka tray/hub.
     match args.first().map(String::as_str) {
+        Some("--help" | "-h") => {
+            println!(
+                "Luke Capture {}\n\nPenggunaan: LukeCapture.exe [mode]\nMode: --hub --settings --tray --overlay --fullscreen --monitor <n> --window <n> --editor [file] --pin [file] --record --record-area --video-editor [file] --review <file.mp4> --list-monitors --list-windows --version --self-check --check-update",
+                env!("CARGO_PKG_VERSION")
+            );
+            return Ok(());
+        }
         Some("--check-update") => return check_update(args.get(1).map(String::as_str)),
         Some("--update-helper") => {
             let setup = args
@@ -113,7 +149,11 @@ fn run(args: &[String]) -> Result<(), String> {
                 .get(2)
                 .map(PathBuf::from)
                 .ok_or("--update-helper membutuhkan path aplikasi")?;
-            return luke_capture::updater::run_update_helper(&setup, &app_exe);
+            return luke_capture::updater::run_update_helper_with_hash(
+                &setup,
+                &app_exe,
+                args.get(3).map(String::as_str),
+            );
         }
         Some("--portable-swap") => {
             let staged = args
@@ -244,7 +284,7 @@ mod tests {
         assert!(validate_cli(&args(&["--settings"])).is_ok());
         assert!(validate_cli(&args(&["--check-update", "stable"])).is_ok());
         assert!(validate_cli(&args(&["--review", "hasil.mp4"])).is_ok());
-        assert!(validate_cli(&args(&["--export-test", "hasil.mp4"])).is_ok());
+        assert!(validate_cli(&args(&["--export-test", "--export-test-1366", "hasil.mp4"])).is_ok());
         assert!(validate_cli(&args(&["--export-test"])).is_err());
         assert!(validate_cli(&args(&["--review"])).is_err());
     }

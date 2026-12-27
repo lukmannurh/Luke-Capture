@@ -502,14 +502,25 @@ pub fn hotkey_capture_verdict(
 /// Zoom disembunyikan sampai live zoom nyata ada), jadi kombinasi
 /// itu bebas dipakai pengguna.
 pub fn hotkey_problems(named: &[(&str, &str)]) -> Vec<String> {
+    hotkey_problems_lang(named, "id")
+}
+
+pub fn hotkey_problems_lang(named: &[(&str, &str)], language: &str) -> Vec<String> {
     let mut problems = Vec::new();
     let mut seen: Vec<(String, String)> = Vec::new();
     for (name, text) in named {
         match parse_hotkey(text) {
-            None => problems.push(format!("{name}: \"{text}\" tidak dikenal")),
+            None => problems.push(format!(
+                "{name}: \"{text}\" {}",
+                pick(language, "tidak dikenal", "unknown")
+            )),
             Some(parsed) => {
                 if let Some((other, _)) = seen.iter().find(|(_, label)| *label == parsed.label) {
-                    problems.push(format!("{name} ({}) bentrok dengan {other}", parsed.label));
+                    problems.push(format!(
+                        "{name} ({}) {} {other}",
+                        parsed.label,
+                        pick(language, "bentrok dengan", "conflicts with")
+                    ));
                 } else {
                     seen.push((name.to_string(), parsed.label));
                 }

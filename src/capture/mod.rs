@@ -253,8 +253,8 @@ pub fn fit_even_dimensions(
 /// ~6-8 Mbps. Kurva pangkat 0,55 terhadap jumlah piksel
 /// (relatif 720p) memberi kenaikan melandai: resolusi besar
 /// tidak butuh bitrate linear penuh untuk teks yang sama.
-/// FPS di atas 30 tidak menaikkan bitrate linear penuh karena
-/// pipeline encoder menjepit ke 30 fps.
+/// FPS nyata sampai 120 (RC10); faktor akar agar bitrate tidak
+/// naik linear penuh. Kurva tunggal di encode::estimate_bitrate_bps.
 pub fn estimate_video_bitrate_bps(
     preset: RecordingPreset,
     width: u32,
@@ -266,16 +266,13 @@ pub fn estimate_video_bitrate_bps(
         RecordingPreset::Seimbang => 5_400_000.0,
         RecordingPreset::Tajam => 6_200_000.0,
     };
-    let pixels = width.max(1) as f64 * height.max(1) as f64;
-    let pixel_factor = (pixels / (1_280.0 * 720.0)).powf(0.55);
-    let fps_factor = (fps.clamp(1, 30) as f64 / 30.0).sqrt();
-    let estimate = base_720p30 * pixel_factor * fps_factor;
+    let estimate = crate::encode::estimate_bitrate_bps(width, height, fps, base_720p30);
     let (minimum, maximum) = match preset {
         RecordingPreset::Hemat => (1_200_000, 6_000_000),
         RecordingPreset::Seimbang => (1_800_000, 8_500_000),
         RecordingPreset::Tajam => (2_500_000, 16_000_000),
     };
-    (estimate.round() as u32).clamp(minimum, maximum)
+    estimate.clamp(minimum, maximum)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -423,7 +420,7 @@ impl FramePacer {
     /// FPS dijepit ke 24 atau 30, sama dengan pipeline encoder.
     pub fn new(fps: u32) -> Self {
         Self {
-            fps: if fps <= 24 { 24 } else { 30 },
+            fps: crate::encode::normalize_record_fps(fps),
             next_slot: None,
             skipped_total: 0,
         }
@@ -640,7 +637,8 @@ mod tests {
         pacer.reset();
         let resumed = pacer.poll(5_100_000).unwrap();
         assert_eq!(resumed.skipped_slots, 0);
-        // FPS di atas 30 dijepit ke 30 seperti encoder.
-        assert_eq!(FramePacer::new(60).fps(), 30);
+        // RC10: FPS di atas 30 kini nyata, bukan dijepit ke 30.
+        assert_eq!(FramePacer::new(60).fps(), 60);
+        assert_eq!(FramePacer::new(120).fps(), 120);
     }
 }

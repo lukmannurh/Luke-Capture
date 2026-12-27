@@ -81,8 +81,11 @@ if (-not (Test-Path $iscc)) { throw 'Inno Setup ISCC.exe not found' }
 $VersionNumeric = if ($Version -match '^(\d+\.\d+\.\d+)(?:-rc\.?(\d+))?$') {
   if ($Matches[2]) { "$($Matches[1]).$($Matches[2])" } else { "$($Matches[1]).0" }
 } else { throw "Versi tidak dikenali untuk VersionInfoVersion: $Version" }
-& $iscc "/DAppVersion=$Version" "/DAppVersionNumeric=$VersionNumeric" "/DSourceDir=$Dist" "/DOutputDir=$Out" (Join-Path $Root 'packaging\LukeCapture.iss') | Out-Host
+# RC10: warning ISCC fatal (0 warning gate).
+$isccOutput = & $iscc "/DAppVersion=$Version" "/DAppVersionNumeric=$VersionNumeric" "/DSourceDir=$Dist" "/DOutputDir=$Out" (Join-Path $Root 'packaging\LukeCapture.iss') 2>&1
+$isccOutput | Out-Host
 if ($LASTEXITCODE -ne 0) { throw 'Inno Setup build failed' }
+if ($isccOutput -match 'Warning:') { throw 'ISCC mengeluarkan warning (gate 0 warning)' }
 
 $setup = Join-Path $Out "$Base-setup.exe"
 $installDir = Join-Path $env:LOCALAPPDATA 'Programs\LukeCapture-CI-Test'
@@ -156,8 +159,12 @@ try {
   $msiProductVersion = $msiView.Fetch().StringData(1)
   # MSI hanya membandingkan 3 field pertama: RC dipetakan ke
   # field ketiga (2.0.0-rc9 -> 2.0.9.0), beda dari FileVersion exe.
+  # Skema MSI RC10: field ketiga = patch*100 + rc (final = +99),
+  # jadi final tidak lebih rendah dari RC sebelumnya.
   $MsiVersionExpected = if ($Version -match '^(\d+)\.(\d+)\.(\d+)(?:-rc\.?(\d+))?$') {
-    if ($Matches[4]) { "$($Matches[1]).$($Matches[2]).$($Matches[4]).0" } else { "$($Matches[1]).$($Matches[2]).$($Matches[3]).0" }
+    $patch = [int]$Matches[3]
+    $third = if ($Matches[4]) { $patch * 100 + [int]$Matches[4] } else { $patch * 100 + 99 }
+    "$($Matches[1]).$($Matches[2]).$third.0"
   } else { throw "Versi tidak dikenali: $Version" }
   Write-Host "MSI ProductVersion: $msiProductVersion (diharapkan $MsiVersionExpected)"
   if ($msiProductVersion -ne $MsiVersionExpected) { throw "MSI ProductVersion '$msiProductVersion' != '$MsiVersionExpected'" }

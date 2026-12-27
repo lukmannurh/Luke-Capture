@@ -489,3 +489,14 @@ Status: AWAITING PHYSICAL TEST on Windows 10 LTSC / Core i3 Gen 2.
 - Modern overlay: smooth dim, thin teal/white border, rounded corner handles, dimension pill, rounded loupe + crosshair + HEX/coordinate badge, floating pill mode bar with vector icons.
 - Performance: egui repaint not continuous while idle; overlay paint without full-screen buffer clones per frame; editor textures cached (updated only on change).
 - Update helper (`--update-helper`/`--portable-swap`) validates argument paths (.exe, absolute, valid location) and old helpers in %TEMP% are cleaned up after success/next start.
+
+## 21. v2.0.0-rc10 implementation status
+
+Status: AWAITING PHYSICAL TEST on Windows 10 LTSC / Core i3 Gen 2; not final, not code-signed.
+
+- Diagonal 1366x768 root cause: MF video processor aligns row pitch (NV12 1366 -> 1376, RGB32 -> 5472) while `MF_MT_DEFAULT_STRIDE` may be absent; the old fallback assumed tight stride. `effective_stride` now derives the real pitch from the sample buffer length (sign preserved for bottom-up), BT.709 above 720p / BT.601 below, odd NV12 dimensions rejected cleanly. CI encodes/exports 1366x768 and pixel-checks a vertical white|black boundary.
+- Check-for-Updates toast: `check_updates_now` saved settings through the toast-raising path; it now saves quietly and the update dialogs are modal with the toast cleared.
+- WSOLA +2.5 dB: four periodic Hann windows at hop W/4 sum to 2.0, the old divisor was 1.5. True correlation search (target = natural continuation, +/-128 frames, 512-frame compare), lookahead lag compensated (3840/1280/960 frames at 0.5x/1.5x/2x), per-segment reset on split exports, soft limiter instead of hard clamp, -40 dBFS noise gate, explicit 2.1/quad/5.0/5.1/6.1/7.1 downmix.
+- Save clipped at 1024x768: compact top bar needed 992 px of 972 px available in the copied state; slimmed to 970 px.
+- Image editor: stamps, duplicate/layer/free rotation, text styles, HSV+HEX color picker with recent colors, worker-thread Save/Copy/Pin, zoom-to-cursor + 100% button, selection restored by undo/redo. Video editor: contextual inspector, timeline zoom/ruler/waveform, even interactive crop, Space/J/K/L, post-export actions. Recording: real FPS snap 24/30/60/90/120, unified bitrate estimator, frozen pause timer from one `paused_total` source, human Review summary + Detail, partial recovery offered at Hub open, stale pin/sidecar sweeps, single-instance Hub mutex, hotkey suspend while overlay is open.
+- Installer/MSI/updater: MSI version scheme field3 = patch*100+rc (final patch*100+99; rc10 = 2.0.10.0), `AllowSameVersionUpgrades`, ISCC 0-warning gate, empty Captures folder removed on non-upgrade uninstall, updater asset-name sanitising + x64 setup filter + helper SHA-256 re-verification + download-folder path validation. Config tolerates UTF-8 BOM, clamps negatives, snaps countdown 0/3/5, never overwrites an existing `.bak`. CLI `--help` and arity validation for every mode.

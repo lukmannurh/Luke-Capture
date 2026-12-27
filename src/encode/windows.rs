@@ -80,7 +80,7 @@ struct ComGuard {
 }
 
 impl ComGuard {
-    fn acquire() -> Result<Self, String> {
+    pub(crate) fn acquire() -> Result<Self, String> {
         // SAFETY: COM/Media Foundation di thread ini; interface dimiliki lokal dan dilepas (Drop/Release) pada jalur yang sama, pointer buffer valid selama pemanggilan sinkron.
         unsafe {
             let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -115,10 +115,10 @@ impl Drop for ComGuard {
 /// writer/reader terakhir dilepas, tidak pernah di tengah writer lain.
 static MF_REFCOUNT: Mutex<usize> = Mutex::new(0);
 
-struct MfGuard;
+pub(crate) struct MfGuard;
 
 impl MfGuard {
-    fn acquire() -> Result<Self, String> {
+    pub(crate) fn acquire() -> Result<Self, String> {
         let mut count = MF_REFCOUNT
             .lock()
             .map_err(|_| "Kunci Media Foundation rusak".to_string())?;
@@ -948,10 +948,12 @@ fn encoder_parameters(config: WriterConfig) -> Option<IMFAttributes> {
             &CODECAPI_AVEncCommonRateControlMode,
             eAVEncCommonRateControlMode_PeakConstrainedVBR.0 as u32,
         );
-        let _ = attributes.SetUINT32(
-            &CODECAPI_AVEncCommonMaxBitRate,
-            config.video_bitrate_bps.saturating_mul(3) / 2,
-        );
+        let max_bitrate = config.video_bitrate_bps.saturating_mul(3) / 2;
+        crate::logging::log(&format!(
+            "mp4-writer: AVEncCommonMaxBitRate={max_bitrate} (rata-rata {})",
+            config.video_bitrate_bps
+        ));
+        let _ = attributes.SetUINT32(&CODECAPI_AVEncCommonMaxBitRate, max_bitrate);
         let _ = attributes.SetUINT32(&CODECAPI_AVEncMPVGOPSize, config.fps * 2);
         Some(attributes)
     }
@@ -1388,26 +1390,35 @@ fn run_encode_test_inner(
     path: &Path,
     scenario: EncodeTestScenario,
 ) -> Result<EncodeTestReport, String> {
-    const WIDTH: u32 = 640;
-    const HEIGHT: u32 = 360;
+    let (width, height) = match scenario {
+        EncodeTestScenario::VideoAudio1366 => (1366, 768),
+        _ => (640, 360),
+    };
     const FPS: u32 = 30;
     const FRAMES: i64 = 90; // 3 detik
     let audio_bitrate = match scenario {
         EncodeTestScenario::VideoOnly => None,
-        EncodeTestScenario::VideoAudio => Some(128_000),
+        _ => Some(128_000),
     };
-    let writer = Mp4Writer::new(path, WIDTH, HEIGHT, FPS, 1_500_000, audio_bitrate)?;
-    let mut nv12 = vec![128u8; (WIDTH * HEIGHT * 3 / 2) as usize];
+    let bitrate = super::estimate_bitrate_bps(width, height, FPS, 5_000_000.0);
+    let writer = Mp4Writer::new(path, width, height, FPS, bitrate, audio_bitrate)?;
+    let mut nv12 = vec![128u8; (width * height * 3 / 2) as usize];
     let mut pcm = vec![0u8; (48_000 / FPS * 4) as usize];
     for frame in 0..FRAMES {
-        for y in 0..HEIGHT as usize {
-            for x in 0..WIDTH as usize {
-                nv12[y * WIDTH as usize + x] = (16 + ((x + y + frame as usize * 4) % 220)) as u8;
+        for y in 0..height as usize {
+            for x in 0..width as usize {
+                nv12[y * width as usize + x] = if scenario == EncodeTestScenario::VideoAudio1366 {
+                    // Belah vertikal tajam: diagonal stride akan
+                    // menggeser batas tiap baris (uji piksel CI).
+                    if x < width as usize / 2 { 235 } else { 16 }
+                } else {
+                    (16 + ((x + y + frame as usize * 4) % 220)) as u8
+                };
             }
         }
         let timestamp = video_timestamp_for_slot(frame as u64, FPS);
         writer.write_video_nv12(&nv12, timestamp)?;
-        if scenario == EncodeTestScenario::VideoAudio {
+        if scenario != EncodeTestScenario::VideoOnly {
             let samples_per_frame = (48_000 / FPS) as usize;
             for i in 0..samples_per_frame {
                 let t = (frame as usize * samples_per_frame + i) as f64 / 48_000.0;
@@ -1423,7 +1434,7 @@ fn run_encode_test_inner(
         .finalize_validated()
         .map_err(|error| error.to_string())?;
     let validation = &report.validation;
-    let expected_audio = scenario == EncodeTestScenario::VideoAudio;
+    let expected_audio = scenario != EncodeTestScenario::VideoOnly;
     if validation.has_audio != expected_audio {
         return Err(format!(
             "Encode test {}: has_audio={} tidak sesuai skenario",
