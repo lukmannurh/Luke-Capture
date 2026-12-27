@@ -1,56 +1,56 @@
-# Luke Capture v2.0.0-rc9 — Checklist Uji Fisik
+# Luke Capture v2.0.0-rc9 — Physical Test Checklist
 
-Status: MENUNGGU UJI FISIK Windows 10 LTSC / Core i3 Gen 2 (rc9 belum diuji di perangkat fisik; CI hijau bukan bukti fisik).
+Status: AWAITING PHYSICAL TEST on Windows 10 LTSC / Core i3 Gen 2 (rc9 has not been tested on physical hardware; green CI is not physical proof).
 
-Target: Windows 10 LTSC, Intel Core i3 Gen 2, RAM 8 GB. Catat hasil dan screenshot bila gagal.
+Target: Windows 10 LTSC, Intel Core i3 Gen 2, 8 GB RAM. Record results and take screenshots on failure.
 
-## A. Paket dan tray
-- [ ] Verifikasi SHA-256 ZIP dan `LukeCapture.exe` dengan `Get-FileHash`.
-- [ ] Jalankan exe: tidak ada terminal hitam, ikon tray muncul <1 detik.
-- [ ] Jalankan lagi: tidak ada proses tray ganda.
-- [ ] Diamkan 60 detik: catat RAM idle Task Manager (target 15-40 MB).
-- [ ] Menu tray terbuka; Recent Captures benar.
+## A. Package and tray
+- [ ] Verify the SHA-256 of the ZIP and `LukeCapture.exe` with `Get-FileHash`.
+- [ ] Run the exe: no black terminal, tray icon appears in <1 second.
+- [ ] Run it again: no duplicate tray process.
+- [ ] Leave idle for 60 seconds: record idle RAM in Task Manager (target 15–40 MB).
+- [ ] Tray menu opens; Recent Captures is correct.
 
 ## B. Screenshot
-- [ ] Ctrl+Shift+S: loupe, dimensi, snap, Esc batal.
-- [ ] Ctrl+Shift+F, monitor tertentu, jendela tertentu.
-- [ ] PNG/JPEG/WebP terbuka; paste clipboard ke Paint/browser.
-- [ ] Scaling 100%, 125%, 150%: seleksi tepat, tidak bergeser.
-- [ ] Multi-monitor/koordinat negatif bila tersedia.
-- [ ] Kursor tampil/hilang sesuai konfigurasi; timer tunda bekerja.
+- [ ] Ctrl+Shift+S: loupe, dimensions, snap, Esc cancels.
+- [ ] Ctrl+Shift+F, a specific monitor, a specific window.
+- [ ] PNG/JPEG/WebP open correctly; clipboard paste into Paint/browser works.
+- [ ] Scaling 100%, 125%, 150%: selection is exact, no offset.
+- [ ] Multi-monitor/negative coordinates if available.
+- [ ] Cursor shown/hidden per configuration; delay timer works.
 
-## C. Editor gambar
-- [ ] Editor terbuka di Intel HD lama; tidak ada glyph kotak.
-- [ ] Panah/garis/persegi/lingkaran/pen/highlighter/teks/nomor.
-- [ ] Blur dan pixelate benar-benar menutup data sensitif.
-- [ ] Pilih/pindah/ubah warna/tebal/hapus objek; Ctrl+Z/Ctrl+Y.
-- [ ] Crop, rotate, flip, skala, padding; export PNG/JPEG/WebP dan Salin.
+## C. Image editor
+- [ ] Editor opens on old Intel HD; no box glyphs.
+- [ ] Arrow/line/rectangle/circle/pen/highlighter/text/number.
+- [ ] Blur and pixelate truly cover sensitive data.
+- [ ] Select/move/change color/thickness/delete objects; Ctrl+Z/Ctrl+Y.
+- [ ] Crop, rotate, flip, scale, padding; export PNG/JPEG/WebP and Copy.
 
-## D. Rekam
-- [ ] Ctrl+Shift+R mulai; toolbar Pause/Stop/Buang/Mic/Suara bekerja.
-- [ ] Rekam Hemat 720p30 selama 60 detik: catat CPU, FPS, drop frame.
-- [ ] Suara sistem dan mikrofon sinkron; mute/gain benar.
-- [ ] Cabut mikrofon saat rekam: tidak crash, stream sunyi.
-- [ ] Stop menghasilkan MP4 dapat diputar; file partial hilang.
-- [ ] Buat/kill proses saat rekam: pemulihan `.partial.mp4` ditawarkan jujur.
-- [ ] Toolbar tidak ikut terekam bila Windows >=2004; catat perilaku LTSC lama.
+## D. Recording
+- [ ] Ctrl+Shift+R starts; Pause/Stop/Discard/Mic/Sound toolbar works.
+- [ ] Record Eco 720p30 for 60 seconds: record CPU, FPS, dropped frames.
+- [ ] System sound and microphone in sync; mute/gain correct.
+- [ ] Unplug microphone while recording: no crash, silent stream.
+- [ ] Stop produces a playable MP4; partial file is removed.
+- [ ] Kill the process while recording: `.partial.mp4` recovery is offered honestly.
+- [ ] Toolbar is not recorded on Windows >= 2004; record behavior on older LTSC.
 
-## E. Editor video dan FFmpeg
-- [ ] Buka MP4 dari Recent Captures; preview/play/pause/scrub/frame step.
-- [ ] Trim, potong tengah, crop, mute/volume, speed; export MP4.
-- [ ] Tanpa FFmpeg: pesan jujur, tidak ada klaim lossless.
-- [ ] Tambahkan `ffmpeg.exe` manual: lossless trim, GIF, WebM, remux.
-- [ ] Batalkan export: child process bersih, file sumber utuh.
+## E. Video editor and FFmpeg
+- [ ] Open an MP4 from Recent Captures; preview/play/pause/scrub/frame step.
+- [ ] Trim, cut middle, crop, mute/volume, speed; export MP4.
+- [ ] Without FFmpeg: honest message, no lossless claim.
+- [ ] Add `ffmpeg.exe` manually: lossless trim, GIF, WebM, remux.
+- [ ] Cancel an export: child process cleaned up, source file intact.
 
-## F. Ketahanan
-- [ ] Folder output read-only/disk penuh: error jelas, tidak panic.
-- [ ] Monitor dicabut saat rekam: tidak crash.
-- [ ] `LukeCapture.exe --version` dan `--self-check` dari terminal.
+## F. Resilience
+- [ ] Read-only output folder/full disk: clear error, no panic.
+- [ ] Monitor unplugged while recording: no crash.
+- [ ] `LukeCapture.exe --version` and `--self-check` from a terminal.
 
 ## RC2 regression
-- [ ] Buka standalone .exe: Control Hub muncul, bukan diam di tray.
-- [ ] Klik shortcut kedua kali: Control Hub yang sama difokuskan.
-- [ ] Klik kiri tray: Control Hub; klik kanan: menu lengkap.
-- [ ] Drag overlay: tidak ada jejak/ghosting, satu border dan satu label.
-- [ ] Lepas drag: editor muncul dan toast tersimpan terlihat.
-- [ ] Setup.exe: tanpa UAC, terpasang di %LOCALAPPDATA%, shortcut Start Menu per-user, desktop tidak tercentang default.
+- [ ] Open the standalone .exe: Control Hub appears, not silent in tray.
+- [ ] Click the shortcut a second time: the same Control Hub is focused.
+- [ ] Left-click tray: Control Hub; right-click: full menu.
+- [ ] Drag overlay: no trails/ghosting, one border and one label.
+- [ ] Release drag: editor appears and saved toast is visible.
+- [ ] Setup.exe: no UAC, installs to %LOCALAPPDATA%, per-user Start Menu shortcut, desktop unchecked by default.
