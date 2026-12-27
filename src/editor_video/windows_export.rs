@@ -644,7 +644,10 @@ fn export_segments(
             };
             empty_reads = 0;
             if stream_index == layout.video_index {
-                if timestamp >= segment_end_hns {
+                // Frame tepat di akhir segmen (timestamp MF bisa
+                // 1 hns sebelum batas) adalah frame segmen
+                // berikutnya; menulisnya menambah 1 frame output.
+                if timestamp >= segment_end_hns - 100_000 {
                     video_done = true;
                     continue;
                 }
