@@ -639,9 +639,12 @@ fn export_segments(
                     video_done = true;
                     continue;
                 }
-                // Frame sebelum titik seek (keyframe) yang terlalu
-                // jauh dibuang; yang dekat dijepit ke awal segmen.
-                if timestamp < segment_start_hns - 5_000_000 {
+                // Frame sebelum titik seek (keyframe) dibuang;
+                // hanya frame dalam 1 interval frame sebelum awal
+                // segmen yang dijepit. Jendela 0,5 detik lama
+                // menulis ~15 frame duplikat per segmen (durasi
+                // export membengkak 1,13 -> 1,20 detik di CI).
+                if timestamp < segment_start_hns - 400_000 {
                     continue;
                 }
                 let clamped = timestamp.max(segment_start_hns);
