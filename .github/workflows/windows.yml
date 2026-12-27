@@ -412,7 +412,7 @@ jobs:
               $pct = 100.0 * [int64]$Matches[3] / ([int64]$Matches[1] * [int64]$Matches[2])
               Write-Host "thumbnail $mp4 non_black $([math]::Round($pct,1))%"
               if ($pct -le 50) { throw "thumbnail $mp4 non_black $pct% <= 50%" }
-            } else { throw "thumbnail $mp4: baris non_black tidak terbaca: $text" }
+            } else { throw "thumbnail ${mp4}: baris non_black tidak terbaca: $text" }
             Write-Host "Thumbnail $png $((Get-Item $png).Length) byte OK"
             $p = Start-Process -FilePath dist/LukeCapture.exe -ArgumentList @('--trim-test', $mp4Path) -PassThru -WindowStyle Hidden -RedirectStandardOutput trim-out.txt -RedirectStandardError trim-err.txt
             if (-not $p.WaitForExit(60000)) { $p.Kill(); throw "trim-test $mp4 timeout" }
