@@ -826,7 +826,7 @@ jobs:
               if (owner == (uint)pid && IsWindowVisible(hWnd)) {
                 var sb = new System.Text.StringBuilder(256);
                 GetWindowText(hWnd, sb, 256);
-                if (sb.ToString() == title) { found = hWnd; return false; }
+                if (sb.ToString().Contains(title)) { found = hWnd; return false; }
               }
               return true;
             }, IntPtr.Zero);
