@@ -553,6 +553,8 @@ fn export_segments(
     let kept_total_hns = (edit.kept_source_duration().as_nanos() / 100) as i64;
     let mut kept_before_hns: i64 = 0;
     let mut frames_written: u64 = 0;
+    let mut last_output_hns: i64 = 0;
+    let mut first_output_hns: i64 = -1;
     let mut stretch = StereoTimeStretch::new(speed);
     let mut audio_out_frames: u64 = 0;
     let volume = edit.effective_volume();
@@ -680,6 +682,10 @@ fn export_segments(
                 let output_hns =
                     ((kept_before_hns + (clamped - segment_start_hns)) as f64 / speed) as i64;
                 writer.write_video_nv12(&frame, output_hns)?;
+                if first_output_hns < 0 {
+                    first_output_hns = output_hns;
+                }
+                last_output_hns = output_hns;
                 frames_written += 1;
                 if kept_total_hns > 0 {
                     let done = kept_before_hns + (clamped - segment_start_hns);
@@ -761,7 +767,7 @@ fn export_segments(
         kept_before_hns += segment_end_hns - segment_start_hns;
     }
     crate::logging::log(&format!(
-        "export segments: frames={frames_written} audio_out_frames={audio_out_frames} expected_audio={expected_audio_out_frames} kept_hns={kept_total_hns} speed={speed}"
+        "export segments: frames={frames_written} audio_out_frames={audio_out_frames} expected_audio={expected_audio_out_frames} kept_hns={kept_total_hns} speed={speed} first_out={first_output_hns} last_out={last_output_hns}"
     ));
     if frames_written == 0 {
         return Err(tr(
