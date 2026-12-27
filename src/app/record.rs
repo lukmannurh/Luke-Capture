@@ -3059,11 +3059,14 @@ fn paint_toolbar(hwnd: HWND) {
             SelectObject(hdc, old_icon_pen);
             let _ = DeleteObject(icon_brush.into());
             let _ = DeleteObject(icon_pen.into());
+            // RC10: label tombol font kecil agar tidak terpotong
+            // tepi bawah pill / tertimpa level bar (screenshot CI).
+            SelectObject(hdc, small_font.into());
             let wide: Vec<u16> = label.encode_utf16().collect();
             let mut extent = SIZE::default();
             let _ = GetTextExtentPoint32W(hdc, &wide, &mut extent);
             let text_x = rect.left + (rect.right - rect.left - extent.cx) / 2;
-            let text_y = rect.bottom - s(16);
+            let text_y = rect.bottom - s(17);
             let _ = TextOutW(hdc, text_x, text_y, &wide);
             // Level bar under Mic/Suara.
             let level = match button {

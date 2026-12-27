@@ -980,6 +980,10 @@ jobs:
           )
           foreach ($shot in $shots) {
             Stop-Luke
+            # RC10: Hub menawarkan pemulihan .partial saat dibuka;
+            # sisa shot rekam tidak boleh memblokir shot Hub berikut.
+            Remove-Item 'record-out/*.partial.mp4' -Force -ErrorAction SilentlyContinue
+            Remove-Item (Join-Path $env:TEMP 'LukeCapture\review\*.partial.mp4') -Force -ErrorAction SilentlyContinue
             Write-CiConfig $shot
             $process = Start-Process -FilePath ci-app/LukeCapture.exe -ArgumentList $shot.Args -PassThru
             Start-Sleep -Seconds 4
