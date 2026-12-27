@@ -1,93 +1,130 @@
-# Luke Capture
+<div align="center">
+  <img src="assets/luke-capture.png" alt="Luke Capture app icon" width="96">
+  <h1>Luke Capture</h1>
+  <p><strong>Screenshot, screen recording, and editing in one lightweight native Windows app.</strong></p>
+  <p>Built in Rust. No Electron, no WebView2, no telemetry, and it closes completely when you close it.</p>
 
-## [⬇ Download Luke Capture untuk Windows 10/11 (Installer — Direkomendasikan)](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc9/LukeCapture-v2.0.0-rc9-windows-x64-setup.exe)
+  <p>
+    <a href="https://github.com/lukmannurh/Luke-Capture/releases/tag/v2.0.0-rc9"><img src="https://img.shields.io/badge/release-v2.0.0--rc9-teal?style=flat-square" alt="Release v2.0.0-rc9"></a>
+    <img src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-333?style=flat-square" alt="Platform: Windows 10 and 11">
+    <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-333?style=flat-square" alt="License: MIT"></a>
+    <img src="https://img.shields.io/badge/built%20with-Rust-dea584?style=flat-square" alt="Built with Rust">
+  </p>
 
-[Versi Portable langsung jalan tanpa install (.exe)](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc9/LukeCapture-v2.0.0-rc9-windows-x64.exe) · [Semua Format Download](https://github.com/lukmannurh/Luke-Capture/releases/tag/v2.0.0-rc9)
+  <p>
+    <a href="#download">Download</a> ·
+    <a href="#features">Features</a> ·
+    <a href="#installation">Installation</a> ·
+    <a href="#usage">Usage</a> ·
+    <a href="#building-from-source">Build from source</a> ·
+    <a href="#notes">Notes</a>
+  </p>
+</div>
 
-Status v2.0.0-rc9: **MENUNGGU UJI FISIK** di Windows 10 LTSC / Core i3 Gen 2 — belum final, belum di-code-sign. CI hijau bukan bukti uji perangkat fisik.
+> **Status:** v2.0.0-rc9 is awaiting physical testing on Windows 10 LTSC with a
+> Core i3 Gen 2. It is not final and not code-signed yet. Green CI is not
+> proof of physical device testing.
 
-### Cara Install & Pakai (Untuk Pemula)
-1. Klik tombol Download di atas, lalu buka file setup. Wizard menanyakan bahasa dulu (Bahasa Indonesia / English), lalu lokasi instalasi dan folder hasil.
-2. Jika layar biru SmartScreen muncul, klik **More info -> Run anyway**.
-3. Selesai install, buka Luke Capture dari Start Menu atau ikon tray.
-4. Klik **Ambil Area**, drag area layar, editor akan terbuka.
+## Why Luke Capture
 
-<details><summary>Detail teknis, arsitektur, build, dan checksum</summary>
+Most capture tools are either heavyweight suites or a web page in a hidden
+browser. Luke Capture is a single native Rust binary built to stay light on
+older hardware, including Windows 10 LTSC laptops in the Intel Core i3 Gen 2 /
+8 GB RAM class. Everything runs locally and offline. FFmpeg is never
+downloaded automatically, and by default nothing keeps running in the
+background after you close the app.
 
-# Luke Capture
+## Features
 
-Screenshot, screen recording, editor gambar, dan editor video ringan native Rust untuk Windows 10/11, termasuk Windows 10 LTSC dan laptop lama sekelas Intel Core i3 Gen 2 / RAM 8 GB.
+**Capture**
 
-Lokal/offline. Tanpa telemetri. Tanpa Electron/Tauri/WebView2. Tanpa auto-download FFmpeg.
+- **Area, window, monitor, or full screen:** a modern overlay with soft dim, dimension pill, rounded loupe with HEX/coordinate badge, window edge snapping, and Esc to cancel.
+- **Capture backends:** Windows Graphics Capture, then DXGI Desktop Duplication, then GDI BitBlt. Windows 10 LTSC 2019 and older builds fall back automatically.
+- **Output:** PNG, JPEG, or WebP, plus clipboard copy, toast, Recent Captures, delay timer, and cursor toggle. Screenshots do not auto-save by default; a file is written only when you save.
 
-## Fitur
+**Image editor**
 
-- Tidak berjalan diam-diam di latar belakang: tombol X menutup Luke Capture sepenuhnya secara default (`close_to_tray = false`). System tray + hotkey global hanya aktif bila toggle "Tetap aktif di system tray" di Pengaturan dinyalakan; "Jalankan saat Windows menyala" juga default mati.
-- Hotkey global dari konfigurasi (default `Ctrl+Shift+S` area, `Ctrl+Shift+F` layar penuh, `Ctrl+Shift+R` mulai/stop rekam, PrintScreen opsional), dengan deteksi konflik di Pengaturan.
-- Bahasa antarmuka Indonesia / English menyeluruh (`language = "id"` / `"en"`): Hub, Pengaturan, Pre-Record, Editor Gambar, Video Editor, Overlay, Toolbar Rekam, status pembaruan, dan dialog hasil/error.
-- Screenshot area dengan overlay modern: dim halus, border teal/putih, pill dimensi, loupe membulat + badge HEX/koordinat, floating pill mode bar berikon (Area/Jendela/Layar Penuh/Batal), snap tepi jendela, Esc batal; layar penuh; monitor tertentu; jendela tertentu.
-- Backend capture WGC -> DXGI Desktop Duplication -> GDI BitBlt. Windows 10 LTSC 2019/build lama otomatis turun ke DXGI/GDI.
-- PNG/JPEG/WebP, clipboard, toast, Recent Captures, timer tunda, toggle kursor.
-- Editor gambar non-destruktif, terbuka langsung maximized: crop, resize/skala, rotate, flip, garis, panah, persegi/lingkaran, pen, highlighter, teks inline langsung di kanvas, nomor langkah, blur, pixelate, undo/redo, zoom/pan, padding/bingkai, export dan copy. Warna lewat grid 16 preset + Warna Lain... + pipet (eyedropper) akurat dari gambar.
-- Recorder Media Foundation MP4 H.264/AAC dengan timestamp real-time (kecepatan hasil selalu 1x, anti slow-mo), resolusi native + bitrate tajam, hardware transform bila tersedia, fallback software, preset Hemat/Seimbang/Tajam, WASAPI system loopback + mikrofon (boost mic 0-300% + auto-boost/AGC ringan + soft limiter), floating toolbar Pause/Stop/Buang/Mic/Suara, file `.partial.mp4` dan pemulihan.
-- Editor video ala CapCut (header Kembali/Menu Utama, preview lega, timeline thumbnail + playhead): play/pause, scrub, trim, potong (split) + hapus bagian, crop interaktif di preview, mute/volume, kecepatan 0.5x-2x. **Export MP4 native Windows Media Foundation — trim, potong tengah, crop, volume, dan kecepatan jalan tanpa FFmpeg sama sekali.**
-- FFmpeg tetap opsional hanya untuk lossless trim, WebM, remux fragmented MP4/MKV. File sumber tidak ditimpa.
+- Non-destructive editing that opens maximized: crop, resize/scale, rotate, flip, line, arrow, rectangle/circle, pen, highlighter, inline text on the canvas, step numbers, blur, and pixelate.
+- Undo/redo, zoom/pan, padding/border, export, and copy. Colors come from a 16-preset grid, a custom picker, and an accurate eyedropper.
 
-## Cara pakai
+**Recording**
 
-1. Ekstrak ZIP portable.
-2. Jalankan `LukeCapture.exe`. Ikon muncul di system tray.
-3. Klik kanan ikon tray untuk screenshot, rekam, editor, Recent Captures, atau keluar.
-4. Salin `config.example.toml` menjadi `config.toml` di folder yang sama untuk mengubah folder output, format, hotkey PrintScreen, preset rekam, audio, countdown, dan kursor.
+- Media Foundation MP4 (H.264/AAC) with real-time timestamps, so output speed is always 1x with no slow motion.
+- Native resolution with sharp bitrate, hardware transform when available, software fallback, and Saver/Balanced/Sharp presets.
+- WASAPI system loopback plus microphone, with mic boost 0-300%, light auto-boost/AGC, and a soft limiter.
+- Floating Pause/Stop/Discard/Mic/Sound toolbar, `.partial.mp4` files, and recovery.
 
-Mode CLI: `--hub` (tambah `--settings` untuk langsung ke Pengaturan, mis. `--hub --settings`; `--settings` sendiri juga langsung membuka Pengaturan), `--tray`, `--overlay`, `--fullscreen`, `--monitor N`, `--window N`, `--editor file`, `--record`, `--video-editor file.mp4`, `--list-monitors`, `--list-windows`, `--version`, `--self-check`, `--check-update [stable|pre-release]` (hanya memeriksa pembaruan, tidak memasang).
+**Video editor**
 
-## Pembaruan dan penyimpanan
+- Thumbnail timeline with playhead: play/pause, scrub, trim, split and delete segments, interactive crop in the preview, mute/volume, and 0.5x-2x speed.
+- **Native MP4 export** through Windows Media Foundation: trim, middle cuts, crop, volume, and speed work without FFmpeg. FFmpeg stays optional for lossless trim, WebM, and remuxing fragmented MP4/MKV, and the source file is never overwritten.
 
-- Aplikasi dapat memeriksa pembaruan dari GitHub Releases (kanal `stable`/`pre-release`, dapat dimatikan lewat `check_updates_auto = false`). Unduhan hanya dipasang bila SHA-256-nya cocok dengan `SHA256SUMS` rilis; hash tidak cocok berarti berkas dihapus dan tidak dijalankan.
-- Upgrade installer menimpa versi lama di folder yang sama (satu entri di Apps & features, tanpa UAC). `config.toml` dan hasil capture/rekaman tidak ditimpa.
-- Installer wizard berbahasa Indonesia/English (dialog bahasa di awal, bahasa terpilih menjadi bahasa aplikasi pada instalasi baru; upgrade tidak menimpa `config.toml`): selamat datang, lokasi instalasi, lokasi folder hasil, tugas tambahan (pintasan Desktop opsional), ringkasan, selesai. Folder hasil default mengikuti folder instalasi (`<folder instalasi>\Captures` terpilih bila folder itu dapat ditulis dan bukan Program Files, mis. instalasi di `D:\`; `Pictures\Luke Capture` opsi kedua). Uninstall tidak menghapus screenshot/rekaman pengguna, termasuk yang disimpan di folder instalasi.
-- Screenshot TIDAK auto-simpan secara default (`auto_save_screenshots = false`): hasil disalin ke clipboard dan/atau dibuka di editor; file hanya ditulis saat Anda klik Simpan / Simpan Sebagai. Dialog Save As punya filter terpisah Gambar PNG / JPEG / WebP dan nama default `LukeCapture_YYYY-MM-DD_HH-mm-ss`.
-- Secara default setiap simpan menampilkan dialog Save As (`always_ask_save_location = true`) yang dibuka di folder terakhir (`last_save_folder`); matikan toggle itu untuk simpan langsung. Folder default adalah folder Pictures Windows (Known Folder, mengikuti pengalihan OneDrive) + `Luke Capture`.
-- Bila `config.toml` rusak, aplikasi membuat cadangan `config.toml.bak`, menampilkan error-nya, dan tidak menimpa pengaturan Anda sebelum Anda memilih Reset ke Default secara eksplisit.
-- Tema manual di Settings/config: `theme = "system" | "light" | "dark"`.
+**App behavior**
 
-## FFmpeg opsional
+- **No silent background running:** X closes the app completely by default (`close_to_tray = false`). Tray and global hotkeys exist only when you turn them on in Settings; run-at-startup is off by default too.
+- **Global hotkeys** when enabled: `Ctrl+Shift+S` area, `Ctrl+Shift+F` full screen, `Ctrl+Shift+R` start/stop recording, optional PrintScreen, with conflict detection in Settings.
+- **Indonesian and English** interface throughout (`language = "id"` / `"en"`), manual light/dark/system theme.
+- **Verified updates:** update checks against GitHub Releases can be disabled, and a download installs only when its SHA-256 matches the release `SHA256SUMS`.
 
-Export MP4 utama (trim/potong/crop/volume/kecepatan) native dan tidak butuh FFmpeg. Luke Capture tidak membundel dan tidak mengunduh FFmpeg; FFmpeg hanya untuk lossless trim/WebM/remux:
+## Download
 
-1. Unduh FFmpeg dari sumber resmi pilihan Anda.
-2. Letakkan `ffmpeg.exe` di folder yang sama dengan `LukeCapture.exe`, atau tambahkan foldernya ke PATH.
-3. Buka editor video. Status akan menunjukkan FFmpeg terdeteksi.
+| Format | Link |
+| --- | --- |
+| Installer, per-user, no UAC (recommended) | [LukeCapture-v2.0.0-rc9-windows-x64-setup.exe](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc9/LukeCapture-v2.0.0-rc9-windows-x64-setup.exe) |
+| Portable, runs directly | [LukeCapture-v2.0.0-rc9-windows-x64.exe](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc9/LukeCapture-v2.0.0-rc9-windows-x64.exe) |
+| Portable ZIP | [LukeCapture-v2.0.0-rc9-windows-x64.zip](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc9/LukeCapture-v2.0.0-rc9-windows-x64.zip) |
+| Portable 7z | [LukeCapture-v2.0.0-rc9-windows-x64.7z](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc9/LukeCapture-v2.0.0-rc9-windows-x64.7z) |
+| Portable tar.gz | [LukeCapture-v2.0.0-rc9-windows-x64.tar.gz](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc9/LukeCapture-v2.0.0-rc9-windows-x64.tar.gz) |
+| Checksums | [SHA256SUMS-v2.0.0-rc9.txt](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc9/SHA256SUMS-v2.0.0-rc9.txt) |
 
-Tanpa FFmpeg, aplikasi tidak mengklaim lossless trim; Export MP4 native tetap jalan penuh.
+All formats: [release v2.0.0-rc9](https://github.com/lukmannurh/Luke-Capture/releases/tag/v2.0.0-rc9).
 
-## Catatan Windows lama
+## Installation
 
-- Manifest Per-Monitor DPI Awareness V2 tertanam.
-- Static CRT: tidak membutuhkan `VCRUNTIME140.dll`.
-- Font sistem dipakai; tidak ada font bundel.
-- WGC interop membutuhkan Windows 10 1903/build 18362+. LTSC 2019 memakai DXGI/GDI.
-- Toolbar rekam dikecualikan dari capture hanya pada Windows 10 2004/build 19041+.
-- Jika OpenGL editor gagal di driver Intel HD lama, screenshot mentah tetap aman dan dapat disalin.
+1. Download the installer above and open it. The wizard asks for a language first (Bahasa Indonesia / English), then the install location and output folder.
+2. If the blue SmartScreen screen appears, click **More info -> Run anyway** (see the code-signing note below).
+3. Open Luke Capture from the Start Menu or the tray icon.
+4. Click **Capture Area** ("Ambil Area" in the Indonesian UI), drag over a screen area, and the editor opens.
 
-## Lisensi
+The installer upgrades in place in the same folder with one Apps & features
+entry and no UAC. `config.toml` and your captures/recordings are never
+overwritten, and uninstalling does not delete them. For the portable build,
+extract the ZIP and run `LukeCapture.exe`.
 
-MIT. Lihat `LICENSE`.
+## Usage
 
-## Unduh v2.0.0-rc9
+- Right-click the tray icon (when tray mode is enabled) for screenshot, recording, editor, Recent Captures, or exit.
+- Copy `config.example.toml` to `config.toml` next to the executable to change the output folder, format, PrintScreen hotkey, recording preset, audio, countdown, and cursor options. If `config.toml` is corrupt, the app backs it up as `config.toml.bak`, shows the error, and leaves your settings alone until you explicitly reset them.
+- Every save shows the Save As dialog by default (`always_ask_save_location = true`), opened at the last folder. The default folder is the Windows Pictures known folder (following OneDrive redirection) plus `Luke Capture`.
 
-- [Standalone portable langsung jalan (.exe)](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc9/LukeCapture-v2.0.0-rc9-windows-x64.exe)
-- [Installer Windows per-user tanpa UAC (setup.exe)](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc9/LukeCapture-v2.0.0-rc9-windows-x64-setup.exe)
-- [Portable lengkap (.zip)](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc9/LukeCapture-v2.0.0-rc9-windows-x64.zip)
-- [Portable hemat (.7z)](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc9/LukeCapture-v2.0.0-rc9-windows-x64.7z)
-- [Portable CLI (.tar.gz)](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc9/LukeCapture-v2.0.0-rc9-windows-x64.tar.gz)
-- [Checksum SHA256SUMS](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc9/SHA256SUMS-v2.0.0-rc9.txt)
+CLI modes: `--hub` (add `--settings` to open Settings directly), `--tray`,
+`--overlay`, `--fullscreen`, `--monitor N`, `--window N`, `--editor file`,
+`--record`, `--video-editor file.mp4`, `--list-monitors`, `--list-windows`,
+`--version`, `--self-check`, `--check-update [stable|pre-release]` (checks
+only, never installs). An unknown flag exits with an error on stderr and a
+non-zero exit code, without a GUI dialog.
 
-### Code-signing (jujur)
+## Building from source
 
-Binary Luke Capture **belum di-code-sign** (belum ada sertifikat Authenticode), jadi Windows SmartScreen dapat menampilkan "Windows protected your PC". Itu peringatan reputasi untuk binary baru/tanpa tanda tangan, bukan bukti file berbahaya. Bila Anda mengunduh dari halaman rilis resmi di atas dan SHA-256 file cocok dengan `SHA256SUMS` rilis yang sama, klik **More info -> Run anyway** untuk melanjutkan. Jangan jalankan file dari sumber lain. Penandatanganan Authenticode direkomendasikan dan direncanakan untuk rilis stabil `v2.0.0`.
+Windows with the MSVC toolchain and Rust stable:
 
-Menjalankan LukeCapture.exe tanpa argumen membuka Control Hub dan menutupnya dengan X menghentikan aplikasi sepenuhnya (default). Mode `--tray` hanya untuk yang mengaktifkan tray/hotkey global. Flag CLI tidak dikenal keluar dengan pesan error di stderr dan kode exit non-zero, tanpa dialog GUI.
+```powershell
+cargo build --release --locked --target x86_64-pc-windows-msvc
+cargo test --all-targets --locked --target x86_64-pc-windows-msvc
+```
 
-</details>
+The binary lands in `target/x86_64-pc-windows-msvc/release/LukeCapture.exe`.
+Official builds come from GitHub Actions on `windows-latest`; see
+`.github/workflows/windows.yml` and `.github/workflows/release.yml`.
+
+## Notes
+
+- **Code signing:** binaries are not code-signed yet (no Authenticode certificate), so SmartScreen may show "Windows protected your PC". That is a reputation warning for a new unsigned binary, not proof the file is harmful. Download only from the official release page, check the SHA-256 against the same release `SHA256SUMS`, then use **More info -> Run anyway**. Signing is planned for the stable `v2.0.0`.
+- **Older Windows:** embedded Per-Monitor DPI Awareness V2 manifest, static CRT (no `VCRUNTIME140.dll`), system fonts only. Windows Graphics Capture needs Windows 10 1903/build 18362+; LTSC 2019 uses DXGI/GDI. The recording toolbar is excluded from capture only on Windows 10 2004/build 19041+.
+- **Optional FFmpeg:** the main MP4 export is native and needs no FFmpeg. Luke Capture does not bundle or download it. For lossless trim/WebM/remux, put `ffmpeg.exe` next to `LukeCapture.exe` or on PATH; the video editor shows whether it was detected.
+- **OpenGL fallback:** if the editor OpenGL fails on an old Intel HD driver, the raw screenshot stays safe and can still be copied.
+- Architecture and testing records: [ARCHITECTURE.md](ARCHITECTURE.md), [TESTING-CHECKLIST.md](TESTING-CHECKLIST.md), [BENCHMARK-REPORT.md](BENCHMARK-REPORT.md), [DESIGN.md](DESIGN.md).
+
+## License
+
+MIT. See [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
