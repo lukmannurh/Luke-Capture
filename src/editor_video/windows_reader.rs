@@ -332,7 +332,11 @@ impl SourceReader {
                         error,
                     )
                 })?;
-            for _ in 0..120 {
+            // Seek MF mendarat di keyframe sebelum target; sampel
+            // pertama bisa jauh lebih awal (mis. kepala hitam 0,5
+            // detik). Lewati sampel yang timestamp-nya < target-50ms.
+            let target_hns = (time.as_nanos() / 100) as i64;
+            for _ in 0..240 {
                 let mut stream_index = 0;
                 let mut flags = 0;
                 let mut timestamp = 0;
@@ -360,6 +364,9 @@ impl SourceReader {
                     break;
                 }
                 let Some(sample) = sample else { continue };
+                if timestamp < target_hns - 500_000 {
+                    continue;
+                }
                 let buffer = sample.ConvertToContiguousBuffer().map_err(|error| {
                     open_error(
                         &self.path,
