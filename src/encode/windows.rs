@@ -324,7 +324,13 @@ impl Mp4Writer {
                     format!("{software_error} (hardware sebelumnya: {error})")
                 })?
             }
-            Err(error) => return Err(error),
+            Err(error) => {
+                // Software juga gagal (atau mode HardwareOnly): berkas
+                // parsial yang sudah dibuka create_inner tidak boleh
+                // tertinggal di folder hasil pengguna.
+                let _ = std::fs::remove_file(path);
+                return Err(error);
+            }
         };
         Ok(Self {
             path: path.to_path_buf(),

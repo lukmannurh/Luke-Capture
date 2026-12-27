@@ -181,6 +181,11 @@ var
     kembali ke halaman media tanpa mengubah folder tidak menimpa
     pilihan manual pengguna. }
   MediaAutoDir: String;
+  { RC11: folder Captures di bawah folder instalasi hanya dihapus
+    bila instalasi TIDAK selesai. Tanpa flag ini, DeinitializeSetup
+    menghapus folder yang baru ditulis ke config.toml pada instalasi
+    yang berhasil. }
+  MediaFolderKept: Boolean;
 
 function IsUpgradeInstall: Boolean;
 begin
@@ -330,12 +335,13 @@ begin
 end;
 
 { RC10: wizard dibatalkan -> folder Captures kosong yang
-  sempat dibuat halaman media dihapus lagi. }
+  sempat dibuat halaman media dihapus lagi.
+  RC11: jangan hapus bila instalasi selesai (MediaFolderKept). }
 procedure DeinitializeSetup;
 var
   CapturesDir: String;
 begin
-  if not WasUpgradeInstall then
+  if (not WasUpgradeInstall) and (not MediaFolderKept) then
   begin
     CapturesDir := AddBackslash(WizardDirValue) + 'Captures';
     if DirExists(CapturesDir) then
@@ -378,6 +384,9 @@ begin
   begin
     MediaDir := ExpandConstant('{app}\Captures');
     ForceDirectories(MediaDir);
+    { RC11: folder ini milik pengguna dan sudah dirujuk config.toml.
+      Tandai supaya DeinitializeSetup tidak menghapusnya. }
+    MediaFolderKept := True;
     EscapedDir := MediaDir;
     StringChangeEx(EscapedDir, '\', '\\', True);
     ConfigText := ConfigText + 'output_directory = "' + EscapedDir + '"' + #13#10;

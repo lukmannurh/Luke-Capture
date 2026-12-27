@@ -712,7 +712,7 @@ jobs:
             $wix = (Get-Command wix -ErrorAction Stop).Source
           }
           $msi = "release-assets/LukeCapture-v$version-windows-x64.msi"
-          & $wix build packaging\LukeCapture.wxs -o $msi | Out-Host
+          & $wix build packaging\LukeCapture.wxs -d ProductVersion=$numeric -o $msi | Out-Host
           if ($LASTEXITCODE -ne 0) { throw "WiX build gagal: $LASTEXITCODE" }
           # Baca ProductVersion langsung dari tabel Property MSI.
           $installer = New-Object -ComObject WindowsInstaller.Installer
