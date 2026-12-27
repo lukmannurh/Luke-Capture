@@ -481,6 +481,8 @@ jobs:
           if (-not $p.WaitForExit(180000)) { $p.Kill(); throw 'export-test-1366 timeout 180s' }
           $text = ((Get-Content export-out.txt -Raw -ErrorAction SilentlyContinue) + (Get-Content export-err.txt -Raw -ErrorAction SilentlyContinue))
           Write-Host "export-test-1366 (exit $($p.ExitCode)): $text"
+          $appLog = Join-Path $env:APPDATA 'LukeCapture\logs\luke-capture.log'
+          if (Test-Path $appLog) { Get-Content $appLog -Tail 5 | Write-Host }
           if ($text -match '0xC00D36B4') { throw 'export 1366 masih 0xC00D36B4' }
           if ($p.ExitCode -ne 0) { throw "export-test-1366 gagal: $text" }
           $probeJson = ffprobe -v error -show_entries stream=codec_type,codec_name,width,height,bit_rate,avg_frame_rate,nb_frames,duration -show_entries format=duration,size -of json $outPath

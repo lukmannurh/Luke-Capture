@@ -760,6 +760,9 @@ fn export_segments(
         }
         kept_before_hns += segment_end_hns - segment_start_hns;
     }
+    crate::logging::log(&format!(
+        "export segments: frames={frames_written} audio_out_frames={audio_out_frames} expected_audio={expected_audio_out_frames} kept_hns={kept_total_hns} speed={speed}"
+    ));
     if frames_written == 0 {
         return Err(tr(
             "Tidak ada frame video yang berhasil di-export",
