@@ -1,38 +1,38 @@
 # Luke Capture — Architecture Decision Record (M0)
 
-Status: dokumen keputusan awal (M0) + status implementasi; struktur modul di bawah mengikuti pohon kode aktual RC6.
-Tanggal audit: 23 Desember 2026.
-Nama “Luke Capture” masih provisional.
+Status: initial decision document (M0) + implementation status; the module structure below follows the actual RC6 code tree.
+Audit date: 23 December 2026.
+The name "Luke Capture" is still provisional.
 
-## 1. Hasil audit environment Flint
+## 1. Flint environment audit results
 
-Mesin kerja Flint saat ini adalah Linux x86_64, bukan Windows.
+Flint's current work machine is Linux x86_64, not Windows.
 
-| Item | Hasil |
+| Item | Result |
 |---|---|
 | OS | Linux x86_64 |
-| CPU yang terlihat | 4 vCPU |
-| RAM | 7,8 GiB |
-| Disk bebas home | sekitar 137 GiB |
+| Visible CPU | 4 vCPU |
+| RAM | 7.8 GiB |
+| Free home disk | about 137 GiB |
 | Git | 2.43.0 |
-| FFmpeg | 9.1, hanya untuk pengujian media di Linux |
-| Clang/GCC | tersedia |
-| rustc/cargo/rustup | belum terpasang |
-| target MSVC | belum tersedia |
-| Windows SDK | belum tersedia |
-| MinGW-w64 | belum tersedia |
-| Wine | belum tersedia |
-| winget | tidak tersedia di Linux |
-| cargo-bloat | belum tersedia |
+| FFmpeg | 9.1, for Linux media testing only |
+| Clang/GCC | available |
+| rustc/cargo/rustup | not installed yet |
+| MSVC target | not available yet |
+| Windows SDK | not available yet |
+| MinGW-w64 | not available yet |
+| Wine | not available yet |
+| winget | not available on Linux |
+| cargo-bloat | not available yet |
 
-Konsekuensi:
+Consequences:
 
-1. Kode inti dan unit test dapat dikembangkan di Linux.
-2. Build `.exe` membutuhkan toolchain Rust dan linker Windows.
-3. Uji tray, hotkey, WGC, DXGI, GDI, WASAPI, Media Foundation, DPI, dan multi-monitor yang sahih membutuhkan Windows asli.
-4. Mesin benchmark Intel Core i3 Gen 2 milik Lukman adalah target uji akhir, bukan mesin build utama yang ideal.
+1. Core code and unit tests can be developed on Linux.
+2. Building the `.exe` requires the Rust toolchain and a Windows linker.
+3. Valid testing of tray, hotkeys, WGC, DXGI, GDI, WASAPI, Media Foundation, DPI, and multi-monitor requires real Windows.
+4. Lukman's Intel Core i3 Gen 2 benchmark machine is the final test target, not the ideal primary build machine.
 
-Skill yang relevan dan sudah tersedia:
+Relevant skills already available:
 
 - `antislop`, `antislop-ui`, `antislop-code`, `antislop-human`
 - `frontend-design`
@@ -40,73 +40,73 @@ Skill yang relevan dan sudah tersedia:
 - `security-audit`
 - `unslop`
 
-Tidak ada skill khusus Rust Windows native yang terpasang.
+No dedicated native Windows Rust skill is installed.
 
-## 2. Keputusan stack final yang direkomendasikan
+## 2. Recommended final stack decision
 
-### Bahasa dan target
+### Language and target
 
 - Rust stable.
-- Target rilis utama: `x86_64-pc-windows-msvc`.
-- Build resmi dilakukan di Windows atau CI Windows agar linker, Windows SDK, resource compiler, dan pengujian API sesuai target.
-- Cross-compile dari Linux hanya jalur cadangan untuk pemeriksaan compile, bukan bukti aplikasi berjalan benar di Windows.
+- Primary release target: `x86_64-pc-windows-msvc`.
+- Official builds run on Windows or Windows CI so the linker, Windows SDK, resource compiler, and API testing match the target.
+- Cross-compiling from Linux is only a fallback path for compile checks, not proof the app runs correctly on Windows.
 
-Alasan MSVC dipilih:
+Why MSVC:
 
-- Paling selaras dengan Windows SDK dan Media Foundation.
-- Menghindari perbedaan ABI/linker MinGW pada COM dan WinRT.
-- Binary tidak membutuhkan runtime MinGW tambahan.
-- Resource `.rc`, manifest DPI, ikon, dan version info lebih lurus.
+- Best aligned with the Windows SDK and Media Foundation.
+- Avoids MinGW ABI/linker differences in COM and WinRT.
+- The binary needs no extra MinGW runtime.
+- `.rc` resources, DPI manifest, icon, and version info are more straightforward.
 
 ### UI
 
-Pilihan: **egui + eframe, renderer glow/OpenGL**.
+Choice: **egui + eframe, glow/OpenGL renderer**.
 
-Konfigurasi awal:
+Initial configuration:
 
 ```toml
 eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "accesskit"] }
 ```
 
-Versi persis dikunci di `Cargo.lock` setelah toolchain tersedia. Fitur `wgpu`, `wayland`, dan `x11` tidak diaktifkan untuk build Windows.
+Exact versions are locked in `Cargo.lock` once the toolchain is available. The `wgpu`, `wayland`, and `x11` features are not enabled for the Windows build.
 
-Alasan:
+Reasons:
 
-- Canvas anotasi vektor mudah dikendalikan langsung.
-- Tidak membutuhkan WebView2.
-- Renderer glow lebih ringan daripada wgpu untuk utilitas 2D.
-- Immediate mode cocok untuk overlay, editor, timeline, dan kontrol padat.
-- Aksesibilitas tetap dipertahankan melalui AccessKit.
+- The vector annotation canvas is easy to control directly.
+- No WebView2 required.
+- The glow renderer is lighter than wgpu for a 2D utility.
+- Immediate mode fits overlay, editor, timeline, and dense controls.
+- Accessibility is retained via AccessKit.
 
-Risiko:
+Risks:
 
-- iGPU Intel lama dan driver OpenGL dapat bermasalah.
-- egui yang selalu hidup di tray dapat melewati target RAM idle.
-- Font bawaan menambah ukuran binary.
+- Old Intel iGPU and OpenGL drivers may cause problems.
+- An always-alive egui in the tray could exceed the idle RAM target.
+- Bundled fonts increase binary size.
 
-Mitigasi arsitektur:
+Architectural mitigations:
 
-- Satu binary, beberapa mode proses:
-  - `--tray`: proses resident kecil berbasis Win32, tanpa membuat konteks egui/OpenGL.
-  - `--overlay`: proses overlay seleksi, hidup hanya selama pemilihan area.
-  - `--editor <file>`: proses editor gambar/video, hidup hanya saat editor dibuka.
-  - `--record`: proses perekaman dan floating toolbar.
-  - tanpa argumen: membuka Control Hub; tombol X menutup total secara default (`close_to_tray = false`, RC6). Mode tray hanya bila pengguna mengaktifkan toggle itu atau menjalankan `--tray`.
-- Proses tray hanya memegang tray icon, hotkey, konfigurasi, dan message loop Win32.
-- Editor dan overlay dibuat sebagai proses anak dari binary yang sama. Ini bukan aplikasi terpisah dari sisi pengguna.
-- Bila OpenGL gagal, overlay dan toolbar memakai jalur Win32/GDI sederhana. Editor menampilkan pesan pemulihan yang jelas dan tetap menyediakan export hasil screenshot tanpa anotasi.
-- Font sistem Windows dipakai bila memungkinkan. Font bawaan hanya dipertahankan bila hasil uji menunjukkan masalah glyph yang nyata.
+- One binary, several process modes:
+  - `--tray`: small Win32-based resident process, creates no egui/OpenGL context.
+  - `--overlay`: selection overlay process, lives only during area selection.
+  - `--editor <file>`: image/video editor process, lives only while the editor is open.
+  - `--record`: recording process and floating toolbar.
+  - no arguments: opens the Control Hub; the X button closes fully by default (`close_to_tray = false`, RC6). Tray mode only if the user enables that toggle or runs `--tray`.
+- The tray process holds only the tray icon, hotkeys, configuration, and the Win32 message loop.
+- Editor and overlay are child processes of the same binary. From the user's side this is not a separate application.
+- If OpenGL fails, overlay and toolbar use a simple Win32/GDI path. The editor shows a clear recovery message and still offers export of the screenshot without annotations.
+- Windows system fonts are used where possible. Bundled fonts are kept only if testing shows real glyph problems.
 
-### Alternatif UI yang ditolak
+### Rejected UI alternatives
 
-| Opsi | Keputusan | Alasan |
+| Option | Decision | Reason |
 |---|---|---|
-| iced | Ditolak | Renderer utama wgpu lebih berat untuk target iGPU lama; canvas dan overlay membutuhkan lebih banyak pekerjaan khusus. |
-| Slint | Ditolak | Software renderer menarik, tetapi lisensi dan model UI deklaratif kurang cocok untuk editor vektor bebas serta overlay Win32 tingkat rendah. |
-| Tauri/WebView2 | Ditolak | Bertentangan dengan target LTSC dan RAM idle. |
-| Win32 murni untuk semua UI | Ditolak sebagai UI utama | Paling ringan, tetapi editor vektor, timeline, zoom/pan, dan aksesibilitas akan jauh lebih lambat dibangun dan dirawat. Win32 tetap dipakai untuk tray, hotkey, overlay darurat, dan toolbar. |
+| iced | Rejected | Its main wgpu renderer is heavier for the old-iGPU target; canvas and overlay need more custom work. |
+| Slint | Rejected | The software renderer is attractive, but its license and declarative UI model fit a free-form vector editor and low-level Win32 overlay less well. |
+| Tauri/WebView2 | Rejected | Conflicts with the LTSC and idle-RAM targets. |
+| Pure Win32 for all UI | Rejected as main UI | Lightest, but a vector editor, timeline, zoom/pan, and accessibility would be far slower to build and maintain. Win32 is still used for tray, hotkeys, emergency overlay, and toolbar. |
 
-## 3. Arsitektur proses dan modul
+## 3. Process and module architecture
 
 ```text
 LukeCapture.exe --tray
@@ -118,150 +118,150 @@ LukeCapture.exe --tray
   └─ spawn --record
 
 --overlay
-  ├─ enumerasi monitor/jendela
-  ├─ seleksi region
+  ├─ monitor/window enumeration
+  ├─ region selection
   ├─ capture backend
-  └─ clipboard / save / kirim ke editor
+  └─ clipboard / save / send to editor
 
 --record
   ├─ capture thread
-  ├─ audio thread WASAPI
+  ├─ WASAPI audio thread
   ├─ bounded frame queue
-  ├─ encoder thread Media Foundation
-  └─ floating toolbar Win32
+  ├─ Media Foundation encoder thread
+  └─ Win32 floating toolbar
 
 --editor
-  ├─ editor gambar egui
-  └─ editor video egui + Media Foundation / FFmpeg opsional
+  ├─ egui image editor
+  └─ egui video editor + Media Foundation / optional FFmpeg
 ```
 
-Modul Rust (struktur aktual pohon kode saat ini):
+Rust modules (actual current code-tree structure):
 
 ```text
 src/
-  main.rs            (validasi CLI, mode headless, delegasi Windows)
+  main.rs            (CLI validation, headless modes, Windows delegation)
   lib.rs
-  config.rs          (config TOML, K1 .bak, bahasa ID/EN, parser hotkey,
-                      Known Folder Pictures)
-  paths.rs           (sanitasi nama file, filter Save As, batas MAX_PATH)
-  logging.rs         (log lokal berotasi)
+  config.rs          (TOML config, K1 .bak, ID/EN language, hotkey parser,
+                      Pictures Known Folder)
+  paths.rs           (file-name sanitization, Save As filters, MAX_PATH limit)
+  logging.rs         (rotating local log)
   self_check.rs
-  updater.rs         (GitHub Releases, WinHTTP, SHA-256, fallback proxy)
+  updater.rs         (GitHub Releases, WinHTTP, SHA-256, proxy fallback)
   utils.rs
   geometry.rs
   handoff.rs
   image_buffer.rs
   telemetry.rs
   app/
-    mod.rs           (definisi hotkey/zoom marker bersama)
-    windows.rs       (Hub, tray, overlay, Settings, dialog native)
-    record.rs        (pre-record, toolbar rekam, sesi rekaman)
+    mod.rs           (shared hotkey/zoom marker definitions)
+    windows.rs       (Hub, tray, overlay, Settings, native dialogs)
+    record.rs        (pre-record, recording toolbar, recording session)
   capture/
-    mod.rs           (kebijakan fallback backend)
+    mod.rs           (backend fallback policy)
     windows.rs       (WGC -> DXGI -> GDI)
   audio/
     mod.rs           (PCM/mix/resample)
-    windows.rs       (WASAPI loopback + mikrofon)
+    windows.rs       (WASAPI loopback + microphone)
   encode/
-    mod.rs           (argumen FFmpeg, preset, NV12)
+    mod.rs           (FFmpeg arguments, presets, NV12)
     windows.rs       (Media Foundation IMFSinkWriter/Source Reader)
   editor_image/
-    mod.rs           (model dokumen + operasi)
-    windows_ui.rs    (UI egui editor gambar)
+    mod.rs           (document model + operations)
+    windows_ui.rs    (egui image-editor UI)
   editor_video/
-    mod.rs           (model trim/operasi)
-    windows_reader.rs (preview Media Foundation Source Reader)
-    windows_ui.rs    (UI egui editor video)
-build.rs             (generate .rc VERSIONINFO + manifest dari versi Cargo)
+    mod.rs           (trim/operation model)
+    windows_reader.rs (Media Foundation Source Reader preview)
+    windows_ui.rs    (egui video-editor UI)
+build.rs             (generates .rc VERSIONINFO + manifest from Cargo version)
 packaging/           (LukeCapture.iss Inno Setup, LukeCapture.wxs WiX/MSI)
 ```
 
-Kode khusus Windows diisolasi dengan `#[cfg(windows)]`. Logika murni seperti koordinat, undo/redo, sanitasi nama file, preset, dan builder argumen FFmpeg tetap dapat diuji di Linux.
+Windows-specific code is isolated with `#[cfg(windows)]`. Pure logic such as coordinates, undo/redo, file-name sanitization, presets, and the FFmpeg argument builder remains testable on Linux.
 
-## 4. DPI dan koordinat
+## 4. DPI and coordinates
 
-- Manifest aplikasi memakai Per-Monitor DPI Awareness V2.
-- Semua koordinat capture disimpan dalam piksel fisik virtual desktop.
-- Konversi ke koordinat logis hanya terjadi di batas UI.
-- Setiap monitor dicatat sebagai:
-  - rectangle fisik,
-  - rectangle kerja,
+- The app manifest uses Per-Monitor DPI Awareness V2.
+- All capture coordinates are stored in physical virtual-desktop pixels.
+- Conversion to logical coordinates happens only at the UI boundary.
+- Each monitor is recorded as:
+  - physical rectangle,
+  - work rectangle,
   - DPI X/Y,
-  - skala,
+  - scale,
   - primary flag,
   - device name.
-- Region yang melewati dua monitor dengan skala berbeda tetap dihitung dalam ruang fisik.
-- Overlay dibuat per monitor atau satu jendela virtual desktop yang diuji khusus pada kombinasi skala 100%, 125%, dan 150%.
+- A region spanning two monitors with different scales is still computed in physical space.
+- The overlay is created per monitor, or as one virtual-desktop window tested specifically at 100%, 125%, and 150% scale combinations.
 
-## 5. Matriks fallback capture
+## 5. Capture fallback matrix
 
-| Prioritas | Backend | Syarat | Kegunaan | Fallback bila gagal |
+| Priority | Backend | Requirement | Use | Fallback on failure |
 |---|---|---|---|---|
-| 1 | Windows.Graphics.Capture | Windows 10 1903+ untuk `CreateForWindow`/`CreateForMonitor` | Monitor dan jendela, frame D3D11 | DXGI |
-| 2 | DXGI Desktop Duplication | D3D11 dan driver mendukung output duplication | Monitor, performa tinggi | GDI |
-| 3 | GDI BitBlt | Hampir semua Windows desktop | Screenshot dan recording darurat | Error manusiawi |
+| 1 | Windows.Graphics.Capture | Windows 10 1903+ for `CreateForWindow`/`CreateForMonitor` | Monitor and window, D3D11 frames | DXGI |
+| 2 | DXGI Desktop Duplication | D3D11 and a driver supporting output duplication | Monitor, high performance | GDI |
+| 3 | GDI BitBlt | Nearly all desktop Windows | Screenshot and emergency recording | Human-readable error |
 
-Catatan penting:
+Important notes:
 
-- WGC sendiri diperkenalkan lebih awal, tetapi interop Win32 untuk HWND/HMONITOR membutuhkan Windows 10 1903.
-- Windows 10 LTSC 2019 berbasis versi 1809 tidak dapat memakai jalur interop WGC tersebut. DXGI/GDI adalah jalur utama di sana.
-- WGC dapat menampilkan border kuning pada Windows 10. Penghapusan border bergantung versi Windows dan izin capture; aplikasi tidak boleh menjanjikan border hilang di semua sistem.
-- `WDA_EXCLUDEFROMCAPTURE` baru didukung Windows 10 versi 2004. Di versi lebih lama, toolbar dapat muncul sebagai kotak hitam atau tetap terlihat bergantung backend.
-- Capture jendela tertentu paling baik melalui WGC. DXGI dan GDI pada dasarnya menangkap desktop/monitor lalu memotong rectangle jendela, sehingga jendela yang tertutup jendela lain tidak dapat dipulihkan secara ajaib.
+- WGC itself was introduced earlier, but Win32 interop for HWND/HMONITOR requires Windows 10 1903.
+- Windows 10 LTSC 2019, based on version 1809, cannot use that WGC interop path. DXGI/GDI are the main paths there.
+- WGC may show a yellow border on Windows 10. Border removal depends on the Windows version and capture permission; the app must not promise the border disappears on every system.
+- `WDA_EXCLUDEFROMCAPTURE` is supported only from Windows 10 version 2004. On older versions the toolbar may appear as a black box or stay visible depending on the backend.
+- Capturing a specific window works best via WGC. DXGI and GDI essentially capture the desktop/monitor and crop the window rectangle, so a window covered by another window cannot be magically restored.
 
-## 6. Encoding dan crash safety
+## 6. Encoding and crash safety
 
-### Jalur utama
+### Main path
 
 - Windows Media Foundation `IMFSinkWriter`.
-- Output MP4 H.264 + AAC.
-- Input video NV12.
-- Hardware transform diaktifkan bila tersedia.
-- D3D11 device manager dipakai agar frame GPU tidak selalu turun ke CPU.
-- Fallback software H.264 bawaan Windows bila hardware encoder tidak tersedia.
+- MP4 output, H.264 + AAC.
+- NV12 video input.
+- Hardware transform enabled when available.
+- D3D11 device manager used so GPU frames do not always come down to CPU.
+- Built-in Windows software H.264 fallback when no hardware encoder is available.
 
-### Batasan crash-safe
+### Crash-safe limits
 
-MP4 biasa membutuhkan finalisasi. `IMFSinkWriter` tidak boleh diasumsikan menghasilkan fragmented MP4 yang tahan crash pada semua Windows.
+A regular MP4 needs finalization. `IMFSinkWriter` must not be assumed to produce crash-resistant fragmented MP4 on every Windows.
 
-Strategi yang jujur:
+Honest strategy:
 
-1. Rekam ke file sementara `.partial.mp4`.
-2. Flush berkala sejauh API mengizinkan.
-3. Saat stop normal, panggil `Finalize`, verifikasi file, lalu rename atomik ke nama akhir.
-4. Bila proses mati sebelum finalisasi, aplikasi menawarkan pemulihan file parsial, tetapi tidak menjamin semua player dapat membukanya.
-5. Bila FFmpeg tersedia, mode crash-safe kuat dapat memakai fragmented MP4 atau MKV sementara lalu remux stream-copy.
-6. Segmentasi berkala dapat dipertimbangkan setelah M3 bila hasil uji menunjukkan file parsial Media Foundation tidak dapat dipulihkan.
+1. Record to a temporary `.partial.mp4` file.
+2. Flush periodically as far as the API allows.
+3. On normal stop, call `Finalize`, verify the file, then atomically rename to the final name.
+4. If the process dies before finalization, the app offers partial-file recovery, but does not guarantee every player can open it.
+5. If FFmpeg is available, a strong crash-safe mode can use fragmented MP4 or temporary MKV, then remux stream-copy.
+6. Periodic segmentation can be considered after M3 if testing shows Media Foundation partial files cannot be recovered.
 
-Jadi, “crash-safe penuh tanpa FFmpeg” adalah target uji, bukan klaim M0.
+So "full crash safety without FFmpeg" is a test target, not an M0 claim.
 
 ### Audio
 
-- WASAPI loopback untuk system audio.
-- WASAPI capture untuk mikrofon.
-- Resample dan mix ke PCM float/stereo sebelum AAC.
-- Gain dan mute terpisah.
-- Device hilang ditangani sebagai stream sunyi sementara, bukan crash.
-- Timestamp memakai clock monotonik yang sama dengan video.
+- WASAPI loopback for system audio.
+- WASAPI capture for the microphone.
+- Resample and mix to float/stereo PCM before AAC.
+- Separate gain and mute.
+- A lost device is handled as a temporary silent stream, not a crash.
+- Timestamps use the same monotonic clock as video.
 
-## 7. Threading dan backpressure
+## 7. Threading and backpressure
 
-- UI thread tidak melakukan encode atau capture berat.
-- Capture thread menghasilkan frame dengan timestamp.
-- Audio thread menghasilkan blok PCM dengan timestamp.
-- Encoder thread adalah satu-satunya pemilik `IMFSinkWriter`.
-- Kanal frame dibatasi, misalnya 3–5 frame.
-- Bila encoder tertinggal:
-  - frame video tertua yang belum diproses dapat dibuang,
-  - timestamp frame berikutnya tetap dipertahankan,
-  - statistik drop diperbarui,
-  - audio tidak dibuang sembarangan karena merusak sinkronisasi.
-- Texture dan buffer dipakai ulang melalui pool kecil.
-- Dimensi encoder selalu genap. Region ganjil dipotong atau di-pad satu piksel sesuai preset, dan pilihan itu dicatat dalam metadata sesi.
+- The UI thread does no heavy encode or capture work.
+- The capture thread produces timestamped frames.
+- The audio thread produces timestamped PCM blocks.
+- The encoder thread is the sole owner of `IMFSinkWriter`.
+- The frame channel is bounded, e.g. 3–5 frames.
+- If the encoder falls behind:
+  - the oldest unprocessed video frame may be dropped,
+  - the next frame's timestamp is preserved,
+  - drop statistics are updated,
+  - audio is not dropped carelessly, as that breaks sync.
+- Textures and buffers are reused via a small pool.
+- Encoder dimensions are always even. An odd region is cropped or padded by one pixel per preset, and that choice is recorded in session metadata.
 
-## 8. Editor gambar
+## 8. Image editor
 
-Model dokumen non-destruktif:
+Non-destructive document model:
 
 ```text
 Document
@@ -274,81 +274,81 @@ Document
   redo_stack
 ```
 
-Objek vektor:
+Vector objects:
 
-- garis,
-- panah,
-- persegi,
-- lingkaran/elips,
-- pen bebas,
+- line,
+- arrow,
+- rectangle,
+- circle/ellipse,
+- freehand pen,
 - highlighter,
-- teks,
-- nomor langkah,
+- text,
+- step number,
 - blur region,
 - pixelate region.
 
-Blur dan pixelate disimpan sebagai objek region. Saat export, efek diterapkan dari gambar dasar agar dapat dipindah sebelum export.
+Blur and pixelate are stored as region objects. On export, the effect is applied from the base image so it can be moved before export.
 
 Export:
 
-- PNG melalui encoder PNG cepat.
-- JPEG dengan kualitas dapat diatur.
+- PNG via a fast PNG encoder.
+- JPEG with adjustable quality.
 - WebP lossless/lossy.
-- Clipboard memakai format bitmap Windows dan PNG bila aplikasi tujuan mendukungnya.
+- Clipboard uses the Windows bitmap format and PNG where the target app supports it.
 
-Crate gambar dipilih setelah uji ukuran binary. Hindari crate `image` dengan semua format aktif.
+Image crates are chosen after binary-size testing. Avoid the `image` crate with all formats enabled.
 
-## 9. Editor video
+## 9. Video editor
 
-Tahap awal:
+Initial stage:
 
-- Preview melalui Media Foundation Source Reader.
-- Timeline trim dan cut non-destruktif.
-- Lossless trim hanya dijanjikan bila FFmpeg tersedia dan stream-copy berhasil diverifikasi.
-- Tanpa FFmpeg, trim melalui Media Foundation berarti re-encode.
-- Crop, speed, volume, dan GIF selalu re-encode.
-- GIF memakai palette generation bila FFmpeg tersedia; fallback internal hanya bila ukuran dan kualitas terbukti layak.
+- Preview via Media Foundation Source Reader.
+- Non-destructive timeline trim and cut.
+- Lossless trim is promised only when FFmpeg is available and stream-copy is verified successful.
+- Without FFmpeg, trim via Media Foundation means re-encode.
+- Crop, speed, volume, and GIF always re-encode.
+- GIF uses palette generation when FFmpeg is available; an internal fallback only if size and quality prove acceptable.
 
-Operasi eksternal:
+External operations:
 
-- `std::process::Command` dengan `.arg()` terpisah.
-- Tidak memakai shell.
-- Path FFmpeg divalidasi.
-- Checksum wajib untuk unduhan opsional.
-- File sementara hanya dihapus setelah output lolos probe/verifikasi.
+- `std::process::Command` with separate `.arg()` calls.
+- No shell.
+- FFmpeg path is validated.
+- Checksum mandatory for optional downloads.
+- Temporary files are deleted only after the output passes probe/verification.
 
-## 10. Konfigurasi dan keamanan
+## 10. Configuration and security
 
-- Konfigurasi TOML portable di samping executable bila folder dapat ditulis.
-- Fallback ke `%APPDATA%\LukeCapture\config.toml` bila folder aplikasi read-only.
-- Nama file disanitasi untuk karakter ilegal Windows, reserved names, path traversal, dan tabrakan nama.
-- Log lokal berotasi, tanpa konten layar, clipboard, nama jendela sensitif, atau path pribadi berlebihan.
-- Tidak ada telemetri.
-- Tidak ada upload.
-- Tidak ada auto-download FFmpeg tanpa persetujuan eksplisit dan checksum.
+- Portable TOML configuration beside the executable if the folder is writable.
+- Fallback to `%APPDATA%\LukeCapture\config.toml` if the app folder is read-only.
+- File names are sanitized for illegal Windows characters, reserved names, path traversal, and name collisions.
+- Rotating local log, without screen content, clipboard, sensitive window titles, or excessive personal paths.
+- No telemetry.
+- No uploads.
+- No FFmpeg auto-download without explicit consent and a checksum.
 
-## 11. Budget performa dan cara membuktikannya
+## 11. Performance budget and how to prove it
 
-Target berikut adalah budget, bukan klaim:
+The targets below are a budget, not a claim:
 
-| Metrik | Target |
+| Metric | Target |
 |---|---:|
-| Binary inti | 10–25 MB |
-| RAM tray idle | 15–40 MB |
-| Startup tray | <1 detik di perangkat modern |
-| Rekam hemat | 720p 24/30 FPS, UI tetap responsif |
+| Core binary | 10–25 MB |
+| Tray idle RAM | 15–40 MB |
+| Tray startup | <1 second on a modern device |
+| Eco recording | 720p 24/30 FPS, UI stays responsive |
 
-Pengukuran wajib:
+Mandatory measurements:
 
-- Ukuran `.exe` dan DLL pendamping.
-- Working set dan private bytes proses tray setelah 60 detik idle.
-- Waktu dari proses dimulai sampai tray dan hotkey aktif.
-- CPU rata-rata dan puncak selama rekam 720p30 selama 60 detik.
-- FPS aktual, frame drop, ukuran file per menit.
-- RAM puncak screenshot, editor, dan record.
-- Verifikasi PNG/JPEG/WebP/MP4/GIF dengan decoder independen.
+- `.exe` size and accompanying DLLs.
+- Tray process working set and private bytes after 60 seconds idle.
+- Time from process start until tray and hotkeys are active.
+- Average and peak CPU during 60 seconds of 720p30 recording.
+- Actual FPS, dropped frames, file size per minute.
+- Peak RAM for screenshot, editor, and record.
+- PNG/JPEG/WebP/MP4/GIF verification with an independent decoder.
 
-Profil rilis awal:
+Initial release profile:
 
 ```toml
 [profile.release]
@@ -359,181 +359,133 @@ panic = "abort"
 strip = true
 ```
 
-Profil `opt-level = "s"` dan override kecepatan untuk modul pixel/encode hanya dipakai bila benchmark menunjukkan kebutuhan nyata.
+An `opt-level = "s"` profile and speed overrides for pixel/encode modules are used only if benchmarks show a real need.
 
-## 12. Urutan implementasi
+## 12. Implementation order
 
-### M1 — Foundation dan screenshot
+### M1 — Foundation and screenshot
 
-1. Skeleton workspace dan mode proses.
-2. Manifest DPI V2, ikon, version info.
-3. Tray Win32 dan hotkey.
-4. Konfigurasi TOML.
-5. Enumerasi monitor/jendela.
-6. GDI screenshot sebagai jalur paling kompatibel.
+1. Workspace skeleton and process modes.
+2. DPI V2 manifest, icon, version info.
+3. Win32 tray and hotkeys.
+4. TOML configuration.
+5. Monitor/window enumeration.
+6. GDI screenshot as the most compatible path.
 7. DXGI screenshot.
 8. WGC screenshot.
-9. Overlay region.
-10. Clipboard dan save PNG/JPEG/WebP.
-11. Unit test koordinat, sanitasi path, dan dimensi genap.
+9. Region overlay.
+10. Clipboard and PNG/JPEG/WebP save.
+11. Unit tests for coordinates, path sanitization, and even dimensions.
 
-GDI dikerjakan lebih dulu untuk membuktikan alur ujung-ke-ujung di Windows lama, walaupun prioritas runtime tetap WGC → DXGI → GDI.
+GDI is done first to prove the end-to-end flow on old Windows, even though runtime priority stays WGC → DXGI → GDI.
 
-### M2 — Editor gambar
+### M2 — Image editor
 
-Model objek, canvas, tools, blur/pixelate, undo/redo, crop/resize/rotate/flip, export.
+Object model, canvas, tools, blur/pixelate, undo/redo, crop/resize/rotate/flip, export.
 
 ### M3 — Recorder
 
-Capture video, WASAPI, Media Foundation, preset, toolbar, statistik drop, pemulihan file parsial.
+Video capture, WASAPI, Media Foundation, presets, toolbar, drop statistics, partial-file recovery.
 
-### M4 — Editor video
+### M4 — Video editor
 
-Preview, timeline, trim/cut, crop, audio, speed, export MP4/GIF/WebM opsional.
+Preview, timeline, trim/cut, crop, audio, speed, optional MP4/GIF/WebM export.
 
 ### M5 — Hardening
 
-Benchmark, audit dependency, cargo bloat, uji LTSC, uji i3 Gen 2, dokumentasi rilis portable.
+Benchmarks, dependency audit, cargo bloat, LTSC testing, i3 Gen 2 testing, portable release documentation.
 
-## 13. Keputusan yang masih membutuhkan persetujuan Lukman
+## 13. Decisions still needing Lukman's approval
 
-1. Memasang Rust toolchain di mesin Flint dan/atau menyiapkan build Windows.
-2. Menentukan mesin build resmi:
-   - PC Windows Lukman,
+1. Installing the Rust toolchain on Flint's machine and/or preparing a Windows build.
+2. Choosing the official build machine:
+   - Lukman's Windows PC,
    - GitHub Actions Windows,
-   - cross-compile Linux sebagai jalur sementara.
-3. Nama final aplikasi.
-4. Mode antislop untuk UI: `during` atau `after`.
-5. Apakah proses tray terpisah dari editor diterima. Rekomendasi teknis: diterima, karena itu cara paling realistis mencapai RAM idle rendah.
+   - Linux cross-compile as a temporary path.
+3. Final app name.
+4. Antislop mode for UI: `during` or `after`.
+5. Whether a tray process separate from the editor is accepted. Technical recommendation: accepted, because it is the most realistic way to reach low idle RAM.
 
-## 14. Rekomendasi M0
+## 14. M0 recommendation
 
-Rating stack yang direkomendasikan: **8,5/10**.
+Recommended stack rating: **8.5/10**.
 
-Kekuatan:
+Strengths:
 
 - Native Rust.
-- Tanpa WebView2.
-- Tray benar-benar ringan.
-- Fallback capture realistis untuk LTSC dan iGPU lama.
-- Media Foundation menghindari bundle FFmpeg besar.
+- No WebView2.
+- A genuinely light tray.
+- Realistic capture fallback for LTSC and old iGPUs.
+- Media Foundation avoids a large FFmpeg bundle.
 
-Kelemahan yang harus diakui:
+Weaknesses to acknowledge:
 
-- Multi-proses menambah kompleksitas IPC dan pengujian.
-- OpenGL lama tetap berisiko.
-- Crash-safe MP4 tanpa FFmpeg belum terbukti.
-- Editor video lossless bergantung FFmpeg opsional.
-- Semua klaim performa menunggu build dan benchmark Windows asli.
+- Multi-process adds IPC and testing complexity.
+- Old OpenGL remains a risk.
+- Crash-safe MP4 without FFmpeg is unproven.
+- Lossless video editing depends on optional FFmpeg.
+- All performance claims await a real Windows build and benchmark.
 
-## 15. Verifikasi M1
+## 15. M1 verification
 
-- Rust stable terpasang di mesin Flint: rustc/cargo 1.100.1, clippy dan rustfmt tersedia.
-- Target `x86_64-pc-windows-msvc` ditambahkan untuk `cargo check` dan clippy lintas platform.
-- eframe/egui stabil terbaru yang terverifikasi melalui cargo/crates.io: 0.38.1, MSRV 1.95.
-- windows crate stabil terbaru yang terverifikasi: 0.101.0, MSRV 1.85.
-- eframe dikonfigurasi `default-features = false`, fitur `glow`, `accesskit`, dan `system_fonts`. `default_fonts` tidak diaktifkan pada M1 agar binary tidak membawa font bawaan sebelum benchmark membuktikan kebutuhannya.
-- egui_glow 0.38.1 memiliki jalur shader GLSL 120 dan fallback VAO untuk OpenGL lama. Intel HD Graphics 2000/3000 secara spesifikasi berada di atas kebutuhan shader tersebut, tetapi kualitas driver Windows lama tetap wajib diuji di perangkat asli.
-- Tray memakai Named Mutex `Local\LukeCapture.Tray.SingleInstance`.
-- Serah-terima capture ke editor memakai file state TOML sementara. Guard cleanup menghapus state dan media sementara bila editor gagal dibuka atau proses editor berakhir sebelum mengambil kepemilikan.
-- Workflow GitHub Actions Windows disiapkan, tetapi belum berjalan sampai proyek di-push ke repository GitHub.
+- Rust stable installed on Flint's machine: rustc/cargo 1.100.1, clippy and rustfmt available.
+- Target `x86_64-pc-windows-msvc` added for cross-platform `cargo check` and clippy.
+- Latest verified stable eframe/egui via cargo/crates.io: 0.38.1, MSRV 1.95.
+- Latest verified stable windows crate: 0.101.0, MSRV 1.85.
+- eframe configured with `default-features = false`, features `glow`, `accesskit`, and `system_fonts`. `default_fonts` is not enabled in M1 so the binary carries no bundled font before benchmarks prove the need.
+- egui_glow 0.38.1 has a GLSL 120 shader path and VAO fallback for old OpenGL. Intel HD Graphics 2000/3000 are, on specification, above that shader requirement, but old Windows driver quality must still be tested on real hardware.
+- The tray uses the Named Mutex `Local\LukeCapture.Tray.SingleInstance`.
+- Capture handoff to the editor uses a temporary TOML state file. A cleanup guard deletes the state and temporary media if the editor fails to open or the editor process ends before taking ownership.
+- A Windows GitHub Actions workflow is prepared, but has not run until the project is pushed to a GitHub repository.
 
-## 16. Agenda M2 yang dicatat, belum dikerjakan
+## 16. Recorded M2 agenda, not yet done
 
-- (Selesai) Kode Windows dipecah ke submodul `app/`, `capture/`, `editor_image/`, dan modul terkait.
-- Tambahkan ikon `.ico` untuk executable dan system tray.
-- Gunakan ikon vektor egui, bukan simbol atau emoji Unicode, agar aman di Windows 10 LTSC tanpa `default_fonts`.
-- Evaluasi ulang ukuran binary dan glyph font sistem setelah hasil uji fisik M1.
-- Pastikan fallback OpenGL/glow pada driver Intel HD lama jelas dan tidak crash.
+- (Done) Windows code split into `app/`, `capture/`, `editor_image/` submodules and related modules.
+- Add an `.ico` icon for the executable and system tray.
+- Use egui vector icons, not Unicode symbols or emoji, to stay safe on Windows 10 LTSC without `default_fonts`.
+- Re-evaluate binary size and system-font glyphs after M1 physical test results.
+- Ensure the OpenGL/glow fallback on old Intel HD drivers is clear and does not crash.
 
-## 17. Status implementasi v1.0.0-rc1
+## 17. v1.0.0-rc1 implementation status
 
-- Kode Windows sudah dipecah: `src/app/` (tray/overlay/record), `src/capture/` (kebijakan + WGC/DXGI/GDI), `src/editor_image/` (model + UI egui), `src/editor_video/` (model + Source Reader + UI), `src/audio/` (PCM/mix/resample + WASAPI), `src/encode/` (argumen FFmpeg + Media Foundation writer).
-- Ikon `.ico` tertanam lewat `build.rs`/`embed-resource`; toolbar editor memakai ikon vektor painter egui.
-- Capture screenshot dan video memakai rantai WGC -> DXGI -> GDI dengan deteksi build OS.
-- Recorder: thread capture/audio/encoder terpisah, bounded channel 4 packet, drop frame terkontrol, timestamp monotonik aktif, NV12, Media Foundation H.264/AAC, WASAPI loopback/mikrofon, floating toolbar.
-- Editor video: Media Foundation Source Reader untuk preview; FFmpeg opsional tanpa bundle/auto-download untuk lossless trim/GIF/WebM/remux.
-- Keamanan: argumen proses eksternal terpisah, sanitasi nama file, log lokal berotasi tanpa konten layar/clipboard, static CRT, manifest Per-Monitor DPI V2, tanpa telemetri.
-- Batas jujur: CI membuktikan compile, unit test, smoke test, dan audit binary. Tray interaktif, hotkey, DPI fisik, OpenGL iGPU lama, mikrofon fisik, multi-monitor, dan performa i3 Gen 2 tetap MENUNGGU UJI FISIK.
+- Windows code is split: `src/app/` (tray/overlay/record), `src/capture/` (policy + WGC/DXGI/GDI), `src/editor_image/` (model + egui UI), `src/editor_video/` (model + Source Reader + UI), `src/audio/` (PCM/mix/resample + WASAPI), `src/encode/` (FFmpeg arguments + Media Foundation writer).
+- `.ico` icon embedded via `build.rs`/`embed-resource`; the editor toolbar uses egui painter vector icons.
+- Screenshot and video capture use the WGC -> DXGI -> GDI chain with OS build detection.
+- Recorder: separate capture/audio/encoder threads, bounded channel of 4 packets, controlled frame dropping, active monotonic timestamps, NV12, Media Foundation H.264/AAC, WASAPI loopback/microphone, floating toolbar.
+- Video editor: Media Foundation Source Reader for preview; optional FFmpeg without bundle/auto-download for lossless trim/GIF/WebM/remux.
+- Security: separate external-process arguments, file-name sanitization, rotating local log without screen/clipboard content, static CRT, Per-Monitor DPI V2 manifest, no telemetry.
+- Honest limit: CI proves compilation, unit tests, smoke tests, and binary audit. Interactive tray, hotkeys, physical DPI, old-iGPU OpenGL, physical microphone, multi-monitor, and i3 Gen 2 performance remain AWAITING PHYSICAL TEST.
 
-## 18. Status implementasi v2.0.0-rc6 (bagian config/updater/CLI/packaging)
+## 18. v2.0.0-rc6 implementation status (config/updater/CLI/packaging)
 
-- Anti-background: `close_to_tray = false` (default), `run_at_startup = false`
-  (default, tanpa entri Startup/Run/Service/Task dari installer), dan
-  `auto_save_screenshots = false` (default) di `config.rs`.
-- K1: config TOML rusak menghasilkan `config.toml.bak` + dialog error;
-  `Config::save` menolak menimpa file rusak, hanya Reset eksplisit yang
-  boleh menulis ulang (`Config::load_or_report`, `reset_to_default`).
-- T3: seluruh hotkey config di-parse + deteksi konflik di `config.rs`
-  (`Hotkeys::parsed_all`, ID unik per aksi); bahasa ID/EN dengan tabel
-  terjemahan exhaustive (`Language`, `TextKey`, `translate`).
-- Updater: fallback proxy WinHTTP AUTOMATIC -> DEFAULT -> NO_PROXY,
-  header tanpa NUL (akar dugaan 0x80070057), User-Agent eksplisit,
-  redirect manual tervalidasi HTTPS + allowlist host GitHub, nama
-  langkah API yang gagal dicatat ke log.
-- R2/R3: folder Pictures dari Known Folder (`FOLDERID_Pictures`);
-  judul jendela dipotong agar path di bawah batas aman MAX_PATH;
-  filter Save As PNG/JPEG/WebP terpisah (`paths.rs`).
-- T2/S1: rotasi log menghapus `.log.1` sebelum rename; CLI tidak
-  dikenal/rusak keluar lewat stderr + exit non-zero tanpa dialog GUI.
-- T4/T5: MSI `ProductVersion` 2.0.0.6; `build.rs` mengenerate
-  `VS_FIXEDFILEINFO` FileVersion/ProductVersion dan menyamakan
-  `assemblyIdentity` manifest dari versi Cargo (2.0.0-rc.6 -> 2.0.0.6).
+- Anti-background: `close_to_tray = false` (default), `run_at_startup = false` (default, no Startup/Run/Service/Task entry from the installer), and `auto_save_screenshots = false` (default) in `config.rs`.
+- K1: a corrupt TOML config produces `config.toml.bak` + an error dialog; `Config::save` refuses to overwrite a corrupt file, only an explicit Reset may rewrite it (`Config::load_or_report`, `reset_to_default`).
+- T3: all config hotkeys are parsed + conflict-detected in `config.rs` (`Hotkeys::parsed_all`, unique ID per action); ID/EN language with an exhaustive translation table (`Language`, `TextKey`, `translate`).
+- Updater: WinHTTP proxy fallback AUTOMATIC -> DEFAULT -> NO_PROXY, NUL-free headers (suspected root of 0x80070057), explicit User-Agent, manually validated HTTPS redirects + GitHub host allowlist, the failed API step name recorded to the log.
+- R2/R3: Pictures folder from the Known Folder (`FOLDERID_Pictures`); window titles truncated so paths stay under the safe MAX_PATH limit; separate PNG/JPEG/WebP Save As filters (`paths.rs`).
+- T2/S1: log rotation deletes `.log.1` before rename; unknown/corrupt CLI exits via stderr + non-zero exit without a GUI dialog.
+- T4/T5: MSI `ProductVersion` 2.0.0.6; `build.rs` generates `VS_FIXEDFILEINFO` FileVersion/ProductVersion and aligns the manifest `assemblyIdentity` from the Cargo version (2.0.0-rc.6 -> 2.0.0.6).
 
+## 19. v2.0.0-rc8 implementation status
 
-## 19. Status implementasi v2.0.0-rc8
-
-- Source Reader video memakai `MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING`
-  dengan fallback NV12/YUY2 + konversi BT.601 sendiri; thumbnail Review
-  dan trim diverifikasi CI (`--thumbnail-test`, `--trim-test`).
-- Audio: resampler stateful 44,1->48 kHz, antrean sampel hasil mix,
-  timestamp dari sampel kumulatif, soft limiter, dropdown perangkat
-  mikrofon/loopback, peringatan sinyal kosong/akses ditolak.
-- Slider volume dan meter level (VU) terpisah berlabel; tanda 100%.
-- Kursor rekaman default ON (WGC `IsCursorCaptureEnabled`, gambar
-  manual hotspot-correct untuk DXGI/GDI).
-- Hotkey key-capture bebas, langsung aktif tanpa restart (event
-  reload ke tray); huruf biasa butuh konfirmasi.
-- Toolbar rekam minimalis 408x48 semi-transparan auto-dim, drag di
-  area non-tombol, `WDA_EXCLUDEFROMCAPTURE`; Zoom disembunyikan
-  sampai live zoom nyata ada.
+- Video Source Reader uses `MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING` with NV12/YUY2 fallback + its own BT.601 conversion; Review thumbnail and trim verified in CI (`--thumbnail-test`, `--trim-test`).
+- Audio: stateful 44.1->48 kHz resampler, mixed-sample queue, timestamps from cumulative samples, soft limiter, microphone/loopback device dropdowns, empty-signal/access-denied warnings.
+- Separate labeled volume slider and level meter (VU); 100% mark.
+- Recording cursor default ON (WGC `IsCursorCaptureEnabled`, hotspot-correct manual drawing for DXGI/GDI).
+- Free key-capture hotkeys, active immediately without restart (reload event to tray); plain letters need confirmation.
+- Minimalist 408x48 semi-transparent auto-dim recording toolbar, drag on non-button areas, `WDA_EXCLUDEFROMCAPTURE`; Zoom hidden until real live zoom exists.
 - `.lcmeta.json` default internal `%APPDATA%\LukeCapture\meta`.
-- Installer: pilihan bahasa Indonesia/English ditulis ke config
-  instalasi pertama; folder Pictures di-resolve aplikasi via
-  `SHGetKnownFolderPath(FOLDERID_Pictures)`, tanpa hardcode
-  `USERPROFILE`.
+- Installer: Indonesian/English language choice written to config on first install; Pictures folder resolved by the app via `SHGetKnownFolderPath(FOLDERID_Pictures)`, without hardcoding `USERPROFILE`.
 
-## 20. Status implementasi v2.0.0-rc9
+## 20. v2.0.0-rc9 implementation status
 
-Status: MENUNGGU UJI FISIK Windows 10 LTSC / Core i3 Gen 2.
+Status: AWAITING PHYSICAL TEST on Windows 10 LTSC / Core i3 Gen 2.
 
-- Editor Gambar/Video/Preview terbuka maximized; teks inline
-  stabil (Id tetap + suppress outside-click); warna grid 16
-  preset + Warna Lain... + eyedropper 1:1 dari buffer asli.
-- Video Editor 3 zona (Kembali/Menu Utama, preview + crop
-  interaktif, timeline thumbnail/playhead/trim) dan Export MP4
-  native Media Foundation (trim, potong tengah, crop, volume,
-  kecepatan) tanpa FFmpeg; FFmpeg opsional hanya
-  lossless/WebM/remux.
-- Rekam: PTS real-time QueryPerformanceCounter (hasil 1x),
-  resolusi native + bitrate H.264 4-8 Mbps, reopen sesi DXGI
-  saat ACCESS_LOST; mic boost 0-300% + AGC ringan + soft
-  limiter, downmix surround, fallback perangkat default.
-- Hotkey global hidup saat Hub normal maupun tray, refresh
-  tanpa restart.
-- Installer Inno: `packaging/Indonesian.isl` dibundel,
-  `ShowLanguageDialog=yes`, bahasa terpilih ke `config.toml`
-  instalasi baru saja; default folder hasil
-  `<InstallDir>\Captures` bila writable/bukan Program Files,
-  `Pictures\Luke Capture` opsi kedua; uninstall tidak
-  menghapus media. MSI MajorUpgrade diuji CI RC8 -> RC9.
-- Overlay modern: dim halus, border teal/putih tipis, handle
-  sudut membulat, pill dimensi, loupe membulat + crosshair +
-  badge HEX/koordinat, floating pill mode bar berikon vektor.
-- Performa: repaint egui tidak continuous saat idle; paint
-  overlay tanpa clone buffer layar-penuh per frame; tekstur
-  editor di-cache (diperbarui hanya saat berubah).
-- Helper pembaruan (`--update-helper`/`--portable-swap`)
-  memvalidasi path argumen (.exe, absolut, lokasi valid) dan
-  helper lama di %TEMP% dibersihkan setelah sukses/start
-  berikutnya.
+- Image/Video/Preview editors open maximized; inline text stable (fixed Id + suppress outside-click); 16-preset color grid + More Colors... + 1:1 eyedropper from the original buffer.
+- Video Editor in 3 zones (Back/Main Menu, preview + interactive crop, timeline with thumbnails/playhead/trim) and native Media Foundation MP4 export (trim, cut middle, crop, volume, speed) without FFmpeg; optional FFmpeg only for lossless/WebM/remux.
+- Recording: real-time QueryPerformanceCounter PTS (1x result), native resolution + 4–8 Mbps H.264 bitrate, DXGI session reopen on ACCESS_LOST; mic boost 0–300% + light AGC + soft limiter, surround downmix, default-device fallback.
+- Global hotkeys live in both normal Hub and tray, refresh without restart.
+- Inno installer: `packaging/Indonesian.isl` bundled, `ShowLanguageDialog=yes`, chosen language written to `config.toml` on new installs only; default output folder `<InstallDir>\Captures` if writable/not Program Files, `Pictures\Luke Capture` as second option; uninstall does not delete media. MSI MajorUpgrade tested in CI RC8 -> RC9.
+- Modern overlay: smooth dim, thin teal/white border, rounded corner handles, dimension pill, rounded loupe + crosshair + HEX/coordinate badge, floating pill mode bar with vector icons.
+- Performance: egui repaint not continuous while idle; overlay paint without full-screen buffer clones per frame; editor textures cached (updated only on change).
+- Update helper (`--update-helper`/`--portable-swap`) validates argument paths (.exe, absolute, valid location) and old helpers in %TEMP% are cleaned up after success/next start.
