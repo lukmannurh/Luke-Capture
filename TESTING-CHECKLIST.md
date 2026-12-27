@@ -65,3 +65,8 @@ Target: Windows 10 LTSC, Intel Core i3 Gen 2, 8 GB RAM. Record results and take 
 - [ ] Video editor: timeline zoom/ruler/waveform, inspector, Space/J/K/L, post-export Open Folder/Play/Copy Path.
 - [ ] Pause recording: toolbar timer freezes; Review summary is human-readable with a Detail toggle.
 - [ ] Upgrade rc9 -> rc10 (setup and MSI): config/captures intact, autostart Run entry (if enabled) survives the MSI upgrade, media survives uninstall.
+
+## RC11 regression
+- [ ] Interactive install, choose "Install folder\Captures", finish the wizard: the folder still exists and `config.toml` `output_directory` points to it. (Before rc11 the installer deleted it at the end.)
+- [ ] Force an export failure (read-only output folder): no `*.partial.mp4` is left behind.
+- [ ] MSI built from the final `v2.0.0` tag reports `ProductVersion` 2.0.99.0 without editing `packaging/LukeCapture.wxs`.
