@@ -557,11 +557,18 @@ fn export_segments(
     let mut audio_out_frames: u64 = 0;
     let volume = edit.effective_volume();
 
+    // Durasi audio hasil wajib persis kept/speed: ekor WSOLA +
+    // priming AAC membuat audio 1,173 dtk untuk target 1,133 dtk
+    // dan finalize memanjangkan video mengikutinya (CI RC10).
+    let expected_audio_out_frames =
+        ((kept_total_hns as f64 / 10_000_000.0) * 48_000.0 / speed).round() as u64;
     let write_stretched = |writer: &Mp4Writer,
                            stretch: &mut StereoTimeStretch,
                            audio_out_frames: &mut u64|
      -> Result<(), String> {
-        let samples = stretch.take_output();
+        let mut samples = stretch.take_output();
+        let remaining = expected_audio_out_frames.saturating_sub(*audio_out_frames) as usize;
+        samples.truncate(remaining * 2);
         if samples.is_empty() {
             return Ok(());
         }
