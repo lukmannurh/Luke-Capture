@@ -7,6 +7,7 @@
 //! hanya mengunggah tekstur. Export MP4/GIF native tanpa FFmpeg;
 //! tombol teknis FFmpeg hanya tampil bila FFmpeg terdeteksi.
 
+use crate::editor_video::windows_audio_preview::AudioPreview;
 use crate::editor_video::windows_export::{audio_peaks, export_gif_native, export_mp4_native};
 use crate::editor_video::windows_reader::SourceReader;
 use crate::editor_video::{
@@ -108,6 +109,14 @@ pub struct VideoEditorApp {
     peaks: Vec<f32>,
     last_export: Option<PathBuf>,
     volume_undo_taken: bool,
+    /// RC11: audio preview nyata (waveOut) mengikuti playhead;
+    /// None bila belum Play atau audio gagal/tidak ada.
+    audio_preview: Option<AudioPreview>,
+    /// Cooldown penjaga drift agar tidak seek beruntun.
+    last_audio_resync: Option<Instant>,
+    /// Status kegagalan audio hanya ditampilkan sekali agar
+    /// tidak menimpa toast aksi lain berulang-ulang.
+    audio_error_shown: bool,
 }
 
 impl VideoEditorApp {
@@ -193,13 +202,38 @@ impl VideoEditorApp {
             }
         });
 
+        let mut status = crate::app::pick(
+            &language,
+            "Siap. Geser garis merah untuk memilih bagian, lalu Export Video.",
+            "Ready. Drag the red line to choose a part, then Export Video.",
+        )
+        .to_string();
+        let mut split_points: Vec<Duration> = Vec::new();
+        let mut playhead = Duration::ZERO;
+        // RC11 screenshot CI: LUKE_CAPTURE_CI_VIDEO_SPLIT=1
+        // membuka editor dengan dua titik potong contoh dan
+        // segmen tengah terpilih (highlight + garis potong +
+        // Hapus Bagian aktif) agar state Split bisa ditangkap
+        // screenshot CI tanpa klik manual.
+        // Ambang >=2 dtk (bukan 3): MP4 uji CI tepat +-3,0 dtk
+        // rawan jatuh di bawah 3,0 karena pembulatan durasi.
+        if std::env::var("LUKE_CAPTURE_CI_VIDEO_SPLIT").as_deref() == Ok("1")
+            && duration >= Duration::from_secs(2)
+        {
+            let first = duration.mul_f64(1.0 / 3.0);
+            let second = duration.mul_f64(2.0 / 3.0);
+            split_points = vec![first, second];
+            playhead = duration.mul_f64(0.5);
+            status = format!(
+                "{} {}–{}",
+                crate::app::pick(&language, "Segmen terpilih", "Selected segment"),
+                format_mm_ss(first),
+                format_mm_ss(second)
+            );
+        }
+
         Ok(Self {
-            status: crate::app::pick(
-                &language,
-                "Siap. Geser garis merah untuk memilih bagian, lalu Export Video.",
-                "Ready. Drag the red line to choose a part, then Export Video.",
-            )
-            .to_string(),
+            status,
             source,
             from_review,
             saved,
@@ -209,10 +243,10 @@ impl VideoEditorApp {
             source_height: height,
             has_audio,
             edit,
-            split_points: Vec::new(),
+            split_points,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
-            playhead: Duration::ZERO,
+            playhead,
             playing: false,
             last_tick: None,
             texture: None,
@@ -246,6 +280,9 @@ impl VideoEditorApp {
             peaks: Vec::new(),
             last_export: None,
             volume_undo_taken: false,
+            audio_preview: None,
+            last_audio_resync: None,
+            audio_error_shown: false,
         })
     }
 
@@ -271,7 +308,8 @@ impl VideoEditorApp {
             }
             self.edit = edit;
             self.split_points = splits;
-            self.status = self.t("Dibatalkan.", "Undone.").to_string();
+            self.status = self.t("Undo berhasil.", "Undo done.").to_string();
+            self.restart_audio_if_playing();
         }
     }
 
@@ -284,7 +322,75 @@ impl VideoEditorApp {
             }
             self.edit = edit;
             self.split_points = splits;
-            self.status = self.t("Diulangi.", "Redone.").to_string();
+            self.status = self.t("Redo berhasil.", "Redo done.").to_string();
+            self.restart_audio_if_playing();
+        }
+    }
+
+    /// Volume efektif (mute = 0) sebagai persen 0–200 untuk
+    /// audio preview; kontrol yang sama mengatur export.
+    fn volume_percent(&self) -> u32 {
+        (self.edit.effective_volume() * 100.0)
+            .round()
+            .clamp(0.0, 200.0) as u32
+    }
+
+    /// RC11: mulai audio preview dari playhead (waktu sumber).
+    /// Kegagalan ditampilkan jujur sekali; video tetap jalan.
+    fn start_audio_preview(&mut self) {
+        self.audio_preview = None;
+        if !self.has_audio {
+            if !self.audio_error_shown {
+                self.audio_error_shown = true;
+                self.status = self
+                    .t(
+                        "Video ini tidak punya audio; pratinjau berjalan tanpa suara.",
+                        "This video has no audio; preview runs silently.",
+                    )
+                    .to_string();
+            }
+            return;
+        }
+        match AudioPreview::start(&self.source, self.playhead, self.volume_percent()) {
+            Ok(preview) => {
+                self.audio_preview = Some(preview);
+                self.audio_error_shown = false;
+            }
+            Err(error) => {
+                crate::logging::log(&format!("audio preview editor: {error}"));
+                if !self.audio_error_shown {
+                    self.audio_error_shown = true;
+                    self.status = format!(
+                        "{}: {error}",
+                        self.t(
+                            "Audio pratinjau gagal diputar, video tetap berjalan",
+                            "Preview audio failed to play, video keeps running"
+                        )
+                    );
+                }
+            }
+        }
+    }
+
+    fn pause_audio_preview(&mut self) {
+        if let Some(preview) = &mut self.audio_preview {
+            preview.pause();
+        }
+    }
+
+    /// Selaraskan audio ke playhead sesudah seek/J/K/L/scrub
+    /// atau lompatan melewati bagian terhapus.
+    fn sync_audio_to_playhead(&mut self) {
+        if self.playing
+            && let Some(preview) = &mut self.audio_preview
+        {
+            preview.seek(self.playhead);
+        }
+    }
+
+    fn restart_audio_if_playing(&mut self) {
+        if self.playing {
+            self.start_audio_preview();
         }
     }
 
@@ -362,16 +468,37 @@ impl VideoEditorApp {
         if let Some(last) = self.last_tick {
             let delta = now.duration_since(last).mul_f64(self.edit.speed.factor());
             let mut next = self.playhead + delta;
+            let mut jumped_removed = false;
             for range in &self.edit.removed_ranges {
                 if next >= range.start && next < range.end {
                     next = range.end;
+                    jumped_removed = true;
                 }
             }
-            if next >= self.edit.trim_end {
+            let reached_end = next >= self.edit.trim_end;
+            if reached_end {
                 next = self.edit.trim_end;
                 self.playing = false;
             }
             self.playhead = next;
+            if reached_end {
+                self.pause_audio_preview();
+            } else if jumped_removed {
+                // Audio ikut melompat melewati bagian terhapus.
+                self.sync_audio_to_playhead();
+            } else if let Some(preview) = &self.audio_preview {
+                // Jaga sinkron: kecepatan preview ≠1x membuat
+                // audio (selalu 1x) bergeser dari playhead;
+                // selisih >0,5 detik di-seek ulang ke playhead.
+                let drift = preview.position().abs_diff(self.playhead);
+                let cooldown_done = self
+                    .last_audio_resync
+                    .is_none_or(|at| now.duration_since(at) >= Duration::from_secs(2));
+                if drift > Duration::from_millis(500) && cooldown_done {
+                    self.last_audio_resync = Some(now);
+                    self.sync_audio_to_playhead();
+                }
+            }
         }
         self.last_tick = Some(now);
     }
@@ -513,6 +640,7 @@ impl VideoEditorApp {
         self.exporting = true;
         self.export_progress = 0.0;
         self.playing = false;
+        self.pause_audio_preview();
         self.status = if gif {
             self.t("Membuat GIF...", "Creating GIF...").to_string()
         } else {
@@ -681,6 +809,8 @@ impl VideoEditorApp {
     }
 
     fn go_back(&mut self, ctx: &egui::Context) {
+        self.audio_preview = None;
+        self.playing = false;
         let path = self.source.display().to_string();
         if self.from_review {
             if self.saved {
@@ -696,6 +826,8 @@ impl VideoEditorApp {
     }
 
     fn go_home(&mut self, ctx: &egui::Context) {
+        self.audio_preview = None;
+        self.playing = false;
         crate::app::windows::spawn_mode_args_list("--hub", &[]);
         self.finished = true;
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -922,8 +1054,8 @@ impl VideoEditorApp {
                     format!("{volume_icon} {:.0}%", self.edit.effective_volume() * 100.0),
                     |ui| {
                         ui.label(self.t(
-                            "Volume suara pada hasil export",
-                            "Audio volume in the exported result",
+                            "Volume suara pratinjau dan hasil export",
+                            "Preview and exported audio volume",
                         ));
                         let mut percent = (self.edit.volume * 100.0).round() as i32;
                         let before = percent;
@@ -941,6 +1073,13 @@ impl VideoEditorApp {
                                 self.volume_undo_taken = true;
                             }
                             let _ = self.edit.set_volume(percent as f32 / 100.0);
+                            // Satu kontrol volume: langsung
+                            // terdengar di pratinjau dan dipakai
+                            // export.
+                            let volume = self.volume_percent();
+                            if let Some(preview) = &mut self.audio_preview {
+                                preview.set_volume(volume);
+                            }
                         }
                         let mut muted = self.edit.muted;
                         if ui
@@ -949,13 +1088,17 @@ impl VideoEditorApp {
                         {
                             self.push_undo();
                             self.edit.muted = muted;
+                            let volume = self.volume_percent();
+                            if let Some(preview) = &mut self.audio_preview {
+                                preview.set_volume(volume);
+                            }
                         }
                     },
                 )
                 .response
                 .on_hover_text(self.t(
-                    "Atur volume/mute hasil export (pratinjau tanpa suara)",
-                    "Set export volume/mute (preview is silent)",
+                    "Atur volume/mute pratinjau dan hasil export",
+                    "Set preview and export volume/mute",
                 ));
             });
         });
@@ -964,12 +1107,23 @@ impl VideoEditorApp {
     fn toggle_play(&mut self) {
         if self.playing {
             self.playing = false;
+            self.pause_audio_preview();
         } else {
             if self.playhead >= self.edit.trim_end || self.playhead < self.edit.trim_start {
                 self.playhead = self.edit.trim_start;
             }
+            // Bagian terhapus tidak diputar: mulai dari segmen
+            // yang dipertahankan berikutnya.
+            for range in &self.edit.removed_ranges {
+                if self.playhead >= range.start && self.playhead < range.end {
+                    self.playhead = range.end;
+                }
+            }
             self.playing = true;
             self.last_tick = None;
+            // RC11: Play memulai audio nyata dari playhead
+            // (waktu sumber), bukan hanya frame video.
+            self.start_audio_preview();
         }
     }
 
@@ -1170,28 +1324,6 @@ impl VideoEditorApp {
             ui.allocate_exact_size(egui::vec2(width, 108.0), egui::Sense::click_and_drag());
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 8.0, egui::Color32::from_rgb(0x1F, 0x29, 0x37));
-        // RC10: time ruler di atas strip.
-        {
-            let (start, visible) = self.visible_range();
-            for i in 0..=8 {
-                let t = start + visible * i as f64 / 8.0;
-                let x = rect.left() + rect.width() * i as f32 / 8.0;
-                painter.line_segment(
-                    [
-                        egui::pos2(x, rect.top() + 2.0),
-                        egui::pos2(x, rect.top() + 8.0),
-                    ],
-                    egui::Stroke::new(1.0, egui::Color32::from_rgb(0x9C, 0xA3, 0xAF)),
-                );
-                painter.text(
-                    egui::pos2(x + 3.0, rect.top() + 3.0),
-                    egui::Align2::LEFT_TOP,
-                    format_mm_ss(Duration::from_secs_f64(t)),
-                    egui::FontId::proportional(11.0),
-                    egui::Color32::from_rgb(0xD1, 0xD5, 0xDB),
-                );
-            }
-        }
         // RC10: waveform audio sederhana di bawah thumbnail.
         if !self.peaks.is_empty() {
             let wave_top = rect.bottom() - 26.0;
@@ -1267,15 +1399,126 @@ impl VideoEditorApp {
                 egui::Color32::from_rgba_unmultiplied(0xDC, 0x26, 0x26, 120),
             );
         }
-        // Titik split.
+        // RC11: segmen terpilih (di antara titik split yang
+        // memuat playhead) di-highlight jelas di strip agar
+        // Split/Hapus Bagian terasa bekerja.
+        if let Some(segment) = segment_at(&self.edit, &self.split_points, self.playhead) {
+            let left = self.time_to_x(rect, segment.start).max(rect.left());
+            let right = self.time_to_x(rect, segment.end).min(rect.right());
+            if right > left {
+                let highlight = egui::Rect::from_min_max(
+                    egui::pos2(left, rect.top() + 18.0),
+                    egui::pos2(right, rect.bottom() - 26.0),
+                );
+                painter.rect_filled(
+                    highlight,
+                    4.0,
+                    egui::Color32::from_rgba_unmultiplied(0x14, 0xB8, 0xA6, 70),
+                );
+                painter.rect_stroke(
+                    highlight,
+                    4.0,
+                    egui::Stroke::new(2.5, egui::Color32::from_rgb(0x2D, 0xD4, 0xBF)),
+                    egui::StrokeKind::Inside,
+                );
+                let label = format!(
+                    "{}–{}",
+                    format_mm_ss(segment.start),
+                    format_mm_ss(segment.end)
+                );
+                let label_width = label.len() as f32 * 7.0 + 10.0;
+                if highlight.width() > label_width {
+                    let label_rect = egui::Rect::from_center_size(
+                        egui::pos2(highlight.center().x, highlight.top() + 10.0),
+                        egui::vec2(label_width, 18.0),
+                    );
+                    painter.rect_filled(
+                        label_rect,
+                        4.0,
+                        egui::Color32::from_rgba_unmultiplied(0x0F, 0x76, 0x6E, 220),
+                    );
+                    painter.text(
+                        label_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        label,
+                        egui::FontId::proportional(11.5),
+                        egui::Color32::WHITE,
+                    );
+                }
+            }
+        }
+        // RC11: ruler digambar sesudah penggelapan trim agar
+        // label tidak tertutup; label pertama digeser melewati
+        // handle trim, tiap label berlatar, dan label yang
+        // tertimpa playhead digeser ke kanan kepala playhead.
+        {
+            let (start, visible) = self.visible_range();
+            let playhead_x = self.time_to_x(rect, self.playhead);
+            for i in 0..=8 {
+                let t = start + visible * i as f64 / 8.0;
+                let x = rect.left() + rect.width() * i as f32 / 8.0;
+                painter.line_segment(
+                    [
+                        egui::pos2(x, rect.top() + 2.0),
+                        egui::pos2(x, rect.top() + 8.0),
+                    ],
+                    egui::Stroke::new(1.0, egui::Color32::from_rgb(0x9C, 0xA3, 0xAF)),
+                );
+                let label = format_mm_ss(Duration::from_secs_f64(t));
+                let label_width = label.len() as f32 * 6.5 + 6.0;
+                let mut label_x = (x + 3.0).max(rect.left() + 17.0);
+                if playhead_x >= label_x - 4.0 && playhead_x <= label_x + label_width {
+                    label_x = playhead_x + 10.0;
+                }
+                label_x = label_x.min(rect.right() - label_width - 2.0);
+                let label_rect = egui::Rect::from_min_size(
+                    egui::pos2(label_x, rect.top() + 2.0),
+                    egui::vec2(label_width, 15.0),
+                );
+                painter.rect_filled(
+                    label_rect,
+                    3.0,
+                    egui::Color32::from_rgba_unmultiplied(0x11, 0x18, 0x27, 205),
+                );
+                painter.text(
+                    egui::pos2(label_x + 3.0, rect.top() + 3.5),
+                    egui::Align2::LEFT_TOP,
+                    label,
+                    egui::FontId::proportional(11.0),
+                    egui::Color32::from_rgb(0xE5, 0xE7, 0xEB),
+                );
+            }
+        }
+        // Titik split: garis vertikal tegas amber + inti putih
+        // + penanda di atas, terlihat di atas thumbnail.
         for point in &self.split_points {
             let x = self.time_to_x(rect, *point);
+            if x < rect.left() || x > rect.right() {
+                continue;
+            }
             painter.line_segment(
                 [
-                    egui::pos2(x, rect.top() + 4.0),
-                    egui::pos2(x, rect.bottom() - 4.0),
+                    egui::pos2(x, rect.top() + 2.0),
+                    egui::pos2(x, rect.bottom() - 2.0),
                 ],
-                egui::Stroke::new(2.0, egui::Color32::from_rgb(0xF5, 0x9E, 0x0B)),
+                egui::Stroke::new(3.5, egui::Color32::from_rgb(0xF5, 0x9E, 0x0B)),
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(x, rect.top() + 2.0),
+                    egui::pos2(x, rect.bottom() - 2.0),
+                ],
+                egui::Stroke::new(1.2, egui::Color32::WHITE),
+            );
+            painter.circle_filled(
+                egui::pos2(x, rect.top() + 8.0),
+                5.0,
+                egui::Color32::from_rgb(0xF5, 0x9E, 0x0B),
+            );
+            painter.circle_stroke(
+                egui::pos2(x, rect.top() + 8.0),
+                5.0,
+                egui::Stroke::new(1.5, egui::Color32::WHITE),
             );
         }
         // Handle trim kiri/kanan.
@@ -1322,6 +1565,7 @@ impl VideoEditorApp {
                 TimelineDrag::Seek
             });
             self.playing = false;
+            self.pause_audio_preview();
         }
         if (response.dragged() || response.clicked())
             && let Some(pointer) = response.interact_pointer_pos()
@@ -1330,6 +1574,9 @@ impl VideoEditorApp {
             match self.timeline_drag.unwrap_or(TimelineDrag::Seek) {
                 TimelineDrag::Seek => {
                     self.playhead = time;
+                    // Klik seek saat Play: audio ikut lompat.
+                    // (Seret scrub menghentikan Play di atas.)
+                    self.sync_audio_to_playhead();
                 }
                 TimelineDrag::TrimStart => {
                     let start = time.min(
@@ -1353,83 +1600,131 @@ impl VideoEditorApp {
         }
     }
 
+    /// Tombol timeline dengan state jelas: aktif = isian teal,
+    /// hover/tekan = bingkai aksen, nonaktif = redup egui +
+    /// tooltip alasan (tetap tampil saat disabled).
+    fn timeline_button(
+        &self,
+        ui: &mut egui::Ui,
+        label: String,
+        enabled: bool,
+        active: bool,
+        tooltip: &'static str,
+    ) -> bool {
+        let mut button = egui::Button::new(label).min_size(egui::vec2(0.0, 36.0));
+        if active {
+            button = button
+                .fill(egui::Color32::from_rgb(0x0F, 0x76, 0x6E))
+                .stroke(egui::Stroke::new(
+                    1.5,
+                    egui::Color32::from_rgb(0x2D, 0xD4, 0xBF),
+                ));
+        }
+        let response = ui.add_enabled(enabled, button);
+        if enabled && (response.hovered() || response.is_pointer_button_down_on()) {
+            let width = if response.is_pointer_button_down_on() {
+                2.5
+            } else {
+                1.5
+            };
+            ui.painter().rect_stroke(
+                response.rect,
+                6.0,
+                egui::Stroke::new(width, egui::Color32::from_rgb(0x14, 0xB8, 0xA6)),
+                egui::StrokeKind::Outside,
+            );
+        }
+        response
+            .on_hover_text(tooltip)
+            .on_disabled_hover_text(tooltip)
+            .clicked()
+    }
+
     fn actions(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
-            if ui
-                .button(self.t("Split", "Split").to_string())
-                .on_hover_text(self.t(
-                    "Bagi video di garis merah",
-                    "Split the video at the red line",
-                ))
-                .clicked()
-            {
-                if self.playhead > self.edit.trim_start
-                    && self.playhead < self.edit.trim_end
-                    && !self
-                        .split_points
-                        .iter()
-                        .any(|point| point.abs_diff(self.playhead) < Duration::from_millis(100))
-                {
-                    self.push_undo();
-                    self.split_points.push(self.playhead);
-                    self.split_points.sort();
-                    self.status = self
-                        .t(
-                            "Terbagi. Geser garis merah ke bagian yang mau dibuang, lalu Hapus Bagian.",
-                            "Split. Move the red line to the part to remove, then Delete Part.",
-                        )
-                        .to_string();
+            let split_enabled = self.playhead > self.edit.trim_start
+                && self.playhead < self.edit.trim_end
+                && !self
+                    .split_points
+                    .iter()
+                    .any(|point| point.abs_diff(self.playhead) < Duration::from_millis(100));
+            if self.timeline_button(
+                ui,
+                self.t("Split", "Split").to_string(),
+                split_enabled,
+                false,
+                if split_enabled {
+                    self.t(
+                        "Bagi video di garis merah",
+                        "Split the video at the red line",
+                    )
                 } else {
-                    self.status = self
-                        .t(
-                            "Geser garis merah ke tengah video dulu, lalu Split.",
-                            "Move the red line into the video first, then Split.",
-                        )
-                        .to_string();
-                }
+                    self.t(
+                        "Geser garis merah ke tengah video dulu, lalu Split",
+                        "Move the red line into the video first, then Split",
+                    )
+                },
+            ) {
+                self.push_undo();
+                self.split_points.push(self.playhead);
+                self.split_points.sort();
+                self.status = format!(
+                    "{} {} — {}",
+                    self.t("Titik potong di", "Cut point at"),
+                    format_mm_ss(self.playhead),
+                    self.t(
+                        "segmen di garis merah kini terpilih",
+                        "the segment at the red line is now selected",
+                    )
+                );
             }
-            if ui
-                .button(self.t("Hapus Bagian", "Delete Part").to_string())
-                .on_hover_text(self.t(
-                    "Hapus bagian di garis merah (perlu Split dulu)",
-                    "Delete the part at the red line (Split first)",
-                ))
-                .clicked()
+            // Hapus Bagian hanya aktif bila ada segmen valid
+            // terpilih; selain itu redup + tooltip alasannya.
+            let selected_segment = segment_at(&self.edit, &self.split_points, self.playhead);
+            if self.timeline_button(
+                ui,
+                self.t("Hapus Bagian", "Delete Part").to_string(),
+                selected_segment.is_some(),
+                false,
+                if selected_segment.is_some() {
+                    self.t(
+                        "Hapus segmen terpilih dari hasil",
+                        "Remove the selected segment from the result",
+                    )
+                } else {
+                    self.t(
+                        "Split dulu, lalu letakkan garis merah di segmen yang mau dibuang",
+                        "Split first, then put the red line on the segment to remove",
+                    )
+                },
+            ) && let Some(segment) = selected_segment
             {
-                match segment_at(&self.edit, &self.split_points, self.playhead) {
-                    Some(segment) => {
-                        let mut trial = self.edit.clone();
-                        if trial.add_cut(segment).is_ok() {
-                            self.push_undo();
-                            self.edit = trial;
-                            self.status = format!(
-                                "{} {}–{} {}",
-                                self.t("Bagian", "Part"),
-                                format_mm_ss(segment.start),
-                                format_mm_ss(segment.end),
-                                self.t("dihapus dari hasil.", "removed from the result."),
-                            );
-                            // Ripple: titik split di dalam bagian
-                            // terhapus ikut hilang.
-                            self.split_points.retain(|point| {
-                                *point <= segment.start || *point >= segment.end
-                            });
-                            self.playhead = segment.end.min(self.edit.trim_end);
-                            self.request_frame(true);
-                        }
-                    }
-                    None => {
-                        self.status = self
-                            .t(
-                                "Split dulu di dua sisi bagian yang mau dibuang, lalu letakkan garis merah di bagian itu.",
-                                "Split on both sides of the part to remove, then put the red line on that part.",
-                            )
-                            .to_string();
-                    }
+                let mut trial = self.edit.clone();
+                if trial.add_cut(segment).is_ok() {
+                    self.push_undo();
+                    self.edit = trial;
+                    self.status = format!(
+                        "{} {}–{} {}",
+                        self.t("Bagian", "Part"),
+                        format_mm_ss(segment.start),
+                        format_mm_ss(segment.end),
+                        self.t("dihapus dari hasil.", "removed from the result."),
+                    );
+                    // Ripple: titik split di dalam bagian
+                    // terhapus ikut hilang.
+                    self.split_points
+                        .retain(|point| *point <= segment.start || *point >= segment.end);
+                    self.playhead = segment.end.min(self.edit.trim_end);
+                    self.sync_audio_to_playhead();
+                    self.request_frame(true);
                 }
             }
             ui.menu_button(
-                format!("{} {}", self.t("Kecepatan", "Speed"), self.edit.speed.label()),
+                format!(
+                    "{} {}",
+                    self.t("Kecepatan", "Speed"),
+                    self.edit.speed.label()
+                ),
                 |ui| {
                     for speed in [
                         PlaybackSpeed::Half,
@@ -1443,49 +1738,24 @@ impl VideoEditorApp {
                         {
                             self.push_undo();
                             self.edit.speed = speed;
+                            self.status = format!(
+                                "{} {}",
+                                self.t("Kecepatan hasil", "Output speed"),
+                                speed.label()
+                            );
                             ui.close();
                         }
                     }
                 },
-            );
-            ui.menu_button(
-                format!(
-                    "{} {:.0}%",
-                    self.t("Audio", "Audio"),
-                    self.edit.effective_volume() * 100.0
-                ),
-                |ui| {
-                    ui.label(self.t(
-                        "Volume suara pada hasil export",
-                        "Audio volume in the exported result",
-                    ));
-                    let mut percent = (self.edit.volume * 100.0).round() as i32;
-                    let before = percent;
-                    let slider = ui.add(egui::Slider::new(&mut percent, 0..=200).suffix("%"));
-                    if slider.drag_started() && !self.volume_undo_taken {
-                        self.push_undo();
-                        self.volume_undo_taken = true;
-                    }
-                    if slider.drag_stopped() {
-                        self.volume_undo_taken = false;
-                    }
-                    if percent != before {
-                        if !self.volume_undo_taken {
-                            self.push_undo();
-                            self.volume_undo_taken = true;
-                        }
-                        let _ = self.edit.set_volume(percent as f32 / 100.0);
-                    }
-                    let mut muted = self.edit.muted;
-                    if ui
-                        .checkbox(&mut muted, self.t("Bisukan suara", "Mute audio"))
-                        .changed()
-                    {
-                        self.push_undo();
-                        self.edit.muted = muted;
-                    }
-                },
-            );
+            )
+            .response
+            .on_hover_text(self.t(
+                "Kecepatan video pada hasil export",
+                "Video speed in the exported result",
+            ));
+            // RC11: kontrol volume duplikat di bilah ini dihapus;
+            // satu-satunya kontrol volume ada di baris transport
+            // bawah pratinjau (mengatur preview + export).
             let crop_label = if self.crop_mode {
                 self.t("Crop: selesai", "Crop: done").to_string()
             } else if self.edit.crop.is_some() {
@@ -1493,14 +1763,16 @@ impl VideoEditorApp {
             } else {
                 self.t("Crop", "Crop").to_string()
             };
-            if ui
-                .selectable_label(self.crop_mode, crop_label)
-                .on_hover_text(self.t(
+            if self.timeline_button(
+                ui,
+                crop_label,
+                true,
+                self.crop_mode || self.edit.crop.is_some(),
+                self.t(
                     "Seret sudut kotak di pratinjau untuk memotong gambar",
                     "Drag the box corners on the preview to crop the picture",
-                ))
-                .clicked()
-            {
+                ),
+            ) {
                 self.crop_mode = !self.crop_mode;
                 if self.crop_mode && self.edit.crop.is_none() {
                     self.push_undo();
@@ -1511,43 +1783,96 @@ impl VideoEditorApp {
                         height: self.source_height,
                     }));
                 }
+                self.status = if self.crop_mode {
+                    self.t(
+                        "Mode Crop aktif: seret sudut kotak di pratinjau.",
+                        "Crop mode on: drag the box corners on the preview.",
+                    )
+                    .to_string()
+                } else {
+                    self.t("Mode Crop selesai.", "Crop mode done.").to_string()
+                };
             }
             if self.edit.crop.is_some()
-                && ui
-                    .button(self.t("Reset Crop", "Reset Crop"))
-                    .clicked()
+                && self.timeline_button(
+                    ui,
+                    self.t("Reset Crop", "Reset Crop").to_string(),
+                    true,
+                    false,
+                    self.t(
+                        "Kembalikan gambar ke ukuran penuh",
+                        "Restore the picture to full size",
+                    ),
+                )
             {
                 self.push_undo();
                 let _ = self.edit.set_crop(None);
                 self.crop_mode = false;
+                self.status = self
+                    .t("Crop direset ke ukuran penuh.", "Crop reset to full size.")
+                    .to_string();
             }
             ui.separator();
-            if ui
-                .add_enabled(!self.undo_stack.is_empty(), egui::Button::new("Undo"))
-                .clicked()
-            {
+            if self.timeline_button(
+                ui,
+                "Undo".to_string(),
+                !self.undo_stack.is_empty(),
+                false,
+                if self.undo_stack.is_empty() {
+                    self.t("Belum ada aksi untuk di-undo", "Nothing to undo yet")
+                } else {
+                    self.t(
+                        "Batalkan aksi terakhir (Ctrl+Z)",
+                        "Undo the last action (Ctrl+Z)",
+                    )
+                },
+            ) {
                 self.undo();
             }
-            if ui
-                .add_enabled(!self.redo_stack.is_empty(), egui::Button::new("Redo"))
-                .clicked()
-            {
+            if self.timeline_button(
+                ui,
+                "Redo".to_string(),
+                !self.redo_stack.is_empty(),
+                false,
+                if self.redo_stack.is_empty() {
+                    self.t("Belum ada aksi untuk di-redo", "Nothing to redo yet")
+                } else {
+                    self.t(
+                        "Ulangi aksi yang di-undo (Ctrl+Y)",
+                        "Redo the undone action (Ctrl+Y)",
+                    )
+                },
+            ) {
                 self.redo();
             }
             ui.separator();
-            if ui
-                .button("Zoom −")
-                .on_hover_text(self.t("Perkecil timeline", "Zoom timeline out"))
-                .clicked()
-            {
+            if self.timeline_button(
+                ui,
+                "Zoom −".to_string(),
+                self.zoom_factor() > 1.0,
+                false,
+                self.t("Perkecil timeline", "Zoom timeline out"),
+            ) {
                 self.zoom_timeline(1.0 / 1.5);
+                self.status = format!(
+                    "{} {:.0}%",
+                    self.t("Zoom timeline", "Timeline zoom"),
+                    self.zoom_factor() * 100.0
+                );
             }
-            if ui
-                .button("Zoom +")
-                .on_hover_text(self.t("Perbesar timeline", "Zoom timeline in"))
-                .clicked()
-            {
+            if self.timeline_button(
+                ui,
+                "Zoom +".to_string(),
+                self.zoom_factor() < 16.0,
+                false,
+                self.t("Perbesar timeline", "Zoom timeline in"),
+            ) {
                 self.zoom_timeline(1.5);
+                self.status = format!(
+                    "{} {:.0}%",
+                    self.t("Zoom timeline", "Timeline zoom"),
+                    self.zoom_factor() * 100.0
+                );
             }
         });
     }
@@ -1602,9 +1927,11 @@ impl eframe::App for VideoEditorApp {
                 self.toggle_play();
             } else if j {
                 self.playhead = self.playhead.saturating_sub(Duration::from_secs(5));
+                self.sync_audio_to_playhead();
                 self.request_frame(true);
             } else if l {
                 self.playhead = (self.playhead + Duration::from_secs(5)).min(self.duration);
+                self.sync_audio_to_playhead();
                 self.request_frame(true);
             }
         }
@@ -1760,6 +2087,11 @@ impl eframe::App for VideoEditorApp {
 
 impl Drop for VideoEditorApp {
     fn drop(&mut self) {
+        // Hentikan thread audio preview bersih (Drop
+        // AudioPreview juga stop, ini eksplisit).
+        if let Some(mut preview) = self.audio_preview.take() {
+            preview.stop();
+        }
         if let Some(cancel) = &self.export_cancel {
             cancel.store(true, Ordering::Relaxed);
         }

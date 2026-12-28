@@ -95,3 +95,18 @@ Status: AWAITING PHYSICAL TEST on Windows 10 LTSC / Core i3 Gen 2. Final figures
 - ISCC 0 warnings; in-place upgrade RC9 -> rc10 (Inno and MSI): config intact, 1 uninstall entry, DisplayVersion 2.0.0-rc10; MSI ProductVersion 2.0.10.0; dummy Run key removed on Inno and MSI uninstall; user media survives MSI uninstall.
 - 20 CI screenshots captured and visually inspected (Hub light/dark/EN/maximized, Settings, Pre-Record 1366+1024, Overlay loupe, record toolbar, Review, Editor 1366+1024 inline text, swatches, settings toast, Video Editor 1920+1366, update dialog modal without save toast, editor select 1024 with Save fully visible).
 - Root-cause fixes measured in unit tests: WSOLA sine RMS 0.353553 in -> 0.353553 (0.5x) / 0.353462 (1.5x) / 0.353373 (2x) out (was +2.5 dB); WSOLA lookahead lag 3840/1280/960 frames at 0.5x/1.5x/2x compensated; editor compact top bar needs 970 px of 972 px available at 1024x768 (was 992 px, Save clipped); effective stride 1366x768 NV12 pitch 1376 / RGB32 pitch 5472 derived from buffer length.
+
+## v2.0.0-rc11
+
+Status: AWAITING RELEASE BINARY — no rc11 figures exist yet. Every value below is filled in from the official rc11 `windows-latest` CI run and release assets after the tag is built; nothing here is estimated or carried over from rc10. Comparison baseline: rc10 exe 5,420,544 bytes = 5.169 MiB.
+
+- CI run: AWAITING (link + commit SHA).
+- Exe: AWAITING bytes = AWAITING MiB (delta vs rc10 5.169 MiB: AWAITING).
+- Exe SHA-256 (CI artifact): AWAITING (final release hash will be in the release assets' SHA256SUMS-v2.0.0-rc11.txt).
+- Windows unit tests: AWAITING passed / failed / ignored; clippy -D warnings: AWAITING; check-i18n: AWAITING.
+- Encode ffprobe 640x360 (video-only and video+audio): bit_rate / avg_frame_rate / nb_frames / duration / A/V delta AWAITING. Encode ffprobe 1366x768: AWAITING. Note: synthetic content is highly compressible, so bit_rate is expected far below the 6–12 Mbps desktop-text target; the CI floor only catches a collapsed rate control.
+- Native export duration vs ±2% tolerance: AWAITING per speed covered by the CLI test path.
+- Shutdown with close_to_tray=false: AWAITING s. Tray Working Set / Private Bytes: AWAITING MiB.
+- ISCC warnings: AWAITING (gate: 0). Interactive-wizard clean install `{app}\Captures` present after wizard: AWAITING. In-place upgrade rc10 -> rc11 (Inno and MSI): AWAITING; MSI ProductVersion expected 2.0.11.0, final-version simulation 2.0.0 -> 2.0.99.0: AWAITING.
+- CI screenshots: 27 mandatory shots expected (20 existing + 7 new RC11), visually inspected: AWAITING.
+- Physical test on Windows 10 LTSC / Core i3 Gen 2: PENDING (see TESTING-CHECKLIST.md RC11 regression).

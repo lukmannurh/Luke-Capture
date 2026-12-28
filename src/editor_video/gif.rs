@@ -6,6 +6,7 @@
 //! menahan seluruh animasi). Kompresi LZW standar GIF dengan
 //! code size tumbuh 8->12 bit dan clear code saat kamus penuh.
 
+use crate::config::tr;
 use std::io::Write;
 
 /// Satu frame RGBA rapat untuk encoder GIF.
@@ -74,7 +75,7 @@ impl<W: Write> GifWriter<W> {
         if width == 0 || height == 0 || width > u16::MAX as u32 || height > u16::MAX as u32 {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                "invalid GIF dimensions",
+                tr("dimensi GIF tidak valid", "invalid GIF dimensions"),
             ));
         }
         writer.write_all(b"GIF89a")?;
@@ -106,14 +107,17 @@ impl<W: Write> GifWriter<W> {
         if frame.width != self.width as u32 || frame.height != self.height as u32 {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                "GIF frame size does not match the canvas",
+                tr(
+                    "ukuran frame GIF tidak cocok dengan kanvas",
+                    "GIF frame size does not match the canvas",
+                ),
             ));
         }
         let pixels = frame.width as usize * frame.height as usize;
         if frame.rgba.len() < pixels * 4 {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                "buffer frame GIF kurang",
+                tr("buffer frame GIF kurang", "GIF frame buffer is too small"),
             ));
         }
         // Graphic Control Extension: delay, tanpa transparansi.
@@ -143,7 +147,7 @@ impl<W: Write> GifWriter<W> {
         if self.frames_written == 0 {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                "GIF tanpa frame",
+                tr("GIF tanpa frame", "GIF has no frames"),
             ));
         }
         self.writer.write_all(&[0x3B])?;

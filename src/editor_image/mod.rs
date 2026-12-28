@@ -284,6 +284,39 @@ impl Default for TextStyle {
     }
 }
 
+/// Permintaan rasterisasi satu baris teks (tanpa `\n`).
+/// `font_size` adalah tinggi em dalam piksel dokumen, sama
+/// seperti ukuran font preview.
+#[derive(Debug, Clone, Copy)]
+pub struct TextRasterRequest<'a> {
+    pub text: &'a str,
+    pub font_size: f32,
+    pub family: FontFamily,
+    pub bold: bool,
+    pub italic: bool,
+}
+
+/// Mask coverage teks anti-alias: satu byte alpha per piksel,
+/// baris-mayor dari kiri-atas. Warna diterapkan saat komposit,
+/// sehingga mask yang sama dipakai untuk bayangan, stroke, dan
+/// isi. `origin` adalah offset titik jangkar teks (kiri-atas
+/// kotak em) dari kiri-atas mask; `advance` lebar maju baris
+/// dalam piksel dokumen untuk perataan dan garis bawah.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TextMask {
+    pub width: u32,
+    pub height: u32,
+    pub coverage: Vec<u8>,
+    pub origin: Point,
+    pub advance: f32,
+}
+
+/// Rasterizer teks platform. Harus aman dipanggil dari thread
+/// worker (render ekspor berjalan di latar). Mengembalikan
+/// `None` bila font/platform gagal; pemanggil memakai fallback
+/// vektor anti-alias bawaan.
+pub type TextRasterizer = fn(&TextRasterRequest<'_>) -> Option<TextMask>;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StampKind {
     Check,
@@ -485,18 +518,81 @@ fn points_bounds(points: &[Point]) -> RectF {
     RectF::new(min_x, min_y, max_x - min_x, max_y - min_y)
 }
 
-/// Estimated rendered size of `text` at `font_size` (block-glyph metrics).
+/// Estimated rendered size of `text` at `font_size`, in document
+/// pixels. RC11: metrik font proporsional (rata-rata \u00b10,55 em per
+/// karakter, tinggi baris 1,25 em) mengikuti font sistem yang
+/// dipakai preview + ekspor GDI, bukan lagi glyph blok 3x5.
+/// Nilai persis per baris datang dari mask rasterizer saat render;
+/// perkiraan ini hanya untuk bounds/seleksi/latar.
 pub fn text_extent(text: &str, font_size: f32) -> (f32, f32) {
-    let scale = (font_size / 7.0).max(1.0);
-    let lines: Vec<&str> = text.lines().collect();
-    let longest = lines.iter().map(|l| l.chars().count()).max().unwrap_or(0);
-    let width = if longest == 0 {
-        0.0
-    } else {
-        (longest as f32 * 4.0 - 1.0) * scale
-    };
-    let height = lines.len().max(1) as f32 * 7.0 * scale;
+    let font_size = font_size.clamp(1.0, 400.0);
+    let width = text
+        .lines()
+        .map(|line| {
+            line.chars()
+                .map(|ch| char_advance_factor(ch) * font_size)
+                .sum::<f32>()
+        })
+        .fold(0.0f32, f32::max);
+    let height = text.lines().count().max(1) as f32 * font_size * 1.25;
     (width, height)
+}
+
+/// Lebar maju relatif (em) satu karakter untuk perkiraan dan
+/// rasterizer vektor fallback. Mono memakai lebar tetap di
+/// rasterizer; di sini faktor proporsional cukup untuk bounds.
+fn char_advance_factor(ch: char) -> f32 {
+    match ch {
+        ' ' => 0.30,
+        'i' | 'l' | 'j' | 'I' | '|' | '.' | ',' | ':' | ';' | '\'' | '!' => 0.30,
+        'f' | 't' | 'r' | '(' | ')' | '[' | ']' | '{' | '}' => 0.38,
+        'm' | 'w' | 'M' | 'W' => 0.86,
+        'A'..='Z' => 0.68,
+        '0'..='9' => 0.58,
+        _ => 0.55,
+    }
+}
+
+/// Rasio kontras WCAG 2.x antara dua warna sRGB (1,0..=21,0).
+pub fn contrast_ratio(a: Color, b: Color) -> f32 {
+    fn luminance(color: Color) -> f32 {
+        let channel = |value: u8| {
+            let value = value as f32 / 255.0;
+            if value <= 0.04045 {
+                value / 12.92
+            } else {
+                ((value + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * channel(color.r) + 0.7152 * channel(color.g) + 0.0722 * channel(color.b)
+    }
+    let (la, lb) = (luminance(a), luminance(b));
+    let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+/// Warna isian slider kontras. RC11: isian TEAL gelap lama
+/// (#0F766E di trek #30363D) hanya \u00b12,23:1; tema gelap memakai
+/// aksen lebih terang agar >= 3:1 terhadap trek maupun latar.
+pub fn slider_fill_color(dark: bool) -> Color {
+    if dark {
+        Color::rgb(0x14, 0xB8, 0xA6)
+    } else {
+        Color::rgb(0x0F, 0x76, 0x6E)
+    }
+}
+
+/// Preview tajam (master 3.1): zoom >= 100% memakai filter
+/// NEAREST/pixel-grid, di bawah 100% LINEAR agar downscale halus.
+pub fn preview_uses_nearest(px: f32) -> bool {
+    px >= 1.0
+}
+
+/// B05-N1: press primer selalu memulai interaksi kanvas; pan
+/// bila tombol tengah, atau Space ditahan dan pengguna tidak
+/// sedang mengetik di kotak teks (Space adalah karakter di sana).
+pub fn canvas_press_is_pan(middle_pressed: bool, space_down: bool, typing: bool) -> bool {
+    middle_pressed || (space_down && !typing)
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1168,8 +1264,25 @@ impl EditorDocument {
     // -- Rendering -----------------------------------------------------------
 
     /// Renders the document over the base image into a new [`ImageBuffer`].
+    /// Teks memakai rasterizer vektor anti-alias bawaan; jalur
+    /// Windows memakai [`Self::render_with_text_rasterizer`] dengan
+    /// font sistem (GDI) agar sama rupa dengan preview.
     pub fn render(&self, base: &ImageBuffer) -> Result<ImageBuffer, EditorError> {
         self.render_rgba(base.width, base.height, &base.rgba)
+    }
+
+    /// Render dengan rasterizer teks platform (mis. GDI font
+    /// sistem di Windows). Rasterizer mengembalikan mask coverage
+    /// satu baris; `None` berarti pakai fallback vektor bawaan
+    /// yang tetap anti-alias. Komposit, bayangan/stroke, rotasi
+    /// supersampled, dan pemotongan crop tetap di sini sehingga
+    /// urutan objek dan hasil akhir konsisten di semua jalur.
+    pub fn render_with_text_rasterizer(
+        &self,
+        base: &ImageBuffer,
+        rasterizer: TextRasterizer,
+    ) -> Result<ImageBuffer, EditorError> {
+        self.render_rgba_inner(base.width, base.height, &base.rgba, Some(rasterizer))
     }
 
     pub fn render_rgba(
@@ -1177,6 +1290,16 @@ impl EditorDocument {
         base_width: u32,
         base_height: u32,
         rgba: &[u8],
+    ) -> Result<ImageBuffer, EditorError> {
+        self.render_rgba_inner(base_width, base_height, rgba, None)
+    }
+
+    fn render_rgba_inner(
+        &self,
+        base_width: u32,
+        base_height: u32,
+        rgba: &[u8],
+        rasterizer: Option<TextRasterizer>,
     ) -> Result<ImageBuffer, EditorError> {
         if base_width != self.base_width || base_height != self.base_height {
             return Err(EditorError::BaseSizeMismatch {
@@ -1218,7 +1341,7 @@ impl EditorDocument {
         }
 
         for object in &self.state.objects {
-            draw_object_rotated(&mut canvas, object);
+            draw_object_rotated(&mut canvas, object, rasterizer);
         }
 
         // Resize scale (nearest neighbour keeps screenshot text crisp).
@@ -1466,6 +1589,76 @@ impl Canvas {
     }
 }
 
+/// Rasterisasi satu baris menjadi potongan mask (maks 48
+/// karakter per potongan agar mask font besar/baris panjang
+/// tetap terbatas). Rasterizer platform dicoba dulu; gagal =
+/// fallback vektor anti-alias bawaan, bukan bitmap blok.
+fn rasterize_line(
+    line: &str,
+    font_size: f32,
+    style: TextStyle,
+    rasterizer: Option<TextRasterizer>,
+) -> Vec<TextMask> {
+    let mut masks = Vec::new();
+    let mut budget: usize = 64 * 1024 * 1024;
+    let chars: Vec<(usize, char)> = line.char_indices().collect();
+    let mut start = 0usize;
+    while start < chars.len() {
+        let end = (start + 48).min(chars.len());
+        let byte_start = chars[start].0;
+        let byte_end = if end < chars.len() {
+            chars[end].0
+        } else {
+            line.len()
+        };
+        let chunk = &line[byte_start..byte_end];
+        let request = TextRasterRequest {
+            text: chunk,
+            font_size,
+            family: style.family,
+            bold: style.bold,
+            italic: style.italic,
+        };
+        let mask = rasterizer
+            .and_then(|rasterize| rasterize(&request))
+            .or_else(|| rasterize_text_fallback(&request));
+        if let Some(mask) = mask {
+            budget = budget.saturating_sub(mask.coverage.len());
+            masks.push(mask);
+            if budget == 0 {
+                break;
+            }
+        }
+        start = end;
+    }
+    masks
+}
+
+/// Komposit mask coverage dengan warna `color` pada jangkar
+/// `anchor` (kiri-atas kotak em). Piksel di luar kanvas
+/// terpotong bersih oleh `blend_pixel` (crop kanvas).
+fn composite_text_mask(canvas: &mut Canvas, mask: &TextMask, anchor: Point, color: Color) {
+    if color.a == 0 || mask.width == 0 || mask.height == 0 {
+        return;
+    }
+    let left = (anchor.x - mask.origin.x).round() as i32;
+    let top = (anchor.y - mask.origin.y).round() as i32;
+    for y in 0..mask.height as i32 {
+        let row = y as usize * mask.width as usize;
+        for x in 0..mask.width as i32 {
+            let coverage = mask.coverage.get(row + x as usize).copied().unwrap_or(0);
+            if coverage == 0 {
+                continue;
+            }
+            let alpha = (coverage as u32 * color.a as u32 / 255) as u8;
+            if alpha > 0 {
+                canvas.blend_pixel(left + x, top + y, color.with_alpha(alpha));
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn draw_styled_text(
     canvas: &mut Canvas,
     position: Point,
@@ -1473,53 +1666,83 @@ fn draw_styled_text(
     font_size: f32,
     color: Color,
     style: TextStyle,
+    background: Option<Color>,
+    rasterizer: Option<TextRasterizer>,
 ) {
-    let (width, _height) = text_extent(text, font_size);
-    let line_height = 7.0 * (font_size / 7.0).max(1.0);
-    for (index, line) in text.lines().enumerate() {
-        let (line_width, _) = text_extent(line, font_size);
+    let font_size = font_size.clamp(1.0, 400.0);
+    let line_height = font_size * 1.25;
+    // Rasterisasi semua baris dulu: perataan memakai lebar maju
+    // nyata dari font, bukan perkiraan jumlah karakter.
+    let lines: Vec<Vec<TextMask>> = text
+        .lines()
+        .map(|line| rasterize_line(line, font_size, style, rasterizer))
+        .collect();
+    let line_width = |masks: &[TextMask]| masks.iter().map(|mask| mask.advance).sum::<f32>();
+    let width = lines
+        .iter()
+        .map(|masks| line_width(masks))
+        .fold(0.0f32, f32::max);
+    if let Some(bg) = background {
+        // Latar membulat mengikuti lebar maju nyata font dan
+        // tinggi baris, sama seperti kotak preview.
+        let pad = style.bg_padding.max(0.0);
+        let height = lines.len().max(1) as f32 * line_height;
+        let rect = RectF::new(
+            position.x - pad,
+            position.y - pad,
+            width + pad * 2.0,
+            height + pad * 2.0,
+        );
+        let radius = style.bg_radius.clamp(0.0, rect.height / 2.0);
+        let x0 = rect.x.floor() as i32;
+        let x1 = rect.right().ceil() as i32;
+        let y0 = rect.y.floor() as i32;
+        let y1 = rect.bottom().ceil() as i32;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let cx = (x as f32).clamp(rect.x + radius, rect.right() - radius);
+                let cy = (y as f32).clamp(rect.y + radius, rect.bottom() - radius);
+                let dx = x as f32 - cx;
+                let dy = y as f32 - cy;
+                // Anti-alias tepi membulat: coverage dari jarak
+                // ke tepi radius (1 px transisi).
+                let dist = (dx * dx + dy * dy).sqrt();
+                let coverage = (radius + 0.5 - dist).clamp(0.0, 1.0);
+                if coverage > 0.0 {
+                    let alpha = (coverage * bg.a as f32).round() as u8;
+                    canvas.blend_pixel(x, y, bg.with_alpha(alpha));
+                }
+            }
+        }
+    }
+    for (index, masks) in lines.iter().enumerate() {
+        let advance = line_width(masks);
         let x = match style.align {
             TextAlign::Left => position.x,
-            TextAlign::Center => position.x + (width - line_width) / 2.0,
-            TextAlign::Right => position.x + (width - line_width),
+            TextAlign::Center => position.x + (width - advance) / 2.0,
+            TextAlign::Right => position.x + (width - advance),
         };
         let y = position.y + index as f32 * line_height;
-        let shear = if style.italic { font_size * 0.12 } else { 0.0 };
-        let origin = Point::new(x + shear, y);
+        let draw_masks = |canvas: &mut Canvas, offset: Point, tint: Color| {
+            let mut cursor = x + offset.x;
+            for mask in masks {
+                composite_text_mask(canvas, mask, Point::new(cursor, y + offset.y), tint);
+                cursor += mask.advance;
+            }
+        };
         if style.shadow {
-            draw_block_text(
-                canvas,
-                Point::new(origin.x + 2.0, origin.y + 2.0),
-                line,
-                font_size,
-                Color::rgba(0, 0, 0, 160),
-            );
+            draw_masks(canvas, Point::new(2.0, 2.0), Color::rgba(0, 0, 0, 160));
         }
         if let Some(stroke) = style.stroke {
             for (dx, dy) in [(-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0)] {
-                draw_block_text(
-                    canvas,
-                    Point::new(origin.x + dx, origin.y + dy),
-                    line,
-                    font_size,
-                    stroke,
-                );
+                draw_masks(canvas, Point::new(dx, dy), stroke);
             }
         }
-        draw_block_text(canvas, origin, line, font_size, color);
-        if style.bold {
-            draw_block_text(
-                canvas,
-                Point::new(origin.x + 1.0, origin.y),
-                line,
-                font_size,
-                color,
-            );
-        }
-        if style.underline {
+        draw_masks(canvas, Point::default(), color);
+        if style.underline && advance > 0.0 {
             canvas.draw_line(
-                Point::new(x, y + line_height + 1.0),
-                Point::new(x + line_width, y + line_height + 1.0),
+                Point::new(x, y + font_size * 1.08),
+                Point::new(x + advance, y + font_size * 1.08),
                 (font_size / 14.0).max(1.0),
                 color,
             );
@@ -1585,42 +1808,119 @@ fn draw_stamp(
     }
 }
 
-/// Gambar objek dengan rotasi: render ke overlay transparan lalu
-/// putar piksel di sekitar pusat bounds (nearest-neighbour).
-fn draw_object_rotated(canvas: &mut Canvas, object: &EditorObject) {
+/// Gambar objek dengan rotasi 0-360 derajat: render ke overlay
+/// transparan seukuran bounds (bukan sekanvas, dan tidak
+/// terpotong tepi kanvas sebelum diputar), lalu sampel balik
+/// bilinear premultiplied dengan supersample 2x2 di sekitar
+/// pusat bounds. Hasilnya tepi mulus anti-alias, bukan tangga
+/// nearest-neighbour lama; pemotongan akhir mengikuti crop
+/// kanvas di `blend_pixel`.
+fn draw_object_rotated(
+    canvas: &mut Canvas,
+    object: &EditorObject,
+    rasterizer: Option<TextRasterizer>,
+) {
     if object.rotation_deg.abs() < 0.01
         || matches!(object.shape, Shape::Blur { .. } | Shape::Pixelate { .. })
     {
-        draw_object(canvas, object);
+        draw_object(canvas, object, rasterizer);
         return;
     }
-    let mut overlay = Canvas::new(canvas.width, canvas.height);
-    draw_object(&mut overlay, object);
-    let bounds = object.bounds();
-    let center = bounds.center();
+    // Overlay harus menampung seluruh lukisan objek sebelum
+    // diputar: ketebalan garis, bayangan/stroke, dan padding
+    // latar teks tidak boleh terpotong tepi overlay.
+    let text_pad = match &object.shape {
+        Shape::Text {
+            background, style, ..
+        } if background.is_some() => style.bg_padding.max(0.0),
+        _ => 0.0,
+    };
+    let bounds = object
+        .bounds()
+        .expanded(8.0 + object.thickness.max(0.0) + text_pad);
+    let overlay_w = bounds.width.ceil().clamp(1.0, 16384.0) as u32;
+    let overlay_h = bounds.height.ceil().clamp(1.0, 16384.0) as u32;
+    let mut overlay = Canvas::new(overlay_w, overlay_h);
+    let mut shifted = object.clone();
+    shifted.shape.translate(-bounds.x, -bounds.y);
+    draw_object(&mut overlay, &shifted, rasterizer);
+    let center = object.bounds().center();
     let angle = object.rotation_deg.to_radians();
     let (sin, cos) = angle.sin_cos();
     let reach = (bounds.width.hypot(bounds.height) / 2.0 + 4.0).ceil() as i32;
-    for y in (center.y as i32 - reach)..=(center.y as i32 + reach) {
-        for x in (center.x as i32 - reach)..=(center.x as i32 + reach) {
-            let dx = x as f32 - center.x;
-            let dy = y as f32 - center.y;
-            let source_x = center.x + dx * cos + dy * sin;
-            let source_y = center.y - dx * sin + dy * cos;
-            let sx = source_x.round() as i32;
-            let sy = source_y.round() as i32;
-            if sx < 0 || sy < 0 || sx >= overlay.width as i32 || sy >= overlay.height as i32 {
+    // Sampel bilinear premultiplied pada titik sumber (koordinat
+    // overlay). Di luar overlay = transparan.
+    let sample = |sx: f32, sy: f32| -> [f32; 4] {
+        let x0 = sx.floor() as i32;
+        let y0 = sy.floor() as i32;
+        let fx = sx - x0 as f32;
+        let fy = sy - y0 as f32;
+        let mut acc = [0.0f32; 4];
+        for (ox, oy, weight) in [
+            (0, 0, (1.0 - fx) * (1.0 - fy)),
+            (1, 0, fx * (1.0 - fy)),
+            (0, 1, (1.0 - fx) * fy),
+            (1, 1, fx * fy),
+        ] {
+            let (px, py) = (x0 + ox, y0 + oy);
+            if px < 0 || py < 0 || px >= overlay.width as i32 || py >= overlay.height as i32 {
                 continue;
             }
-            let pixel = overlay.pixel(sx as u32, sy as u32);
-            if pixel.a > 0 {
-                canvas.blend_pixel(x, y, pixel);
+            let pixel = overlay.pixel(px as u32, py as u32);
+            let alpha = pixel.a as f32 / 255.0;
+            acc[0] += pixel.r as f32 * alpha * weight;
+            acc[1] += pixel.g as f32 * alpha * weight;
+            acc[2] += pixel.b as f32 * alpha * weight;
+            acc[3] += pixel.a as f32 * weight;
+        }
+        acc
+    };
+    for y in (center.y as i32 - reach)..=(center.y as i32 + reach) {
+        for x in (center.x as i32 - reach)..=(center.x as i32 + reach) {
+            if x < 0 || y < 0 || x >= canvas.width as i32 || y >= canvas.height as i32 {
+                continue;
             }
+            // Supersample 2x2 sub-piksel agar rotasi sudut
+            // sembarang tidak bergerigi.
+            let mut acc = [0.0f32; 4];
+            for sub_y in [-0.25f32, 0.25] {
+                for sub_x in [-0.25f32, 0.25] {
+                    let dx = x as f32 + sub_x - center.x;
+                    let dy = y as f32 + sub_y - center.y;
+                    let source_x = center.x + dx * cos + dy * sin - bounds.x;
+                    let source_y = center.y - dx * sin + dy * cos - bounds.y;
+                    let sampled = sample(source_x, source_y);
+                    for channel in 0..4 {
+                        acc[channel] += sampled[channel] / 4.0;
+                    }
+                }
+            }
+            let alpha = acc[3].round().clamp(0.0, 255.0) as u8;
+            if alpha == 0 {
+                continue;
+            }
+            let unpremultiply = |value: f32| -> u8 {
+                if acc[3] <= 0.0 {
+                    0
+                } else {
+                    (value * 255.0 / acc[3]).round().clamp(0.0, 255.0) as u8
+                }
+            };
+            canvas.blend_pixel(
+                x,
+                y,
+                Color::rgba(
+                    unpremultiply(acc[0]),
+                    unpremultiply(acc[1]),
+                    unpremultiply(acc[2]),
+                    alpha,
+                ),
+            );
         }
     }
 }
 
-fn draw_object(canvas: &mut Canvas, object: &EditorObject) {
+fn draw_object(canvas: &mut Canvas, object: &EditorObject, rasterizer: Option<TextRasterizer>) {
     let color = object.color;
     let thickness = object.thickness;
     match &object.shape {
@@ -1699,37 +1999,19 @@ fn draw_object(canvas: &mut Canvas, object: &EditorObject) {
             background,
             style,
         } => {
-            let (w, h) = text_extent(text, *font_size);
-            if let Some(bg) = background {
-                // Latar membulat: rect + potong sudut radius.
-                let pad = style.bg_padding.max(0.0);
-                let rect = RectF::new(
-                    position.x - pad,
-                    position.y - pad,
-                    w + pad * 2.0,
-                    h + pad * 2.0,
-                );
-                let radius = style.bg_radius.clamp(0.0, rect.height / 2.0);
-                let x0 = rect.x.floor() as i32;
-                let x1 = rect.right().ceil() as i32;
-                let y0 = rect.y.floor() as i32;
-                let y1 = rect.bottom().ceil() as i32;
-                for y in y0..y1 {
-                    for x in x0..x1 {
-                        let cx = (x as f32).clamp(rect.x + radius, rect.right() - radius);
-                        let cy = (y as f32).clamp(rect.y + radius, rect.bottom() - radius);
-                        let dx = x as f32 - cx;
-                        let dy = y as f32 - cy;
-                        if dx * dx + dy * dy <= radius * radius + 1.0 {
-                            canvas.blend_pixel(x, y, *bg);
-                        }
-                    }
-                }
-            }
-            // Perataan multi-baris + gaya: bayangan, garis tepi,
-            // bold (geser 1px), italic (shear per baris di
-            // draw_block_text_styled), underline.
-            draw_styled_text(canvas, *position, text, *font_size, color, *style);
+            // Latar, perataan multi-baris, bayangan, stroke,
+            // bold/italic (di mask font), underline: satu jalur
+            // mask anti-alias untuk ekspor sesuai preview.
+            draw_styled_text(
+                canvas,
+                *position,
+                text,
+                *font_size,
+                color,
+                *style,
+                *background,
+                rasterizer,
+            );
         }
         Shape::Stamp {
             center,
@@ -1755,7 +2037,6 @@ fn draw_object(canvas: &mut Canvas, object: &EditorObject) {
             }
             let label = number.to_string();
             let font_size = (radius * 1.1).max(7.0);
-            let (w, h) = text_extent(&label, font_size);
             let luminance =
                 0.299 * color.r as f32 + 0.587 * color.g as f32 + 0.114 * color.b as f32;
             let fg = if luminance > 150.0 {
@@ -1763,13 +2044,18 @@ fn draw_object(canvas: &mut Canvas, object: &EditorObject) {
             } else {
                 Color::WHITE
             };
-            draw_block_text(
-                canvas,
-                Point::new(center.x - w / 2.0, center.y - h / 2.0),
-                &label,
-                font_size,
-                fg,
-            );
+            let masks = rasterize_line(&label, font_size, TextStyle::default(), rasterizer);
+            let advance: f32 = masks.iter().map(|mask| mask.advance).sum();
+            let mut cursor = center.x - advance / 2.0;
+            for mask in &masks {
+                composite_text_mask(
+                    canvas,
+                    mask,
+                    Point::new(cursor, center.y - font_size * 0.51),
+                    fg,
+                );
+                cursor += mask.advance;
+            }
         }
         Shape::Blur { rect, radius } => blur_region(canvas, *rect, *radius),
         Shape::Pixelate { rect, block_size } => pixelate_region(canvas, *rect, *block_size),
@@ -1983,100 +2269,294 @@ fn pixelate_region(canvas: &mut Canvas, rect: RectF, block_size: u32) {
 }
 
 // ---------------------------------------------------------------------------
-// Block-glyph text (3x5). Keeps export dependency-free and LTSC-safe; the
-// egui canvas may preview with a real font while export uses these glyphs.
+// Rasterizer teks vektor fallback (anti-alias, murni Rust).
+//
+// Dipakai bila rasterizer platform (GDI font sistem di Windows)
+// tidak tersedia/gagal, dan di jalur non-Windows/test. Glyph
+// adalah garis tengah (stroke) vektor pada kotak 6x10: garis
+// dasar y=8,2, tinggi kapital y=1,0, tinggi-x y=3,4, descender
+// y=10. Coverage tiap piksel dihitung analitik dari jarak ke
+// segmen terdekat, jadi tepi selalu bergradasi (tidak ada blok
+// 3x5 lama yang membuat huruf kecil jadi kapital dan rotasi
+// bergerigi). Huruf beraksen Latin dasar dipetakan ke huruf
+// dasarnya; karakter tak dikenal menjadi kotak berongga.
 // ---------------------------------------------------------------------------
 
-fn draw_block_text(canvas: &mut Canvas, position: Point, text: &str, font_size: f32, color: Color) {
-    let scale = ((font_size / 7.0).round() as i32).max(1);
-    for (line_index, line) in text.lines().enumerate() {
-        let origin_y = position.y.round() as i32 + line_index as i32 * 7 * scale;
-        for (char_index, ch) in line.chars().enumerate() {
-            let glyph = glyph_rows(ch);
-            let origin_x = position.x.round() as i32 + char_index as i32 * 4 * scale;
-            for (row, bits) in glyph.iter().enumerate() {
-                for col in 0..3 {
-                    if bits & (0b100 >> col) != 0 {
-                        for dy in 0..scale {
-                            for dx in 0..scale {
-                                canvas.blend_pixel(
-                                    origin_x + col * scale + dx,
-                                    origin_y + row as i32 * scale + dy,
-                                    color,
-                                );
-                            }
-                        }
-                    }
-                }
+/// Rasterisasi satu baris teks menjadi mask coverage anti-alias.
+pub fn rasterize_text_fallback(request: &TextRasterRequest<'_>) -> Option<TextMask> {
+    let font_size = request.font_size.clamp(1.0, 400.0);
+    let advance_of = |ch: char| -> f32 {
+        match request.family {
+            FontFamily::Mono => font_size * 0.62,
+            FontFamily::Serif => char_advance_factor(ch) * font_size * 1.03,
+            FontFamily::Sans => char_advance_factor(ch) * font_size,
+        }
+    };
+    let advance: f32 = request.text.chars().map(advance_of).sum();
+    let pad = (font_size * 0.20).ceil() + 2.0;
+    let width = (advance + pad * 2.0).ceil().clamp(1.0, 20000.0) as u32;
+    let height = (font_size * 1.18 + pad * 2.0).ceil().clamp(1.0, 2000.0) as u32;
+    let mut coverage = vec![0u8; width as usize * height as usize];
+    let stroke_width = font_size
+        * match (request.family, request.bold) {
+            (_, true) => 0.165,
+            (FontFamily::Serif, false) => 0.098,
+            _ => 0.108,
+        };
+    let half = (stroke_width / 2.0).max(0.45);
+    let baseline = pad + font_size * 0.82;
+    let mut cursor = pad;
+    for ch in request.text.chars() {
+        let char_advance = advance_of(ch);
+        let glyph_width = (char_advance - font_size * 0.08).max(font_size * 0.10);
+        let left = cursor + font_size * 0.04;
+        for stroke in glyph_strokes(ch) {
+            let points: Vec<Point> = stroke
+                .split_whitespace()
+                .filter_map(|pair| {
+                    let (x, y) = pair.split_once(',')?;
+                    let gx: f32 = x.parse().ok()?;
+                    let gy: f32 = y.parse().ok()?;
+                    let px = left + gx / 6.0 * glyph_width;
+                    let py = pad + gy / 10.0 * font_size;
+                    // Italic: geser miring terhadap garis dasar.
+                    let px = if request.italic {
+                        px + (baseline - py) * 0.18
+                    } else {
+                        px
+                    };
+                    Some(Point::new(px, py))
+                })
+                .collect();
+            if points.len() == 1 {
+                paint_segment(&mut coverage, width, height, points[0], points[0], half);
+            }
+            for pair in points.windows(2) {
+                paint_segment(&mut coverage, width, height, pair[0], pair[1], half);
+            }
+        }
+        cursor += char_advance;
+    }
+    Some(TextMask {
+        width,
+        height,
+        coverage,
+        origin: Point::new(pad, pad),
+        advance,
+    })
+}
+
+/// Cat coverage satu segmen: hanya piksel dalam kotak segmen
+/// diperluas setengah lebar gores + 1 yang dihitung jaraknya.
+fn paint_segment(coverage: &mut [u8], width: u32, height: u32, from: Point, to: Point, half: f32) {
+    let reach = half + 1.0;
+    let x0 = ((from.x.min(to.x) - reach).floor() as i32).max(0);
+    let x1 = ((from.x.max(to.x) + reach).ceil() as i32).min(width as i32 - 1);
+    let y0 = ((from.y.min(to.y) - reach).floor() as i32).max(0);
+    let y1 = ((from.y.max(to.y) + reach).ceil() as i32).min(height as i32 - 1);
+    let dx = to.x - from.x;
+    let dy = to.y - from.y;
+    let length_sq = dx * dx + dy * dy;
+    for y in y0..=y1 {
+        for x in x0..=x1 {
+            let px = x as f32 + 0.5;
+            let py = y as f32 + 0.5;
+            let t = if length_sq <= f32::EPSILON {
+                0.0
+            } else {
+                (((px - from.x) * dx + (py - from.y) * dy) / length_sq).clamp(0.0, 1.0)
+            };
+            let nearest_x = from.x + dx * t;
+            let nearest_y = from.y + dy * t;
+            let dist = ((px - nearest_x).powi(2) + (py - nearest_y).powi(2)).sqrt();
+            let value = ((half + 0.5 - dist).clamp(0.0, 1.0) * 255.0).round() as u8;
+            let index = y as usize * width as usize + x as usize;
+            if let Some(slot) = coverage.get_mut(index)
+                && value > *slot
+            {
+                *slot = value;
             }
         }
     }
 }
 
-/// 3x5 glyph rows, bit 2 = left column. Lowercase folds to uppercase;
-/// unknown characters render as a hollow box.
-fn glyph_rows(ch: char) -> [u8; 5] {
-    match ch.to_ascii_uppercase() {
-        'A' => [0b010, 0b101, 0b111, 0b101, 0b101],
-        'B' => [0b110, 0b101, 0b110, 0b101, 0b110],
-        'C' => [0b011, 0b100, 0b100, 0b100, 0b011],
-        'D' => [0b110, 0b101, 0b101, 0b101, 0b110],
-        'E' => [0b111, 0b100, 0b110, 0b100, 0b111],
-        'F' => [0b111, 0b100, 0b110, 0b100, 0b100],
-        'G' => [0b011, 0b100, 0b101, 0b101, 0b011],
-        'H' => [0b101, 0b101, 0b111, 0b101, 0b101],
-        'I' => [0b111, 0b010, 0b010, 0b010, 0b111],
-        'J' => [0b001, 0b001, 0b001, 0b101, 0b010],
-        'K' => [0b101, 0b110, 0b100, 0b110, 0b101],
-        'L' => [0b100, 0b100, 0b100, 0b100, 0b111],
-        'M' => [0b101, 0b111, 0b111, 0b101, 0b101],
-        'N' => [0b101, 0b111, 0b111, 0b111, 0b101],
-        'O' => [0b010, 0b101, 0b101, 0b101, 0b010],
-        'P' => [0b110, 0b101, 0b110, 0b100, 0b100],
-        'Q' => [0b010, 0b101, 0b101, 0b110, 0b011],
-        'R' => [0b110, 0b101, 0b110, 0b101, 0b101],
-        'S' => [0b011, 0b100, 0b010, 0b001, 0b110],
-        'T' => [0b111, 0b010, 0b010, 0b010, 0b010],
-        'U' => [0b101, 0b101, 0b101, 0b101, 0b111],
-        'V' => [0b101, 0b101, 0b101, 0b101, 0b010],
-        'W' => [0b101, 0b101, 0b111, 0b111, 0b101],
-        'X' => [0b101, 0b101, 0b010, 0b101, 0b101],
-        'Y' => [0b101, 0b101, 0b010, 0b010, 0b010],
-        'Z' => [0b111, 0b001, 0b010, 0b100, 0b111],
-        '0' => [0b111, 0b101, 0b101, 0b101, 0b111],
-        '1' => [0b010, 0b110, 0b010, 0b010, 0b111],
-        '2' => [0b110, 0b001, 0b010, 0b100, 0b111],
-        '3' => [0b110, 0b001, 0b010, 0b001, 0b110],
-        '4' => [0b101, 0b101, 0b111, 0b001, 0b001],
-        '5' => [0b111, 0b100, 0b110, 0b001, 0b110],
-        '6' => [0b011, 0b100, 0b110, 0b101, 0b010],
-        '7' => [0b111, 0b001, 0b010, 0b010, 0b010],
-        '8' => [0b010, 0b101, 0b010, 0b101, 0b010],
-        '9' => [0b010, 0b101, 0b011, 0b001, 0b110],
-        ' ' => [0, 0, 0, 0, 0],
-        '.' => [0, 0, 0, 0, 0b010],
-        ',' => [0, 0, 0, 0b010, 0b100],
-        ':' => [0, 0b010, 0, 0b010, 0],
-        ';' => [0, 0b010, 0, 0b010, 0b100],
-        '!' => [0b010, 0b010, 0b010, 0, 0b010],
-        '?' => [0b110, 0b001, 0b010, 0, 0b010],
-        '-' => [0, 0, 0b111, 0, 0],
-        '_' => [0, 0, 0, 0, 0b111],
-        '/' => [0b001, 0b001, 0b010, 0b100, 0b100],
-        '\\' => [0b100, 0b100, 0b010, 0b001, 0b001],
-        '(' => [0b001, 0b010, 0b010, 0b010, 0b001],
-        ')' => [0b100, 0b010, 0b010, 0b010, 0b100],
-        '+' => [0, 0b010, 0b111, 0b010, 0],
-        '=' => [0, 0b111, 0, 0b111, 0],
-        '%' => [0b101, 0b001, 0b010, 0b100, 0b101],
-        '@' => [0b010, 0b101, 0b111, 0b100, 0b011],
-        '#' => [0b101, 0b111, 0b101, 0b111, 0b101],
-        '*' => [0b101, 0b010, 0b101, 0, 0],
-        '\'' => [0b010, 0b010, 0, 0, 0],
-        '"' => [0b101, 0b101, 0, 0, 0],
-        '<' => [0b001, 0b010, 0b100, 0b010, 0b001],
-        '>' => [0b100, 0b010, 0b001, 0b010, 0b100],
-        _ => [0b111, 0b101, 0b101, 0b101, 0b111],
+/// Huruf dasar untuk aksen Latin umum; karakter lain apa adanya.
+fn base_letter(ch: char) -> char {
+    match ch {
+        'à'..='å' => 'a',
+        'À'..='Å' => 'A',
+        'è'..='ë' => 'e',
+        'È'..='Ë' => 'E',
+        'ì'..='ï' => 'i',
+        'Ì'..='Ï' => 'I',
+        'ò'..='ö' => 'o',
+        'Ò'..='Ö' => 'O',
+        'ù'..='ü' => 'u',
+        'Ù'..='Ü' => 'U',
+        'ý' | 'ÿ' => 'y',
+        'Ý' => 'Y',
+        'ñ' => 'n',
+        'Ñ' => 'N',
+        'ç' => 'c',
+        'Ç' => 'C',
+        '‘' | '’' => '\'',
+        '“' | '”' => '"',
+        '–' | '—' => '-',
+        _ => ch,
+    }
+}
+
+/// Garis tengah glyph pada kotak 6x10 (lihat kepala bagian).
+/// Tiap string satu gores: titik `x,y` dipisah spasi.
+fn glyph_strokes(ch: char) -> &'static [&'static str] {
+    match base_letter(ch) {
+        'A' => &["0,8.2 3,1 6,8.2", "1.4,5.6 4.6,5.6"],
+        'B' => &[
+            "0.6,1 0.6,8.2",
+            "0.6,1 3.6,1 5,2.2 5,3.4 3.6,4.6 0.6,4.6",
+            "3.6,4.6 5.4,5.6 5.4,7 3.8,8.2 0.6,8.2",
+        ],
+        'C' => &["5.4,2.4 4,1 2,1 0.6,2.6 0.6,6.6 2,8.2 4,8.2 5.4,6.8"],
+        'D' => &["0.6,1 0.6,8.2", "0.6,1 3.2,1 5.4,3 5.4,6.2 3.2,8.2 0.6,8.2"],
+        'E' => &["5.2,1 0.6,1 0.6,8.2 5.2,8.2", "0.6,4.6 4.2,4.6"],
+        'F' => &["5.2,1 0.6,1 0.6,8.2", "0.6,4.4 4,4.4"],
+        'G' => &["5.4,2.4 4,1 2,1 0.6,2.8 0.6,6.4 2,8.2 4.2,8.2 5.6,6.8 5.6,5 3.4,5"],
+        'H' => &["0.6,1 0.6,8.2", "5.4,1 5.4,8.2", "0.6,4.6 5.4,4.6"],
+        'I' => &["3,1 3,8.2", "1.2,1 4.8,1", "1.2,8.2 4.8,8.2"],
+        'J' => &["3,1 5.6,1", "5,1 5,6.8 3.8,8.2 1.6,8.2 0.6,6.8"],
+        'K' => &["0.6,1 0.6,8.2", "5.2,1 0.8,4.8", "1.8,3.8 5.4,8.2"],
+        'L' => &["0.6,1 0.6,8.2 5.2,8.2"],
+        'M' => &["0.4,8.2 0.4,1 3,4.6 5.6,1 5.6,8.2"],
+        'N' => &["0.6,8.2 0.6,1 5.4,8.2 5.4,1"],
+        'O' | '0' => &["3,1 5,1.8 5.7,4.6 5,7.4 3,8.2 1,7.4 0.3,4.6 1,1.8 3,1"],
+        'P' => &["0.6,8.2 0.6,1 3.8,1 5.4,2.4 5.4,3.8 3.8,5 0.6,5"],
+        'Q' => &[
+            "3,1 5,1.8 5.7,4.6 5,7.4 3,8.2 1,7.4 0.3,4.6 1,1.8 3,1",
+            "3.8,6.2 5.8,8.6",
+        ],
+        'R' => &[
+            "0.6,8.2 0.6,1 3.8,1 5.4,2.4 5.4,3.8 3.8,5 0.6,5",
+            "3.4,5 5.6,8.2",
+        ],
+        'S' => &["5.2,2.2 3.8,1 1.8,1 0.7,2.4 1.2,4 4.8,5.2 5.3,6.8 4,8.2 1.8,8.2 0.6,7"],
+        'T' => &["0.4,1 5.6,1", "3,1 3,8.2"],
+        'U' => &["0.6,1 0.6,6.4 1.8,8.2 4.2,8.2 5.4,6.4 5.4,1"],
+        'V' => &["0.4,1 3,8.2 5.6,1"],
+        'W' => &["0.2,1 1.4,8.2 3,3.4 4.6,8.2 5.8,1"],
+        'X' => &["0.6,1 5.4,8.2", "5.4,1 0.6,8.2"],
+        'Y' => &["0.4,1 3,4.4 5.6,1", "3,4.4 3,8.2"],
+        'Z' => &["0.6,1 5.4,1 0.6,8.2 5.4,8.2"],
+        'a' => &[
+            "5.2,3.4 5.2,8.2",
+            "5.2,4.6 3.8,3.4 1.8,3.4 0.7,5 0.7,6.8 1.8,8.2 3.8,8.2 5.2,6.8",
+        ],
+        'b' => &[
+            "0.8,1 0.8,8.2",
+            "0.8,4.8 2.4,3.4 4.2,3.4 5.4,5 5.4,6.8 4.2,8.2 2.2,8.2 0.8,7",
+        ],
+        'c' => &["5.2,4.4 3.8,3.4 1.9,3.4 0.7,5 0.7,6.8 1.9,8.2 3.8,8.2 5.2,7.2"],
+        'd' => &[
+            "5.2,1 5.2,8.2",
+            "5.2,4.8 3.8,3.4 1.8,3.4 0.6,5 0.6,6.8 1.8,8.2 3.8,8.2 5.2,7",
+        ],
+        'e' => &["0.7,5.6 5.3,5.6 5.3,4.6 4,3.4 2,3.4 0.7,5 0.7,6.8 2,8.2 4,8.2 5.3,7"],
+        'f' => &["5,1.6 3.8,1 2.4,1.8 2.4,8.2", "1,3.8 4.2,3.8"],
+        'g' => &[
+            "5.2,3.4 5.2,8.6 4,10 1.8,10 0.8,8.8",
+            "5.2,4.6 3.8,3.4 1.8,3.4 0.7,5 0.7,6.8 1.8,8.2 3.8,8.2 5.2,6.8",
+        ],
+        'h' => &["0.8,1 0.8,8.2", "0.8,4.8 2.4,3.4 4.2,3.4 5.2,4.8 5.2,8.2"],
+        'i' => &["3,3.4 3,8.2", "3,1.6"],
+        'j' => &["4,3.4 4,8.6 2.8,10 1,9.6", "4,1.6"],
+        'k' => &["0.8,1 0.8,8.2", "5,3.4 1,6", "2,5 5.2,8.2"],
+        'l' => &["3,1 3,8.2"],
+        'm' => &[
+            "0.6,3.4 0.6,8.2",
+            "0.6,4.6 1.8,3.4 3,4.2 3,8.2",
+            "3,4.6 4.2,3.4 5.4,4.2 5.4,8.2",
+        ],
+        'n' => &["0.8,3.4 0.8,8.2", "0.8,4.8 2.4,3.4 4.2,3.4 5.2,4.8 5.2,8.2"],
+        'o' => &["3,3.4 5,4.2 5.4,5.8 5,7.4 3,8.2 1,7.4 0.6,5.8 1,4.2 3,3.4"],
+        'p' => &[
+            "0.8,3.4 0.8,10",
+            "0.8,4.6 2.4,3.4 4.2,3.4 5.4,5 5.4,6.8 4.2,8.2 2.2,8.2 0.8,7",
+        ],
+        'q' => &[
+            "5.2,3.4 5.2,10",
+            "5.2,4.6 3.8,3.4 1.8,3.4 0.6,5 0.6,6.8 1.8,8.2 3.8,8.2 5.2,7",
+        ],
+        'r' => &["0.8,3.4 0.8,8.2", "0.8,4.8 2.2,3.4 4,3.4 5.2,4.4"],
+        's' => &["5,4.2 3.8,3.4 1.8,3.4 0.8,4.6 1.4,5.8 4.6,6.4 5.2,7.2 4,8.2 1.8,8.2 0.7,7.4"],
+        't' => &["3,1.8 3,7 4,8.2 5.2,8", "1.2,3.8 4.8,3.8"],
+        'u' => &["0.8,3.4 0.8,6.8 2,8.2 4,8.2 5.2,7 5.2,3.4", "5.2,7 5.2,8.2"],
+        'v' => &["0.6,3.4 3,8.2 5.4,3.4"],
+        'w' => &["0.2,3.4 1.4,8.2 3,4.8 4.6,8.2 5.8,3.4"],
+        'x' => &["0.8,3.4 5.2,8.2", "5.2,3.4 0.8,8.2"],
+        'y' => &["0.6,3.4 3,6.4 5.4,3.4", "3,6.4 2.2,9.4 1,10"],
+        'z' => &["0.8,3.4 5.2,3.4 0.8,8.2 5.2,8.2"],
+        '1' => &["1.8,2.4 3.4,1 3.4,8.2", "1.6,8.2 5,8.2"],
+        '2' => &["1,2.4 2.2,1 4.2,1 5.2,2.6 5,4.2 0.8,8.2 5.4,8.2"],
+        '3' => &[
+            "1,1.8 3,1 4.6,1.8 4.6,3.4 3.2,4.6 1.8,4.6",
+            "3.2,4.6 4.8,5.6 4.8,7 3.4,8.2 1.4,8.2 0.8,7",
+        ],
+        '4' => &["4.2,8.2 4.2,1 0.6,5.8 5.6,5.8"],
+        '5' => &["5.2,1 1,1 0.9,4.2 3.4,3.8 5,5 5,6.8 3.6,8.2 1.4,8.2 0.7,7"],
+        '6' => &["5,2 3.4,1 1.6,2.4 0.8,5.4 1.4,7.4 3,8.2 4.6,7.6 5.2,5.8 4,4.4 2,4.6 0.9,5.8"],
+        '7' => &["0.7,1 5.4,1 3,8.2"],
+        '8' => &[
+            "3,1 4.8,1.8 4.6,3.6 3,4.6 1.4,3.6 1.2,1.8 3,1",
+            "3,4.6 5.2,5.6 5,7.4 3,8.2 1,7.4 0.8,5.6 3,4.6",
+        ],
+        '9' => &["1,7.2 2.6,8.2 4.4,6.8 5.2,3.8 4.6,1.8 3,1 1.4,1.6 0.8,3.4 2,4.8 4,4.6 5.1,3.4"],
+        ' ' => &[],
+        '.' => &["3,8"],
+        ',' => &["3.4,7.6 2.6,9"],
+        ':' => &["3,3.6", "3,7.4"],
+        ';' => &["3,3.6", "3.4,7.6 2.6,9"],
+        '!' => &["3,1 3,5.8", "3,8"],
+        '?' => &["1,2.2 2.4,1 4.2,1.4 4.8,3 3,4.8 3,6", "3,8"],
+        '-' => &["1,4.8 5,4.8"],
+        '_' => &["0.6,9.2 5.4,9.2"],
+        '/' => &["5,1 1,8.6"],
+        '\\' => &["1,1 5,8.6"],
+        '(' => &["4.4,1 2.4,3 2.4,6.4 4.4,8.6"],
+        ')' => &["1.6,1 3.6,3 3.6,6.4 1.6,8.6"],
+        '[' => &["4.6,1 2,1 2,8.6 4.6,8.6"],
+        ']' => &["1.4,1 4,1 4,8.6 1.4,8.6"],
+        '{' => &["4.6,1 3,1.6 3,3.8 1.8,4.8 3,5.8 3,8 4.6,8.6"],
+        '}' => &["1.4,1 3,1.6 3,3.8 4.2,4.8 3,5.8 3,8 1.4,8.6"],
+        '+' => &["3,2.6 3,7", "1,4.8 5,4.8"],
+        '=' => &["1,3.8 5,3.8", "1,6 5,6"],
+        '%' => &[
+            "1.6,1.4 3,2 3,3.6 1.6,4.2 0.4,3.4 0.6,2 1.6,1.4",
+            "5.2,1 1,8.6",
+            "4.4,5.4 5.8,6 5.8,7.6 4.4,8.2 3.2,7.4 3.4,6 4.4,5.4",
+        ],
+        '@' => &[
+            "4.6,6.8 3.4,8.2 1.6,7.6 0.6,5.4 1.4,2.6 3.4,1.4 5.2,2.6 5.4,5.4 4.4,6.8",
+            "3.4,3.4 2.2,4 2.2,6 3.4,6.6 4.4,5.8 4.4,3.6",
+        ],
+        '#' => &[
+            "2.2,1 1.6,8.6",
+            "4.6,1 4,8.6",
+            "0.6,3.6 5.6,3.6",
+            "0.4,6.2 5.4,6.2",
+        ],
+        '*' => &["3,1.8 3,6.4", "1,3 5,5.2", "5,3 1,5.2"],
+        '\'' => &["3,1 2.6,2.8"],
+        '"' => &["2,1 1.7,2.8", "4.2,1 3.9,2.8"],
+        '<' => &["5,2 1,4.8 5,7.6"],
+        '>' => &["1,2 5,4.8 1,7.6"],
+        '&' => &["5.2,8.2 1.6,4.4 1,2.4 2.2,1.2 3.8,2 3.4,3.8 0.8,6.4 1.4,8.2 3.4,8.2 5.2,6.4"],
+        '$' => &[
+            "5.2,2.2 3.8,1 1.8,1 0.7,2.4 1.2,4 4.8,5.2 5.3,6.8 4,8.2 1.8,8.2 0.6,7",
+            "3,0.4 3,8.8",
+        ],
+        '°' => &["3,1.2 4.4,1.8 4.4,3.2 3,3.8 1.6,3.2 1.6,1.8 3,1.2"],
+        '•' | '·' => &["3,4.8"],
+        '…' => &["1,8", "3,8", "5,8"],
+        _ => &["0.8,1 5.2,1 5.2,8.2 0.8,8.2 0.8,1"],
     }
 }
 
@@ -2224,6 +2704,18 @@ impl CropSession {
     pub fn dimensions(&self) -> (u32, u32) {
         let rect = self.result_rect();
         (rect.width, rect.height)
+    }
+
+    /// Ukuran hasil crop dalam ruang dokumen: rotasi 90/270
+    /// menukar lebar dan tinggi, jadi label "Hasil: W x H"
+    /// harus menukar pasangan ini juga (RC11).
+    pub fn dimensions_for_rotation(&self, rotation: Rotation) -> (u32, u32) {
+        let (width, height) = self.dimensions();
+        if rotation.swaps_axes() {
+            (height, width)
+        } else {
+            (width, height)
+        }
     }
 
     /// The crop rectangle to apply, rounded and clamped to the base image.
@@ -2800,20 +3292,21 @@ impl EditorTopBarLayout {
             return normal;
         }
         // RC10 S240: jendela 992 (layar 1024) isi tersedia
-        // 972 px; kebutuhan kompak lama 992 px sehingga Simpan
-        // terpotong ScrollArea. Spacing naik ke 6, tombol
-        // dirampingkan: total tersalin 970 <= 972.
+        // 972 px. RC11: label "Simpan Sebagai..." (17 karakter,
+        // font 14,5) terpangkas di tombol 116 px, jadi tombol
+        // itu dilebarkan ke 134 px dan alat/ikon dirampingkan
+        // 32 -> 30 px: total tersalin tetap <= 972.
         Self {
             compact: true,
             spacing: 6.0,
             menu_width: 100.0,
-            tool_width: 32.0,
-            crop_width: 32.0,
-            icon_width: 32.0,
+            tool_width: 30.0,
+            crop_width: 30.0,
+            icon_width: 30.0,
             copy_width: 72.0,
             copy_copied_width: 100.0,
-            save_as_width: 116.0,
-            save_width: 88.0,
+            save_as_width: 134.0,
+            save_width: 84.0,
         }
     }
 }
@@ -3913,6 +4406,172 @@ mod rc10_tests {
             .filter(|pixel| pixel[0] < 100)
             .count();
         assert!(dark > 50, "piksel gelap {dark}");
+    }
+}
+
+#[cfg(test)]
+mod rc11_tests {
+    use super::*;
+
+    fn white_base(width: u32, height: u32) -> ImageBuffer {
+        ImageBuffer::new(
+            width,
+            height,
+            vec![255u8; width as usize * height as usize * 4],
+        )
+        .unwrap()
+    }
+
+    fn text_doc(rotation_deg: f32) -> EditorDocument {
+        let mut doc = EditorDocument::new(320, 200);
+        doc.add_object(
+            Shape::Text {
+                position: Point::new(60.0, 70.0),
+                text: "Halo Ag 123".to_string(),
+                font_size: 40.0,
+                background: None,
+                style: TextStyle::default(),
+            },
+            Color::BLACK,
+            1.0,
+        );
+        if rotation_deg != 0.0 {
+            assert!(doc.rotate_selected(rotation_deg, false));
+        }
+        doc
+    }
+
+    #[test]
+    fn teks_miring_30_derajat_anti_alias_bukan_blok() {
+        let out = text_doc(30.0).render(&white_base(320, 200)).unwrap();
+        let mut intermediate = 0usize;
+        let mut dark = 0usize;
+        for pixel in out.rgba.as_chunks::<4>().0 {
+            match pixel[0] {
+                0..=40 => dark += 1,
+                41..=214 => intermediate += 1,
+                _ => {}
+            }
+        }
+        assert!(dark > 100, "inti glyph gelap: {dark}");
+        // Bitmap 3x5 lama + rotasi nearest hanya menghasilkan
+        // hitam/putih; anti-alias wajib punya banyak abu antara.
+        assert!(
+            intermediate > 80,
+            "piksel abu perantara anti-alias: {intermediate}"
+        );
+    }
+
+    #[test]
+    fn teks_lurus_anti_alias_dan_huruf_kecil_beda() {
+        let mask = rasterize_text_fallback(&TextRasterRequest {
+            text: "Ag",
+            font_size: 40.0,
+            family: FontFamily::Sans,
+            bold: false,
+            italic: false,
+        })
+        .unwrap();
+        assert!(mask.advance > 30.0, "advance nyata: {}", mask.advance);
+        assert!(
+            mask.coverage.iter().any(|&v| (20..235).contains(&v)),
+            "coverage harus bergradasi, bukan 0/255 blok"
+        );
+        // 'g' descender: ada coverage di bawah garis dasar
+        // (origin.y + 0,82 em), yang tidak dimiliki glyph 3x5.
+        let baseline_row = (mask.origin.y + 40.0 * 0.82) as usize;
+        let below = mask
+            .coverage
+            .chunks(mask.width as usize)
+            .skip(baseline_row + 2)
+            .flatten()
+            .filter(|&&v| v > 40)
+            .count();
+        assert!(below > 0, "descender g harus turun di bawah garis dasar");
+    }
+
+    #[test]
+    fn teks_terpotong_bersih_mengikuti_crop_kanvas() {
+        // Teks menyeberangi tepi kanan kanvas hasil crop:
+        // render tidak panik, bagian dalam tetap tergambar,
+        // dan tidak ada piksel bocor di luar dimensi hasil.
+        let mut doc = EditorDocument::new(200, 120);
+        doc.set_crop(Some(Rect::new(0, 0, 120, 120)));
+        doc.add_object(
+            Shape::Text {
+                position: Point::new(80.0, 40.0),
+                text: "Panjang sekali".to_string(),
+                font_size: 32.0,
+                background: None,
+                style: TextStyle::default(),
+            },
+            Color::BLACK,
+            1.0,
+        );
+        assert!(doc.rotate_selected(25.0, false));
+        let out = doc.render(&white_base(200, 120)).unwrap();
+        assert_eq!((out.width, out.height), (120, 120));
+        let dark = out
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|pixel| pixel[0] < 100)
+            .count();
+        assert!(dark > 20, "bagian teks di dalam crop tergambar: {dark}");
+    }
+
+    #[test]
+    fn kontras_isian_slider_gelap_dan_terang_minimal_3() {
+        // Trek + latar tema gelap dan terang dari palet UI.
+        let dark_fill = slider_fill_color(true);
+        for background in [Color::rgb(0x30, 0x36, 0x3D), Color::rgb(0x11, 0x13, 0x17)] {
+            let ratio = contrast_ratio(dark_fill, background);
+            assert!(ratio >= 3.0, "gelap vs {background:?}: {ratio:.2}:1");
+        }
+        let light_fill = slider_fill_color(false);
+        for background in [Color::rgb(0xD0, 0xD7, 0xDE), Color::rgb(0xF5, 0xF6, 0xF8)] {
+            let ratio = contrast_ratio(light_fill, background);
+            assert!(ratio >= 3.0, "terang vs {background:?}: {ratio:.2}:1");
+        }
+    }
+
+    #[test]
+    fn space_drag_pan_dan_preview_tajam() {
+        assert!(canvas_press_is_pan(false, true, false), "Space+Drag pan");
+        assert!(canvas_press_is_pan(true, false, false), "tengah pan");
+        assert!(
+            !canvas_press_is_pan(false, true, true),
+            "mengetik: bukan pan"
+        );
+        assert!(!canvas_press_is_pan(false, false, false));
+        assert!(preview_uses_nearest(1.0));
+        assert!(preview_uses_nearest(2.0));
+        assert!(!preview_uses_nearest(0.99));
+    }
+
+    #[test]
+    fn label_hasil_crop_tukar_saat_rotasi_90_270() {
+        let session = CropSession::new(400, 300, Some(Rect::new(0, 0, 320, 180)));
+        assert_eq!(session.dimensions_for_rotation(Rotation::Deg0), (320, 180));
+        assert_eq!(session.dimensions_for_rotation(Rotation::Deg90), (180, 320));
+        assert_eq!(
+            session.dimensions_for_rotation(Rotation::Deg180),
+            (320, 180)
+        );
+        assert_eq!(
+            session.dimensions_for_rotation(Rotation::Deg270),
+            (180, 320)
+        );
+    }
+
+    #[test]
+    fn simpan_sebagai_kompak_tidak_terpangkas() {
+        let layout = EditorTopBarLayout::for_available_width(972.0);
+        assert!(layout.compact);
+        // "Simpan Sebagai..." font 14,5 butuh >116 px lama.
+        assert!(layout.save_as_width >= 130.0, "{}", layout.save_as_width);
+        assert!(layout.required_content_width(true) <= 972.0);
     }
 }
 

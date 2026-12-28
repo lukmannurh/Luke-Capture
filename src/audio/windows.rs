@@ -12,7 +12,8 @@ use crate::audio::{
     AudioFormat, AudioRead, PcmSampleFormat, StatefulResampler, classify_wasapi_format,
     decode_pcm_bytes_to_f32,
 };
-use crate::encode::format_hresult;
+use crate::config::{tr, tr_format};
+use crate::encode::{format_hresult, format_stage_hresult_error};
 use windows::Win32::Media::Audio::*;
 use windows::Win32::System::Com::*;
 use windows::core::GUID;
@@ -28,10 +29,8 @@ const SUBFORMAT_TAIL: (u16, u16, [u8; 8]) = (
 );
 
 fn wasapi_error(stage: &str, error: windows::core::Error) -> String {
-    format!(
-        "{stage}: {error} (HRESULT {})",
-        format_hresult(error.code().0)
-    )
+    // S140: HRESULT tepat sekali per pesan.
+    format_stage_hresult_error(stage, &error.to_string(), error.code().0)
 }
 
 /// Kepemilikan format mix WASAPI; selalu `CoTaskMemFree` di semua jalur.
@@ -57,6 +56,9 @@ pub struct WasapiCapture {
     /// RefCell karena `read_normalized_status` meminjam &self dan
     /// capture ini memang hanya dipakai satu thread.
     resampler: std::cell::RefCell<StatefulResampler>,
+    /// B08-N3: guard COM thread audio; dideklarasikan terakhir
+    /// agar drop sesudah client/capture (urutan field).
+    _com: ComGuard,
     _not_send: std::marker::PhantomData<std::rc::Rc<()>>,
 }
 
@@ -70,39 +72,59 @@ pub struct AudioDeviceInfo {
     pub is_default: bool,
 }
 
-thread_local! {
-    static COM_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+/// Guard COM RAII per thread (B08-N3): tiap `CoInitializeEx`
+/// yang sukses berpasangan tepat satu `CoUninitialize` saat
+/// guard drop, di semua jalur termasuk error `?`. Dulu
+/// `init_com()` dipanggil polling level mic tiap 2 detik dan
+/// enumerasi perangkat tanpa pasangan uninit, sehingga
+/// refcount COM thread UI naik tanpa batas. `RPC_E_CHANGED_MODE`
+/// berarti thread sudah STA (mis. thread UI eframe): apartment
+/// itu dipakai apa adanya dan TIDAK di-uninitialize.
+struct ComGuard {
+    needs_uninitialize: bool,
 }
 
-fn init_com() -> Result<(), String> {
-    // SAFETY: inisialisasi COM thread ini; RPC_E_CHANGED_MODE
-    // berarti apartment sudah ada dan tetap dapat dipakai.
-    let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-    if hr.is_err() && hr != windows::Win32::Foundation::RPC_E_CHANGED_MODE {
-        return Err(format!(
-            "CoInitializeEx audio gagal (HRESULT {})",
-            format_hresult(hr.0)
-        ));
-    }
-    if hr.is_ok() {
-        COM_DEPTH.with(|depth| depth.set(depth.get() + 1));
-    }
-    Ok(())
-}
-
-/// RC10: pasangan CoUninitialize untuk init_com di thread yang
-/// sama; dipanggil saat thread audio/level-meter selesai.
-pub fn uninit_com() {
-    COM_DEPTH.with(|depth| {
-        let current = depth.get();
-        if current > 0 {
-            depth.set(current - 1);
-            // SAFETY: berpasangan dengan CoInitializeEx sukses
-            // di thread ini (refcount COM_DEPTH).
-            unsafe { windows::Win32::System::Com::CoUninitialize() };
+impl ComGuard {
+    fn acquire() -> Result<Self, String> {
+        // SAFETY: inisialisasi COM thread ini; pasangan
+        // CoUninitialize di Drop guard yang sama.
+        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        if hr.is_ok() {
+            Ok(Self {
+                needs_uninitialize: true,
+            })
+        } else if hr == windows::Win32::Foundation::RPC_E_CHANGED_MODE {
+            Ok(Self {
+                needs_uninitialize: false,
+            })
+        } else {
+            Err(tr_format(
+                "CoInitializeEx audio gagal (HRESULT {})",
+                "Audio CoInitializeEx failed (HRESULT {})",
+                &[&format_hresult(hr.0)],
+            ))
         }
-    });
+    }
 }
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.needs_uninitialize {
+            // SAFETY: berpasangan dengan CoInitializeEx sukses
+            // di thread ini; antarmuka COM yang dibuat selama
+            // guard hidup sudah dilepas sebelum guard drop
+            // (urutan deklarasi field/lokal).
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
+/// Kompatibilitas pemanggil lama (app/record, app/windows):
+/// sejak B08-N3 semua jalur audio memakai `ComGuard` RAII yang
+/// berpasangan sendiri, jadi uninit manual tambahan justru
+/// akan meng-uninitialize apartment milik pemanggil. Fungsi
+/// ini sengaja no-op; pemanggil boleh menghapusnya.
+pub fn uninit_com() {}
 
 fn device_enumerator() -> Result<IMMDeviceEnumerator, String> {
     // SAFETY: CLSID enumerator MMDevice standar Windows.
@@ -112,7 +134,12 @@ fn device_enumerator() -> Result<IMMDeviceEnumerator, String> {
             None::<&windows::core::IUnknown>,
             CLSCTX_ALL,
         )
-        .map_err(|error| wasapi_error("Enumerator audio gagal", error))
+        .map_err(|error| {
+            wasapi_error(
+                tr("Enumerator audio gagal", "Audio enumerator failed"),
+                error,
+            )
+        })
     }
 }
 
@@ -158,10 +185,16 @@ fn device_friendly_name(device: &IMMDevice, fallback: &str) -> String {
 /// dropdown tetap menawarkan pilihan "Default Windows".
 pub fn list_audio_devices(capture: bool) -> Vec<AudioDeviceInfo> {
     let flow = if capture { eCapture } else { eRender };
-    if let Err(error) = init_com() {
-        crate::logging::log(&format!("Enumerasi perangkat audio gagal: {error}"));
-        return Vec::new();
-    }
+    // B08-N3: guard RAII; CoUninitialize berpasangan saat
+    // fungsi kembali, enumerasi berulang tidak menaikkan
+    // refcount COM thread pemanggil.
+    let _com = match ComGuard::acquire() {
+        Ok(guard) => guard,
+        Err(error) => {
+            crate::logging::log(&format!("Enumerasi perangkat audio gagal: {error}"));
+            return Vec::new();
+        }
+    };
     // SAFETY: semua antarmuka COM dimiliki lokal; PWSTR dari
     // GetId dibebaskan dengan CoTaskMemFree sesudah disalin.
     unsafe {
@@ -211,9 +244,11 @@ pub fn list_audio_devices(capture: bool) -> Vec<AudioDeviceInfo> {
 /// (penyebab umum suara mic kecil walau slider aplikasi penuh).
 /// `None` bila perangkat/endpoint tidak terbaca.
 pub fn microphone_endpoint_volume(device_id: &str) -> Option<f32> {
+    // B08-N3: polling tiap 2 detik memakai guard RAII, jadi
+    // refcount COM tidak bertambah tiap polling.
+    let _com = ComGuard::acquire().ok()?;
     // SAFETY: antarmuka COM dimiliki lokal.
     unsafe {
-        init_com().ok()?;
         let enumerator = device_enumerator().ok()?;
         let device = if device_id.trim().is_empty() {
             enumerator
@@ -253,16 +288,25 @@ impl WasapiCapture {
     }
 
     fn open(flow: EDataFlow, flags: u32, device_id: &str) -> Result<Self, String> {
+        // B08-N3: guard hidup selama capture; jalur error di
+        // bawah men-drop guard (CoUninitialize berpasangan),
+        // jalur sukses memindahkannya ke Self.
+        let com = ComGuard::acquire()?;
         // SAFETY: antarmuka COM dimiliki lokal; format mix
         // dibebaskan MixFormat; buffer paket selalu di-release.
         unsafe {
-            init_com()?;
             let enumerator = device_enumerator()?;
             let device = if device_id.trim().is_empty() {
                 enumerator
                     .GetDefaultAudioEndpoint(flow, eConsole)
                     .map_err(|error| {
-                        wasapi_error("Perangkat audio default tidak tersedia", error)
+                        wasapi_error(
+                            tr(
+                                "Perangkat audio default tidak tersedia",
+                                "Default audio device is unavailable",
+                            ),
+                            error,
+                        )
                     })?
             } else {
                 let wide: Vec<u16> = device_id.encode_utf16().chain([0]).collect();
@@ -270,21 +314,26 @@ impl WasapiCapture {
                     .GetDevice(windows::core::PCWSTR(wide.as_ptr()))
                     .map_err(|error| {
                         wasapi_error(
-                            "Perangkat audio terpilih tidak ditemukan (mungkin dicabut)",
+                            tr(
+                                "Perangkat audio terpilih tidak ditemukan (mungkin dicabut)",
+                                "Selected audio device not found (it may have been unplugged)",
+                            ),
                             error,
                         )
                     })?
             };
-            let client: IAudioClient = device
-                .Activate(CLSCTX_ALL, None)
-                .map_err(|error| wasapi_error("Audio client gagal", error))?;
-            let mix = MixFormat(
-                client
-                    .GetMixFormat()
-                    .map_err(|error| wasapi_error("Format audio gagal", error))?,
-            );
+            let client: IAudioClient = device.Activate(CLSCTX_ALL, None).map_err(|error| {
+                wasapi_error(tr("Audio client gagal", "Audio client failed"), error)
+            })?;
+            let mix = MixFormat(client.GetMixFormat().map_err(|error| {
+                wasapi_error(tr("Format audio gagal", "Audio format failed"), error)
+            })?);
             if mix.0.is_null() {
-                return Err("Format audio kosong dari WASAPI".to_string());
+                return Err(tr(
+                    "Format audio kosong dari WASAPI",
+                    "Empty audio format from WASAPI",
+                )
+                .to_string());
             }
             // WAVEFORMATEX packed: baca field lewat read_unaligned.
             let base = std::ptr::read_unaligned(mix.0);
@@ -298,9 +347,13 @@ impl WasapiCapture {
                 || format.sample_rate > 192_000
                 || format.channels > 8
             {
-                return Err(format!(
+                return Err(tr_format(
                     "Format audio tidak wajar: {} Hz, {} channel",
-                    format.sample_rate, format.channels
+                    "Unreasonable audio format: {} Hz, {} channels",
+                    &[
+                        &format.sample_rate.to_string(),
+                        &format.channels.to_string(),
+                    ],
                 ));
             }
             // WAVEFORMATEXTENSIBLE: SubFormat + valid bits sesudah cbSize.
@@ -319,17 +372,22 @@ impl WasapiCapture {
             let sample_format =
                 classify_wasapi_format(format_tag, subformat_tag, container_bits, valid_bits)
             .ok_or_else(|| {
-                format!(
-                    "Format audio tidak didukung (tag 0x{:04X}, {} bit); device dianggap tidak tersedia",
-                    format_tag, container_bits
+                tr_format(
+                    "Format audio tidak didukung (tag 0x{}, {} bit); device dianggap tidak tersedia",
+                    "Unsupported audio format (tag 0x{}, {} bit); device treated as unavailable",
+                    &[
+                        &format!("{format_tag:04X}"),
+                        &container_bits.to_string(),
+                    ],
                 )
             })?;
             let block_align = base.nBlockAlign;
             if (block_align as usize) < format.channels as usize * sample_format.bytes_per_sample()
             {
-                return Err(format!(
-                    "Block align audio tidak valid: {block_align} byte untuk {} channel",
-                    format.channels
+                return Err(tr_format(
+                    "Block align audio tidak valid: {} byte untuk {} channel",
+                    "Invalid audio block align: {} bytes for {} channels",
+                    &[&block_align.to_string(), &format.channels.to_string()],
                 ));
             }
             // Buffer 200 ms. Bila device menuntut ukuran selaras, ulangi
@@ -347,23 +405,41 @@ impl WasapiCapture {
             if let Err(error) = initialize(2_000_000) {
                 if error.code() == AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED {
                     let frames = client.GetBufferSize().map_err(|size_error| {
-                        wasapi_error("Ukuran buffer audio gagal", size_error)
+                        wasapi_error(
+                            tr("Ukuran buffer audio gagal", "Audio buffer size failed"),
+                            size_error,
+                        )
                     })?;
                     let aligned = frames as i64 * 10_000_000 / format.sample_rate.max(1) as i64;
                     initialize(aligned).map_err(|retry_error| {
-                        wasapi_error("WASAPI gagal diinisialisasi", retry_error)
+                        wasapi_error(
+                            tr(
+                                "WASAPI gagal diinisialisasi",
+                                "WASAPI could not be initialised",
+                            ),
+                            retry_error,
+                        )
                     })?;
                 } else {
-                    return Err(wasapi_error("WASAPI gagal diinisialisasi", error));
+                    return Err(wasapi_error(
+                        tr(
+                            "WASAPI gagal diinisialisasi",
+                            "WASAPI could not be initialised",
+                        ),
+                        error,
+                    ));
                 }
             }
             drop(mix);
-            let capture: IAudioCaptureClient = client
-                .GetService()
-                .map_err(|error| wasapi_error("Capture client audio gagal", error))?;
-            client
-                .Start()
-                .map_err(|error| wasapi_error("WASAPI gagal mulai", error))?;
+            let capture: IAudioCaptureClient = client.GetService().map_err(|error| {
+                wasapi_error(
+                    tr("Capture client audio gagal", "Audio capture client failed"),
+                    error,
+                )
+            })?;
+            client.Start().map_err(|error| {
+                wasapi_error(tr("WASAPI gagal mulai", "WASAPI could not start"), error)
+            })?;
             Ok(Self {
                 client,
                 capture,
@@ -371,6 +447,7 @@ impl WasapiCapture {
                 sample_format,
                 block_align,
                 resampler: std::cell::RefCell::new(StatefulResampler::new(format)),
+                _com: com,
                 _not_send: std::marker::PhantomData,
             })
         }
@@ -399,10 +476,12 @@ impl WasapiCapture {
         unsafe {
             let mut read = AudioRead::default();
             loop {
-                let packet = self
-                    .capture
-                    .GetNextPacketSize()
-                    .map_err(|error| wasapi_error("Paket audio gagal dibaca", error))?;
+                let packet = self.capture.GetNextPacketSize().map_err(|error| {
+                    wasapi_error(
+                        tr("Paket audio gagal dibaca", "Audio packet could not be read"),
+                        error,
+                    )
+                })?;
                 if packet == 0 {
                     break;
                 }
@@ -419,7 +498,9 @@ impl WasapiCapture {
                         Some(&mut device_position),
                         Some(&mut qpc_position),
                     )
-                    .map_err(|error| wasapi_error("Buffer audio gagal", error))?;
+                    .map_err(|error| {
+                        wasapi_error(tr("Buffer audio gagal", "Audio buffer failed"), error)
+                    })?;
                 read.packets += 1;
                 if flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32 != 0 {
                     read.discontinuities += 1;
@@ -439,9 +520,11 @@ impl WasapiCapture {
                     let Some(byte_len) = (frames as usize).checked_mul(self.block_align as usize)
                     else {
                         let _ = self.capture.ReleaseBuffer(frames);
-                        return Err(
-                            "Paket audio terlalu besar; device dianggap tidak tersedia".to_string()
-                        );
+                        return Err(tr(
+                            "Paket audio terlalu besar; device dianggap tidak tersedia",
+                            "Audio packet too large; device treated as unavailable",
+                        )
+                        .to_string());
                     };
                     let bytes = std::slice::from_raw_parts(data, byte_len);
                     decode_pcm_bytes_to_f32(
@@ -453,10 +536,18 @@ impl WasapiCapture {
                 };
                 let release = self.capture.ReleaseBuffer(frames);
                 let samples = decoded.ok_or_else(|| {
-                    "Paket audio tidak dapat didecode dengan aman; device dianggap tidak tersedia"
+                    tr("Paket audio tidak dapat didecode dengan aman; device dianggap tidak tersedia", "Audio packet could not be decoded safely; device treated as unavailable")
                         .to_string()
                 })?;
-                release.map_err(|error| wasapi_error("Buffer audio gagal dilepas", error))?;
+                release.map_err(|error| {
+                    wasapi_error(
+                        tr(
+                            "Buffer audio gagal dilepas",
+                            "Audio buffer could not be released",
+                        ),
+                        error,
+                    )
+                })?;
                 // Stateful: fase resampling kontinu antar-paket,
                 // tidak ada lompatan di batas paket (RC8 kresek).
                 let resampled = self.resampler.borrow_mut().process(&samples);
@@ -464,6 +555,22 @@ impl WasapiCapture {
             }
             Ok(read)
         }
+    }
+
+    /// Jalur Stop produksi (B08-N2): baca paket terakhir yang
+    /// masih antre di WASAPI lalu kuras ekor resampler dengan
+    /// `StatefulResampler::flush()`, agar ekor rekaman 44,1 kHz
+    /// (frame target terakhir yang menunggu frame sumber
+    /// berikutnya) tidak hilang. Pemanggil thread audio
+    /// mendorong hasil ini ke antrean sampel sebelum encoder
+    /// difinalisasi. Dulu `flush()` hanya dipanggil unit test.
+    pub fn stop_and_flush(&self) -> Vec<f32> {
+        let mut samples = self
+            .read_normalized_status()
+            .map(|read| read.samples)
+            .unwrap_or_default();
+        samples.extend(self.resampler.borrow_mut().flush());
+        samples
     }
 }
 
@@ -477,6 +584,19 @@ impl Drop for WasapiCapture {
                     wasapi_error("Stop", error)
                 ));
             }
+        }
+        // B08-N2 jaring pengaman jalur Stop: flush ekor resampler
+        // selalu dipanggil di produksi. Bila pemanggil sudah
+        // memakai stop_and_flush(), ekor ini kosong. Bila belum,
+        // frame ekor tidak dapat lagi dikirim ke encoder dari
+        // Drop, jadi jumlahnya dicatat terang, bukan hilang
+        // diam-diam.
+        let tail = self.resampler.borrow_mut().flush();
+        if !tail.is_empty() {
+            crate::logging::log(&format!(
+                "WASAPI drop: ekor resampler {} frame tidak terkirim (pemanggil belum memakai stop_and_flush)",
+                tail.len() / 2
+            ));
         }
     }
 }

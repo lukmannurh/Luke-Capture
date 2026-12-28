@@ -1,4 +1,5 @@
 use crate::capture::{CaptureBackend, backend_chain};
+use crate::config::{tr, tr_format};
 use crate::geometry::Rect;
 use crate::image_buffer::ImageBuffer;
 use std::cell::RefCell;
@@ -389,7 +390,11 @@ fn create_d3d_device() -> Result<(ID3D11Device, ID3D11DeviceContext), String> {
             }
         }
     }
-    Err("Perangkat Direct3D 11 tidak tersedia".to_string())
+    Err(tr(
+        "Perangkat Direct3D 11 tidak tersedia",
+        "Direct3D 11 device is not available",
+    )
+    .to_string())
 }
 
 /// Device D3D11 pada adapter pemilik output DXGI. Memakai device adapter
@@ -400,9 +405,13 @@ fn create_d3d_device_for_adapter(
 ) -> Result<(ID3D11Device, ID3D11DeviceContext), String> {
     // SAFETY: DXGI/D3D11: interface COM dimiliki lokal; tekstur ter-Map hanya dibaca sebelum Unmap pada jalur yang sama.
     unsafe {
-        let adapter: IDXGIAdapter = adapter
-            .cast()
-            .map_err(|error| format!("Adapter DXGI gagal: {error}"))?;
+        let adapter: IDXGIAdapter = adapter.cast().map_err(|error| {
+            tr_format(
+                "Adapter DXGI gagal: {}",
+                "DXGI adapter failed: {}",
+                &[&error.to_string()],
+            )
+        })?;
         let mut device = None;
         let mut context = None;
         let levels = [D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_0];
@@ -417,10 +426,20 @@ fn create_d3d_device_for_adapter(
             None,
             Some(&mut context),
         )
-        .map_err(|error| format!("Device D3D11 adapter gagal: {error}"))?;
+        .map_err(|error| {
+            tr_format(
+                "Device D3D11 adapter gagal: {}",
+                "D3D11 adapter device failed: {}",
+                &[&error.to_string()],
+            )
+        })?;
         match (device, context) {
             (Some(device), Some(context)) => Ok((device, context)),
-            _ => Err("Device D3D11 adapter kosong".to_string()),
+            _ => Err(tr(
+                "Device D3D11 adapter kosong",
+                "D3D11 adapter device is empty",
+            )
+            .to_string()),
         }
     }
 }
@@ -456,7 +475,11 @@ fn copy_texture_rows(
             || crop.right() > desc.Width as i32
             || crop.bottom() > desc.Height as i32
         {
-            return Err("Area capture berada di luar tekstur sumber".to_string());
+            return Err(tr(
+                "Area capture berada di luar tekstur sumber",
+                "Capture area is outside the source texture",
+            )
+            .to_string());
         }
         // RC9: staging hanya sebesar area crop (bukan tekstur
         // penuh), copy GPU per frame jauh lebih kecil untuk
@@ -487,12 +510,22 @@ fn copy_texture_rows(
                 let mut created = None;
                 device
                     .CreateTexture2D(&staging_desc, None, Some(&mut created))
-                    .map_err(|error| format!("Tekstur staging gagal dibuat: {error}"))?;
-                *cache = Some(created.ok_or_else(|| "Tekstur staging kosong".to_string())?);
+                    .map_err(|error| {
+                        tr_format(
+                            "Tekstur staging gagal dibuat: {}",
+                            "Failed to create staging texture: {}",
+                            &[&error.to_string()],
+                        )
+                    })?;
+                *cache = Some(created.ok_or_else(|| {
+                    tr("Tekstur staging kosong", "Staging texture is empty").to_string()
+                })?);
             }
             cache
                 .as_ref()
-                .ok_or_else(|| "Tekstur staging kosong".to_string())?
+                .ok_or_else(|| {
+                    tr("Tekstur staging kosong", "Staging texture is empty").to_string()
+                })?
                 .clone()
         };
         let source_box = D3D11_BOX {
@@ -507,10 +540,20 @@ fn copy_texture_rows(
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
         context
             .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
-            .map_err(|error| format!("Tekstur capture gagal dibaca: {error}"))?;
+            .map_err(|error| {
+                tr_format(
+                    "Tekstur capture gagal dibaca: {}",
+                    "Failed to read capture texture: {}",
+                    &[&error.to_string()],
+                )
+            })?;
         if mapped.pData.is_null() || (mapped.RowPitch as usize) < crop.width as usize * 4 {
             context.Unmap(&staging, 0);
-            return Err("Tekstur capture terpetakan tidak valid".to_string());
+            return Err(tr(
+                "Tekstur capture terpetakan tidak valid",
+                "Mapped capture texture is invalid",
+            )
+            .to_string());
         }
         for row_index in 0..crop.height as usize {
             let row = (mapped.pData as *const u8).add(row_index * mapped.RowPitch as usize);
@@ -610,14 +653,19 @@ fn texture_to_image(
     let staging_cache = RefCell::new(None);
     let mut out = None;
     texture_to_rgba_into(device, context, texture, crop, &staging_cache, &mut out)?;
-    out.ok_or_else(|| "Gambar capture kosong".to_string())
+    out.ok_or_else(|| tr("Gambar capture kosong", "Capture image is empty").to_string())
 }
 
 pub fn capture_dxgi(rect: Rect) -> Result<ImageBuffer, String> {
     // SAFETY: DXGI/D3D11: interface COM dimiliki lokal; tekstur ter-Map hanya dibaca sebelum Unmap pada jalur yang sama.
     unsafe {
-        let factory: IDXGIFactory1 =
-            CreateDXGIFactory1().map_err(|error| format!("DXGI factory gagal: {error}"))?;
+        let factory: IDXGIFactory1 = CreateDXGIFactory1().map_err(|error| {
+            tr_format(
+                "DXGI factory gagal: {}",
+                "DXGI factory failed: {}",
+                &[&error.to_string()],
+            )
+        })?;
         for adapter_index in 0..16 {
             let Ok(adapter) = factory.EnumAdapters1(adapter_index) else {
                 break;
@@ -636,23 +684,43 @@ pub fn capture_dxgi(rect: Rect) -> Result<ImageBuffer, String> {
                 if rect.intersection(output_rect) != Some(rect) {
                     continue;
                 }
-                let output1: IDXGIOutput1 = output
-                    .cast()
-                    .map_err(|error| format!("DXGI output tidak mendukung duplikasi: {error}"))?;
+                let output1: IDXGIOutput1 = output.cast().map_err(|error| {
+                    tr_format(
+                        "DXGI output tidak mendukung duplikasi: {}",
+                        "DXGI output does not support duplication: {}",
+                        &[&error.to_string()],
+                    )
+                })?;
                 let (device, context) = create_d3d_device_for_adapter(&adapter)?;
-                let duplication = output1
-                    .DuplicateOutput(&device)
-                    .map_err(|error| format!("Desktop Duplication gagal: {error}"))?;
+                let duplication = output1.DuplicateOutput(&device).map_err(|error| {
+                    tr_format(
+                        "Desktop Duplication gagal: {}",
+                        "Desktop Duplication failed: {}",
+                        &[&error.to_string()],
+                    )
+                })?;
                 let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
                 let mut resource = None;
                 duplication
                     .AcquireNextFrame(500, &mut frame_info, &mut resource)
-                    .map_err(|error| format!("Frame DXGI tidak tersedia: {error}"))?;
+                    .map_err(|error| {
+                        tr_format(
+                            "Frame DXGI tidak tersedia: {}",
+                            "DXGI frame is not available: {}",
+                            &[&error.to_string()],
+                        )
+                    })?;
                 let result = (|| {
-                    let resource = resource.ok_or_else(|| "Resource DXGI kosong".to_string())?;
-                    let texture: ID3D11Texture2D = resource
-                        .cast()
-                        .map_err(|error| format!("Resource DXGI bukan tekstur: {error}"))?;
+                    let resource = resource.ok_or_else(|| {
+                        tr("Resource DXGI kosong", "DXGI resource is empty").to_string()
+                    })?;
+                    let texture: ID3D11Texture2D = resource.cast().map_err(|error| {
+                        tr_format(
+                            "Resource DXGI bukan tekstur: {}",
+                            "DXGI resource is not a texture: {}",
+                            &[&error.to_string()],
+                        )
+                    })?;
                     texture_to_image(
                         &device,
                         &context,
@@ -670,7 +738,11 @@ pub fn capture_dxgi(rect: Rect) -> Result<ImageBuffer, String> {
             }
         }
     }
-    Err("Area tidak berada utuh pada satu output DXGI".to_string())
+    Err(tr(
+        "Area tidak berada utuh pada satu output DXGI",
+        "Area does not lie entirely within a single DXGI output",
+    )
+    .to_string())
 }
 
 pub fn capture_wgc(rect: Rect, include_cursor: bool) -> Result<ImageBuffer, String> {
@@ -688,12 +760,22 @@ fn capture_wgc_target(
 ) -> Result<ImageBuffer, String> {
     // SAFETY: pemanggilan Win32/COM dengan handle milik proses ini; argumen pointer/string valid selama pemanggilan sinkron dan handle dibebaskan berpasangan pada jalur yang sama.
     unsafe {
-        let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
-            .map_err(|error| format!("Interop WGC tidak tersedia: {error}"))?;
+        let interop =
+            factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>().map_err(|error| {
+                tr_format(
+                    "Interop WGC tidak tersedia: {}",
+                    "WGC interop is not available: {}",
+                    &[&error.to_string()],
+                )
+            })?;
         let (item, monitor_rect) = if let Some(hwnd) = window {
-            let item: GraphicsCaptureItem = interop
-                .CreateForWindow(hwnd)
-                .map_err(|error| format!("WGC jendela gagal: {error}"))?;
+            let item: GraphicsCaptureItem = interop.CreateForWindow(hwnd).map_err(|error| {
+                tr_format(
+                    "WGC jendela gagal: {}",
+                    "WGC window failed: {}",
+                    &[&error.to_string()],
+                )
+            })?;
             (item, None)
         } else {
             let win_rect = RECT {
@@ -704,17 +786,25 @@ fn capture_wgc_target(
             };
             let monitor: HMONITOR = MonitorFromRect(&win_rect, MONITOR_DEFAULTTONEAREST);
             if monitor.is_invalid() {
-                return Err("Monitor WGC tidak ditemukan".to_string());
+                return Err(tr("Monitor WGC tidak ditemukan", "WGC monitor not found").to_string());
             }
-            let item: GraphicsCaptureItem = interop
-                .CreateForMonitor(monitor)
-                .map_err(|error| format!("WGC monitor gagal: {error}"))?;
+            let item: GraphicsCaptureItem = interop.CreateForMonitor(monitor).map_err(|error| {
+                tr_format(
+                    "WGC monitor gagal: {}",
+                    "WGC monitor failed: {}",
+                    &[&error.to_string()],
+                )
+            })?;
             let mut info = windows::Win32::Graphics::Gdi::MONITORINFO {
                 cbSize: std::mem::size_of::<windows::Win32::Graphics::Gdi::MONITORINFO>() as u32,
                 ..Default::default()
             };
             if !windows::Win32::Graphics::Gdi::GetMonitorInfoW(monitor, &mut info).as_bool() {
-                return Err("Info monitor WGC gagal dibaca".to_string());
+                return Err(tr(
+                    "Info monitor WGC gagal dibaca",
+                    "Failed to read WGC monitor info",
+                )
+                .to_string());
             }
             let monitor_rect = Rect::new(
                 info.rcMonitor.left,
@@ -723,36 +813,71 @@ fn capture_wgc_target(
                 (info.rcMonitor.bottom - info.rcMonitor.top).max(0) as u32,
             );
             if rect.intersection(monitor_rect) != Some(rect) {
-                return Err("Area WGC melewati batas monitor".to_string());
+                return Err(tr(
+                    "Area WGC melewati batas monitor",
+                    "WGC area extends beyond the monitor bounds",
+                )
+                .to_string());
             }
             (item, Some(monitor_rect))
         };
-        let size = item
-            .Size()
-            .map_err(|error| format!("Ukuran WGC gagal: {error}"))?;
+        let size = item.Size().map_err(|error| {
+            tr_format(
+                "Ukuran WGC gagal: {}",
+                "WGC size failed: {}",
+                &[&error.to_string()],
+            )
+        })?;
         let (device, context) = create_d3d_device()?;
-        let dxgi_device: IDXGIDevice = device
-            .cast()
-            .map_err(|error| format!("DXGI device gagal: {error}"))?;
-        let inspectable = CreateDirect3D11DeviceFromDXGIDevice(&dxgi_device)
-            .map_err(|error| format!("Direct3D WinRT device gagal: {error}"))?;
-        let direct_device: IDirect3DDevice = inspectable
-            .cast()
-            .map_err(|error| format!("IDirect3DDevice gagal: {error}"))?;
+        let dxgi_device: IDXGIDevice = device.cast().map_err(|error| {
+            tr_format(
+                "DXGI device gagal: {}",
+                "DXGI device failed: {}",
+                &[&error.to_string()],
+            )
+        })?;
+        let inspectable = CreateDirect3D11DeviceFromDXGIDevice(&dxgi_device).map_err(|error| {
+            tr_format(
+                "Direct3D WinRT device gagal: {}",
+                "Direct3D WinRT device failed: {}",
+                &[&error.to_string()],
+            )
+        })?;
+        let direct_device: IDirect3DDevice = inspectable.cast().map_err(|error| {
+            tr_format(
+                "IDirect3DDevice gagal: {}",
+                "IDirect3DDevice failed: {}",
+                &[&error.to_string()],
+            )
+        })?;
         let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
             &direct_device,
             DirectXPixelFormat::B8G8R8A8UIntNormalized,
             2,
             size,
         )
-        .map_err(|error| format!("Frame pool WGC gagal: {error}"))?;
-        let session = pool
-            .CreateCaptureSession(&item)
-            .map_err(|error| format!("Sesi WGC gagal: {error}"))?;
+        .map_err(|error| {
+            tr_format(
+                "Frame pool WGC gagal: {}",
+                "WGC frame pool failed: {}",
+                &[&error.to_string()],
+            )
+        })?;
+        let session = pool.CreateCaptureSession(&item).map_err(|error| {
+            tr_format(
+                "Sesi WGC gagal: {}",
+                "WGC session failed: {}",
+                &[&error.to_string()],
+            )
+        })?;
         let _ = session.SetIsCursorCaptureEnabled(include_cursor);
-        session
-            .StartCapture()
-            .map_err(|error| format!("WGC gagal mulai: {error}"))?;
+        session.StartCapture().map_err(|error| {
+            tr_format(
+                "WGC gagal mulai: {}",
+                "WGC failed to start: {}",
+                &[&error.to_string()],
+            )
+        })?;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         let frame = loop {
             if let Ok(frame) = pool.TryGetNextFrame() {
@@ -761,20 +886,36 @@ fn capture_wgc_target(
             if std::time::Instant::now() >= deadline {
                 let _ = session.Close();
                 let _ = pool.Close();
-                return Err("Frame WGC tidak tiba dalam 2 detik".to_string());
+                return Err(tr(
+                    "Frame WGC tidak tiba dalam 2 detik",
+                    "WGC frame did not arrive within 2 seconds",
+                )
+                .to_string());
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         };
         let result = (|| {
-            let surface = frame
-                .Surface()
-                .map_err(|error| format!("Surface WGC gagal: {error}"))?;
-            let access: IDirect3DDxgiInterfaceAccess = surface
-                .cast()
-                .map_err(|error| format!("Akses DXGI surface gagal: {error}"))?;
-            let texture: ID3D11Texture2D = access
-                .GetInterface()
-                .map_err(|error| format!("Tekstur WGC gagal: {error}"))?;
+            let surface = frame.Surface().map_err(|error| {
+                tr_format(
+                    "Surface WGC gagal: {}",
+                    "WGC surface failed: {}",
+                    &[&error.to_string()],
+                )
+            })?;
+            let access: IDirect3DDxgiInterfaceAccess = surface.cast().map_err(|error| {
+                tr_format(
+                    "Akses DXGI surface gagal: {}",
+                    "DXGI surface access failed: {}",
+                    &[&error.to_string()],
+                )
+            })?;
+            let texture: ID3D11Texture2D = access.GetInterface().map_err(|error| {
+                tr_format(
+                    "Tekstur WGC gagal: {}",
+                    "WGC texture failed: {}",
+                    &[&error.to_string()],
+                )
+            })?;
             let crop = if let Some(monitor_rect) = monitor_rect {
                 Rect::new(
                     rect.x - monitor_rect.x,
@@ -909,16 +1050,23 @@ impl VideoCaptureSession {
                 Err(error) => last_error = error,
             }
         }
-        Err(format!(
-            "Sesi capture hilang (ACCESS_LOST) dan gagal dibuka ulang: {last_error}"
+        Err(tr_format(
+            "Sesi capture hilang (ACCESS_LOST) dan gagal dibuka ulang: {}",
+            "Capture session was lost (ACCESS_LOST) and could not be reopened: {}",
+            &[&last_error],
         ))
     }
 
     fn open_wgc(rect: Rect, include_cursor: bool) -> Result<SessionInner, String> {
         // SAFETY: Win32 UI/shell: handle milik proses ini atau diterima dari OS selama pemanggilan; string UTF-16 null-terminated dan hidup selama pemanggilan sinkron.
         unsafe {
-            let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
-                .map_err(|error| win_error("Interop WGC tidak tersedia", error))?;
+            let interop =
+                factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>().map_err(|error| {
+                    win_error(
+                        tr("Interop WGC tidak tersedia", "WGC interop is not available"),
+                        error,
+                    )
+                })?;
             let win_rect = RECT {
                 left: rect.x,
                 top: rect.y,
@@ -927,17 +1075,20 @@ impl VideoCaptureSession {
             };
             let monitor = MonitorFromRect(&win_rect, MONITOR_DEFAULTTONEAREST);
             if monitor.is_invalid() {
-                return Err("Monitor WGC tidak ditemukan".to_string());
+                return Err(tr("Monitor WGC tidak ditemukan", "WGC monitor not found").to_string());
             }
-            let item: GraphicsCaptureItem = interop
-                .CreateForMonitor(monitor)
-                .map_err(|error| win_error("WGC monitor gagal dibuat", error))?;
+            let item: GraphicsCaptureItem = interop.CreateForMonitor(monitor).map_err(|error| {
+                win_error(
+                    tr("WGC monitor gagal dibuat", "Failed to create WGC monitor"),
+                    error,
+                )
+            })?;
             let mut info = windows::Win32::Graphics::Gdi::MONITORINFO {
                 cbSize: std::mem::size_of::<windows::Win32::Graphics::Gdi::MONITORINFO>() as u32,
                 ..Default::default()
             };
             if !windows::Win32::Graphics::Gdi::GetMonitorInfoW(monitor, &mut info).as_bool() {
-                return Err("Info monitor gagal".to_string());
+                return Err(tr("Info monitor gagal", "Failed to get monitor info").to_string());
             }
             let monitor_rect = Rect::new(
                 info.rcMonitor.left,
@@ -946,30 +1097,54 @@ impl VideoCaptureSession {
                 (info.rcMonitor.bottom - info.rcMonitor.top).max(0) as u32,
             );
             if rect.intersection(monitor_rect) != Some(rect) {
-                return Err("Area melewati monitor".to_string());
+                return Err(
+                    tr("Area melewati monitor", "Area extends beyond the monitor").to_string(),
+                );
             }
-            let size = item
-                .Size()
-                .map_err(|error| win_error("Ukuran WGC gagal dibaca", error))?;
+            let size = item.Size().map_err(|error| {
+                win_error(
+                    tr("Ukuran WGC gagal dibaca", "Failed to read WGC size"),
+                    error,
+                )
+            })?;
             let (device, context) = create_d3d_device()?;
             let dxgi_device: IDXGIDevice = device
                 .cast()
-                .map_err(|error| win_error("DXGI device gagal", error))?;
-            let inspectable = CreateDirect3D11DeviceFromDXGIDevice(&dxgi_device)
-                .map_err(|error| win_error("Direct3D WinRT device gagal", error))?;
-            let direct_device: IDirect3DDevice = inspectable
-                .cast()
-                .map_err(|error| win_error("IDirect3DDevice gagal", error))?;
+                .map_err(|error| win_error(tr("DXGI device gagal", "DXGI device failed"), error))?;
+            let inspectable =
+                CreateDirect3D11DeviceFromDXGIDevice(&dxgi_device).map_err(|error| {
+                    win_error(
+                        tr(
+                            "Direct3D WinRT device gagal",
+                            "Direct3D WinRT device failed",
+                        ),
+                        error,
+                    )
+                })?;
+            let direct_device: IDirect3DDevice = inspectable.cast().map_err(|error| {
+                win_error(tr("IDirect3DDevice gagal", "IDirect3DDevice failed"), error)
+            })?;
             let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
                 &direct_device,
                 DirectXPixelFormat::B8G8R8A8UIntNormalized,
                 3,
                 size,
             )
-            .map_err(|error| win_error("Frame pool WGC gagal dibuat", error))?;
-            let session = pool
-                .CreateCaptureSession(&item)
-                .map_err(|error| win_error("Sesi WGC gagal dibuat", error))?;
+            .map_err(|error| {
+                win_error(
+                    tr(
+                        "Frame pool WGC gagal dibuat",
+                        "Failed to create WGC frame pool",
+                    ),
+                    error,
+                )
+            })?;
+            let session = pool.CreateCaptureSession(&item).map_err(|error| {
+                win_error(
+                    tr("Sesi WGC gagal dibuat", "Failed to create WGC session"),
+                    error,
+                )
+            })?;
             let mut manual_cursor = false;
             if let Err(error) = session.SetIsCursorCaptureEnabled(include_cursor) {
                 crate::logging::log(&format!(
@@ -980,7 +1155,7 @@ impl VideoCaptureSession {
             }
             session
                 .StartCapture()
-                .map_err(|error| win_error("WGC gagal mulai", error))?;
+                .map_err(|error| win_error(tr("WGC gagal mulai", "WGC failed to start"), error))?;
             Ok(SessionInner::Wgc {
                 device,
                 context,
@@ -997,8 +1172,9 @@ impl VideoCaptureSession {
     fn open_dxgi(rect: Rect, include_cursor: bool) -> Result<SessionInner, String> {
         // SAFETY: DXGI/D3D11: interface COM dimiliki lokal; tekstur ter-Map hanya dibaca sebelum Unmap pada jalur yang sama.
         unsafe {
-            let factory: IDXGIFactory1 =
-                CreateDXGIFactory1().map_err(|error| win_error("DXGI factory gagal", error))?;
+            let factory: IDXGIFactory1 = CreateDXGIFactory1().map_err(|error| {
+                win_error(tr("DXGI factory gagal", "DXGI factory failed"), error)
+            })?;
             for adapter_index in 0..16 {
                 let Ok(adapter) = factory.EnumAdapters1(adapter_index) else {
                     break;
@@ -1020,12 +1196,21 @@ impl VideoCaptureSession {
                         continue;
                     }
                     let output1: IDXGIOutput1 = output.cast().map_err(|error| {
-                        win_error("DXGI output tidak mendukung duplikasi", error)
+                        win_error(
+                            tr(
+                                "DXGI output tidak mendukung duplikasi",
+                                "DXGI output does not support duplication",
+                            ),
+                            error,
+                        )
                     })?;
                     let (device, context) = create_d3d_device_for_adapter(&adapter)?;
-                    let duplication = output1
-                        .DuplicateOutput(&device)
-                        .map_err(|error| win_error("Desktop Duplication gagal", error))?;
+                    let duplication = output1.DuplicateOutput(&device).map_err(|error| {
+                        win_error(
+                            tr("Desktop Duplication gagal", "Desktop Duplication failed"),
+                            error,
+                        )
+                    })?;
                     return Ok(SessionInner::Dxgi {
                         device,
                         context,
@@ -1038,7 +1223,11 @@ impl VideoCaptureSession {
                 }
             }
         }
-        Err("Area tidak utuh pada satu output DXGI".to_string())
+        Err(tr(
+            "Area tidak utuh pada satu output DXGI",
+            "Area does not lie entirely within a single DXGI output",
+        )
+        .to_string())
     }
 
     /// Frame berikutnya sebagai ImageBuffer baru. `Ok(None)` berarti
@@ -1130,24 +1319,32 @@ impl VideoCaptureSession {
                             let count = WGC_CONSECUTIVE_ERRORS.fetch_add(1, Ordering::Relaxed) + 1;
                             if count >= 90 {
                                 WGC_CONSECUTIVE_ERRORS.store(0, Ordering::Relaxed);
-                                return Err(format!(
-                                    "WGC TryGetNextFrame gagal (HRESULT {}): {error}",
-                                    crate::encode::format_hresult(error.code().0)
+                                return Err(tr_format(
+                                    "WGC TryGetNextFrame gagal (HRESULT {}): {}",
+                                    "WGC TryGetNextFrame failed (HRESULT {}): {}",
+                                    &[
+                                        &crate::encode::format_hresult(error.code().0),
+                                        &error.to_string(),
+                                    ],
                                 ));
                             }
                             return Ok(None);
                         }
                     };
                     let result = (|| {
-                        let surface = frame
-                            .Surface()
-                            .map_err(|error| win_error("Surface WGC gagal", error))?;
-                        let access: IDirect3DDxgiInterfaceAccess = surface
-                            .cast()
-                            .map_err(|error| win_error("Akses DXGI surface gagal", error))?;
-                        let texture: ID3D11Texture2D = access
-                            .GetInterface()
-                            .map_err(|error| win_error("Tekstur WGC gagal", error))?;
+                        let surface = frame.Surface().map_err(|error| {
+                            win_error(tr("Surface WGC gagal", "WGC surface failed"), error)
+                        })?;
+                        let access: IDirect3DDxgiInterfaceAccess =
+                            surface.cast().map_err(|error| {
+                                win_error(
+                                    tr("Akses DXGI surface gagal", "DXGI surface access failed"),
+                                    error,
+                                )
+                            })?;
+                        let texture: ID3D11Texture2D = access.GetInterface().map_err(|error| {
+                            win_error(tr("Tekstur WGC gagal", "WGC texture failed"), error)
+                        })?;
                         let info = sink.write(
                             device,
                             context,
@@ -1189,9 +1386,13 @@ impl VideoCaptureSession {
                             // ACCESS_LOST/device berubah harus terlihat oleh
                             // pemanggil agar sesi dibuka ulang, bukan idle
                             // selamanya dengan frame beku.
-                            return Err(format!(
-                                "Desktop Duplication gagal (HRESULT {}): {error}",
-                                crate::encode::format_hresult(error.code().0)
+                            return Err(tr_format(
+                                "Desktop Duplication gagal (HRESULT {}): {}",
+                                "Desktop Duplication failed (HRESULT {}): {}",
+                                &[
+                                    &crate::encode::format_hresult(error.code().0),
+                                    &error.to_string(),
+                                ],
                             ));
                         }
                     }
@@ -1205,10 +1406,18 @@ impl VideoCaptureSession {
                     // frame bila kursor ditampilkan, lalu kursor
                     // digambar manual (duplikasi tidak menyertakannya).
                     let result = (|| {
-                        let resource = resource.ok_or_else(|| "Resource kosong".to_string())?;
-                        let texture: ID3D11Texture2D = resource
-                            .cast()
-                            .map_err(|error| win_error("Resource DXGI bukan tekstur", error))?;
+                        let resource = resource.ok_or_else(|| {
+                            tr("Resource kosong", "Resource is empty").to_string()
+                        })?;
+                        let texture: ID3D11Texture2D = resource.cast().map_err(|error| {
+                            win_error(
+                                tr(
+                                    "Resource DXGI bukan tekstur",
+                                    "DXGI resource is not a texture",
+                                ),
+                                error,
+                            )
+                        })?;
                         let frame_info = sink.write(
                             device,
                             context,
@@ -1260,7 +1469,11 @@ impl VideoCaptureSession {
                     }
                     Ok(Some(info))
                 }
-                None => Err("Sesi capture sudah ditutup".to_string()),
+                None => Err(tr(
+                    "Sesi capture sudah ditutup",
+                    "Capture session is already closed",
+                )
+                .to_string()),
             }
         }
     }

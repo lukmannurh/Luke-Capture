@@ -27,13 +27,27 @@ pub fn log_path() -> PathBuf {
 /// text, credentials, or other sensitive data.
 static LOG_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// RC10: potong tengah (kepala + 80 karakter ekor), \r/\n jadi
-/// spasi agar satu entri selalu satu baris.
+/// RC10: potong tengah (kepala + 80 karakter ekor) agar satu
+/// entri selalu satu baris. RC11 S193: segmen yang dipisah
+/// \r/\n digabung dengan pemisah " | " (bukan spasi polos)
+/// agar batas segmen pesan multi-baris tetap terbaca di log
+/// satu baris; \r\n berurutan dihitung satu pemisah.
 pub fn sanitize_log_message(message: &str) -> String {
-    let flat: String = message
-        .chars()
-        .map(|ch| if ch == '\r' || ch == '\n' { ' ' } else { ch })
-        .collect();
+    let mut flat = String::with_capacity(message.len());
+    let mut chars = message.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\r' || ch == '\n' {
+            // Telan pasangan \r\n / rentetan newline sebagai satu.
+            while matches!(chars.peek(), Some('\r' | '\n')) {
+                chars.next();
+            }
+            if !flat.is_empty() && chars.peek().is_some() {
+                flat.push_str(" | ");
+            }
+        } else {
+            flat.push(ch);
+        }
+    }
     let chars: Vec<char> = flat.chars().collect();
     if chars.len() <= 500 {
         return flat;
@@ -113,8 +127,13 @@ mod tests {
 mod rc10_log_tests {
     use super::*;
     #[test]
-    fn sanitize_newline_jadi_spasi() {
-        assert_eq!(sanitize_log_message("a\r\nb"), "a  b");
+    fn sanitize_newline_jadi_pemisah_segmen() {
+        // S193: batas segmen tidak hilang menjadi spasi polos.
+        assert_eq!(sanitize_log_message("a\r\nb"), "a | b");
+        assert_eq!(sanitize_log_message("a\nb\rc"), "a | b | c");
+        assert_eq!(sanitize_log_message("a\n\n\nb"), "a | b");
+        assert_eq!(sanitize_log_message("\na\n"), "a");
+        assert_eq!(sanitize_log_message("satu baris"), "satu baris");
     }
     #[test]
     fn sanitize_potong_tengah_ekor_utuh() {

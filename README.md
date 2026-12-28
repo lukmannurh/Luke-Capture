@@ -5,7 +5,7 @@
   <p>Built in Rust. No Electron, no WebView2, no telemetry, and it closes completely when you close it.</p>
 
   <p>
-    <a href="https://github.com/lukmannurh/Luke-Capture/releases/tag/v2.0.0-rc10"><img src="https://img.shields.io/badge/release-v2.0.0--rc10-teal?style=flat-square" alt="Release v2.0.0-rc10"></a>
+    <a href="https://github.com/lukmannurh/Luke-Capture/releases/tag/v2.0.0-rc11"><img src="https://img.shields.io/badge/release-v2.0.0--rc11-teal?style=flat-square" alt="Release v2.0.0-rc11"></a>
     <img src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-333?style=flat-square" alt="Platform: Windows 10 and 11">
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-333?style=flat-square" alt="License: MIT"></a>
     <img src="https://img.shields.io/badge/built%20with-Rust-dea584?style=flat-square" alt="Built with Rust">
@@ -21,7 +21,7 @@
   </p>
 </div>
 
-> **Status:** v2.0.0-rc10 is awaiting physical testing on Windows 10 LTSC with a
+> **Status:** v2.0.0-rc11 is awaiting physical testing on Windows 10 LTSC with a
 > Core i3 Gen 2. It is not final and not code-signed yet. Green CI is not
 > proof of physical device testing.
 
@@ -56,6 +56,7 @@ background after you close the app.
 
 **Video editor**
 
+- Open an existing MP4 straight from the Control Hub with **Edit Video (File)**, next to Edit Gambar (File).
 - Thumbnail timeline with playhead, zoom, time ruler, and audio waveform: big play/pause, Space/J/K/L, scrub, trim, split and delete segments, interactive even crop in the preview, mute/volume, and 0.5x-2x speed with loudness-correct WSOLA. A contextual inspector shows source/trim/output/crop/audio details on wide windows.
 - **Native MP4 export** through Windows Media Foundation: trim, middle cuts, crop, volume, and speed work without FFmpeg. FFmpeg stays optional for lossless trim, WebM, and remuxing fragmented MP4/MKV, and the source file is never overwritten.
 
@@ -70,14 +71,14 @@ background after you close the app.
 
 | Format | Link |
 | --- | --- |
-| Installer, per-user, no UAC (recommended) | [LukeCapture-v2.0.0-rc10-windows-x64-setup.exe](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc10/LukeCapture-v2.0.0-rc10-windows-x64-setup.exe) |
-| Portable, runs directly | [LukeCapture-v2.0.0-rc10-windows-x64.exe](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc10/LukeCapture-v2.0.0-rc10-windows-x64.exe) |
-| Portable ZIP | [LukeCapture-v2.0.0-rc10-windows-x64.zip](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc10/LukeCapture-v2.0.0-rc10-windows-x64.zip) |
-| Portable 7z | [LukeCapture-v2.0.0-rc10-windows-x64.7z](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc10/LukeCapture-v2.0.0-rc10-windows-x64.7z) |
-| Portable tar.gz | [LukeCapture-v2.0.0-rc10-windows-x64.tar.gz](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc10/LukeCapture-v2.0.0-rc10-windows-x64.tar.gz) |
-| Checksums | [SHA256SUMS-v2.0.0-rc10.txt](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc10/SHA256SUMS-v2.0.0-rc10.txt) |
+| Installer, per-user, no UAC (recommended) | [LukeCapture-v2.0.0-rc11-windows-x64-setup.exe](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc11/LukeCapture-v2.0.0-rc11-windows-x64-setup.exe) |
+| Portable, runs directly | [LukeCapture-v2.0.0-rc11-windows-x64.exe](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc11/LukeCapture-v2.0.0-rc11-windows-x64.exe) |
+| Portable ZIP | [LukeCapture-v2.0.0-rc11-windows-x64.zip](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc11/LukeCapture-v2.0.0-rc11-windows-x64.zip) |
+| Portable 7z | [LukeCapture-v2.0.0-rc11-windows-x64.7z](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc11/LukeCapture-v2.0.0-rc11-windows-x64.7z) |
+| Portable tar.gz | [LukeCapture-v2.0.0-rc11-windows-x64.tar.gz](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc11/LukeCapture-v2.0.0-rc11-windows-x64.tar.gz) |
+| Checksums | [SHA256SUMS-v2.0.0-rc11.txt](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc11/SHA256SUMS-v2.0.0-rc11.txt) |
 
-All formats: [release v2.0.0-rc10](https://github.com/lukmannurh/Luke-Capture/releases/tag/v2.0.0-rc10).
+All formats: [release v2.0.0-rc11](https://github.com/lukmannurh/Luke-Capture/releases/tag/v2.0.0-rc11).
 
 ## Installation
 

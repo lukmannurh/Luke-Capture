@@ -4,11 +4,13 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
-    // RC10: panic hook mencatat ke log (tanpa dialog menggantung).
-    std::panic::set_hook(Box::new(|info| {
-        luke_capture::logging::log(&format!("PANIC: {info}"));
-    }));
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // RC10/B18-N6: panic hook mencatat ke log beserta mode
+    // start proses ini (tanpa dialog menggantung).
+    let panic_mode = args.first().cloned();
+    std::panic::set_hook(Box::new(move |info| {
+        luke_capture::logging::log(&format!("PANIC mode={panic_mode:?}: {info}"));
+    }));
     match run(&args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
@@ -55,6 +57,7 @@ const KNOWN_MODES: &[&str] = &[
     "--trim-test",
     "--export-test",
     "--export-test-1366",
+    "--export-test-speed",
 ];
 
 pub fn validate_cli(args: &[String]) -> Result<(), String> {
@@ -62,18 +65,28 @@ pub fn validate_cli(args: &[String]) -> Result<(), String> {
         return Ok(());
     };
     if !KNOWN_MODES.contains(&mode) {
-        return Err(format!(
-            "mode tidak dikenal: {mode}. Jalankan tanpa argumen untuk Control Hub, atau pakai --version / --self-check / --list-monitors / --list-windows."
+        return Err(luke_capture::config::tr_format(
+            "mode tidak dikenal: {}. Jalankan tanpa argumen untuk Control Hub, atau pakai --version / --self-check / --list-monitors / --list-windows.",
+            "unknown mode: {}. Run without arguments for the Control Hub, or use --version / --self-check / --list-monitors / --list-windows.",
+            &[mode],
         ));
     }
     // --monitor/--window membutuhkan indeks numerik >= 0 yang valid;
     // tanpa itu jangan tebak indeks 0 dan jangan buka dialog GUI.
     if matches!(mode, "--monitor" | "--window") {
         match args.get(1) {
-            None => return Err(format!("{mode} membutuhkan nomor indeks, mis. {mode} 0")),
+            None => {
+                return Err(luke_capture::config::tr_format(
+                    "{} membutuhkan nomor indeks, mis. {} 0",
+                    "{} requires an index number, e.g. {} 0",
+                    &[mode, mode],
+                ));
+            }
             Some(value) if value.parse::<usize>().is_err() => {
-                return Err(format!(
-                    "indeks {mode} tidak valid: {value} (harus angka >= 0)"
+                return Err(luke_capture::config::tr_format(
+                    "indeks {} tidak valid: {} (harus angka >= 0)",
+                    "invalid {} index: {} (must be a number >= 0)",
+                    &[mode, value],
                 ));
             }
             _ => {}
@@ -82,26 +95,72 @@ pub fn validate_cli(args: &[String]) -> Result<(), String> {
     // --review membuka ulang Layar Review untuk satu berkas MP4
     // (mis. sisa temp pasca-Stop); tanpa path jangan tebak berkas.
     if mode == "--review" && args.get(1).is_none() {
-        return Err("--review membutuhkan path berkas MP4".to_string());
+        return Err(luke_capture::config::tr(
+            "--review membutuhkan path berkas MP4",
+            "--review requires an MP4 file path",
+        )
+        .to_string());
+    }
+    // S173: --pin tanpa argumen dulu exit 0 diam-diam (picker
+    // batal = sukses). Sekarang wajib path gambar, exit 1.
+    if mode == "--pin" && args.get(1).is_none() {
+        return Err(format!(
+            "--pin {}",
+            luke_capture::config::tr("membutuhkan path gambar", "requires an image path")
+        ));
     }
     if mode == "--thumbnail-test" && (args.get(1).is_none() || args.get(2).is_none()) {
-        return Err("--thumbnail-test membutuhkan <file.mp4> <out.png>".to_string());
+        return Err(luke_capture::config::tr(
+            "--thumbnail-test membutuhkan <file.mp4> <out.png>",
+            "--thumbnail-test requires <file.mp4> <out.png>",
+        )
+        .to_string());
     }
     if mode == "--trim-test" && args.get(1).is_none() {
-        return Err("--trim-test membutuhkan <file.mp4>".to_string());
+        return Err(luke_capture::config::tr(
+            "--trim-test membutuhkan <file.mp4>",
+            "--trim-test requires <file.mp4>",
+        )
+        .to_string());
+    }
+    // RC11: --export-test-speed <0.5|1.5|2.0> <out.mp4>, aritas
+    // persis 2 dan kecepatan persis tiga nilai itu; selain itu
+    // error dwibahasa + exit 1 (main), tanpa dialog GUI.
+    if mode == "--export-test-speed" {
+        let valid = args.len() == 3
+            && matches!(args.get(1).map(String::as_str), Some("0.5" | "1.5" | "2.0"));
+        if !valid {
+            return Err(luke_capture::config::tr(
+                "--export-test-speed membutuhkan <0.5|1.5|2.0> <out.mp4>",
+                "--export-test-speed requires <0.5|1.5|2.0> <out.mp4>",
+            )
+            .to_string());
+        }
     }
     if matches!(mode, "--export-test" | "--export-test-1366") && args.get(1).is_none() {
-        return Err("--export-test membutuhkan <out.mp4>".to_string());
+        return Err(luke_capture::config::tr(
+            "--export-test membutuhkan <out.mp4>",
+            "--export-test requires <out.mp4>",
+        )
+        .to_string());
     }
     if mode == "--hub"
         && let Some(extra) = args.get(1)
         && !matches!(extra.as_str(), "--settings" | "--record")
     {
-        return Err(format!("argumen --hub tidak dikenal: {extra}"));
+        return Err(luke_capture::config::tr_format(
+            "argumen --hub tidak dikenal: {}",
+            "unknown --hub argument: {}",
+            &[extra],
+        ));
     }
     // RC10: aritas semua mode divalidasi.
     let required: usize = match mode {
-        "--toast" | "--thumbnail-test" | "--update-helper" | "--portable-swap" => 2,
+        "--toast"
+        | "--thumbnail-test"
+        | "--update-helper"
+        | "--portable-swap"
+        | "--export-test-speed" => 2,
         "--monitor"
         | "--window"
         | "--review"
@@ -115,15 +174,23 @@ pub fn validate_cli(args: &[String]) -> Result<(), String> {
         _ => 0,
     };
     if args.len() - 1 < required {
-        return Err(format!(
-            "{mode} membutuhkan {required} argumen, diterima {}",
-            args.len() - 1
+        return Err(luke_capture::config::tr_format(
+            "{} membutuhkan {} argumen, diterima {}",
+            "{} requires {} arguments, got {}",
+            &[mode, &required.to_string(), &(args.len() - 1).to_string()],
         ));
     }
     Ok(())
 }
 
 fn run(args: &[String]) -> Result<(), String> {
+    // B18-N6: mode start dicatat untuk SEMUA mode (termasuk
+    // --editor/--hub dan mode tidak dikenal) sebelum validasi,
+    // agar log membuktikan proses mana yang benar-benar jalan.
+    luke_capture::logging::log(&format!(
+        "start mode={:?}",
+        args.first().map(String::as_str)
+    ));
     validate_cli(args)?;
     // RC9 M4: helper pembaruan lama di %TEMP% dibersihkan pada
     // start berikutnya (helper berjalan tidak bisa menghapus
@@ -134,7 +201,7 @@ fn run(args: &[String]) -> Result<(), String> {
     match args.first().map(String::as_str) {
         Some("--help" | "-h") => {
             println!(
-                "Luke Capture {}\n\nPenggunaan: LukeCapture.exe [mode]\nMode: --hub --settings --tray --overlay --fullscreen --monitor <n> --window <n> --editor [file] --pin [file] --record --record-area --video-editor [file] --review <file.mp4> --list-monitors --list-windows --version --self-check --check-update",
+                "Luke Capture {}\n\nPenggunaan: LukeCapture.exe [mode]\nMode: --hub --settings --tray --overlay --fullscreen --monitor <n> --window <n> --editor [file] --pin <file> --record --record-area --video-editor [file] --review <file.mp4> --list-monitors --list-windows --version --self-check --check-update",
                 env!("CARGO_PKG_VERSION")
             );
             return Ok(());
@@ -144,11 +211,17 @@ fn run(args: &[String]) -> Result<(), String> {
             let setup = args
                 .get(1)
                 .map(PathBuf::from)
-                .ok_or("--update-helper membutuhkan path setup")?;
+                .ok_or(luke_capture::config::tr(
+                    "--update-helper membutuhkan path setup",
+                    "--update-helper requires a setup path",
+                ))?;
             let app_exe = args
                 .get(2)
                 .map(PathBuf::from)
-                .ok_or("--update-helper membutuhkan path aplikasi")?;
+                .ok_or(luke_capture::config::tr(
+                    "--update-helper membutuhkan path aplikasi",
+                    "--update-helper requires an application path",
+                ))?;
             return luke_capture::updater::run_update_helper_with_hash(
                 &setup,
                 &app_exe,
@@ -159,11 +232,17 @@ fn run(args: &[String]) -> Result<(), String> {
             let staged = args
                 .get(1)
                 .map(PathBuf::from)
-                .ok_or("--portable-swap membutuhkan path exe baru")?;
+                .ok_or(luke_capture::config::tr(
+                    "--portable-swap membutuhkan path exe baru",
+                    "--portable-swap requires a new exe path",
+                ))?;
             let app_exe = args
                 .get(2)
                 .map(PathBuf::from)
-                .ok_or("--portable-swap membutuhkan path aplikasi")?;
+                .ok_or(luke_capture::config::tr(
+                    "--portable-swap membutuhkan path aplikasi",
+                    "--portable-swap requires an application path",
+                ))?;
             return luke_capture::updater::run_portable_swap(&staged, &app_exe);
         }
         _ => {}
@@ -194,12 +273,17 @@ fn run(args: &[String]) -> Result<(), String> {
             args.first().map(String::as_str),
             Some("--list-windows" | "--list-monitors")
         ) {
-            return Err(
-                "enumerasi jendela/monitor gagal: hanya tersedia pada build Windows (ini bukan hasil 0 jendela)."
-                    .to_string(),
-            );
+            return Err(luke_capture::config::tr(
+                "enumerasi jendela/monitor gagal: hanya tersedia pada build Windows (ini bukan hasil 0 jendela).",
+                "window/monitor enumeration failed: only available in the Windows build (this is not a 0-window result).",
+            )
+            .to_string());
         }
-        Err("Luke Capture adalah aplikasi Windows. Di Linux hanya library dan unit test yang dijalankan.".to_string())
+        Err(luke_capture::config::tr(
+            "Luke Capture adalah aplikasi Windows. Di Linux hanya library dan unit test yang dijalankan.",
+            "Luke Capture is a Windows application. On Linux only the library and unit tests run.",
+        )
+        .to_string())
     }
 }
 
@@ -208,8 +292,13 @@ fn run(args: &[String]) -> Result<(), String> {
 /// Hanya memeriksa; tidak mengunduh/memasang apa pun.
 fn check_update(channel_arg: Option<&str>) -> Result<(), String> {
     let channel = match channel_arg {
-        Some(value) => luke_capture::config::UpdateChannel::parse(value)
-            .ok_or_else(|| format!("kanal tidak dikenal: {value} (stable|pre-release)"))?,
+        Some(value) => luke_capture::config::UpdateChannel::parse(value).ok_or_else(|| {
+            luke_capture::config::tr_format(
+                "kanal tidak dikenal: {} (stable|pre-release)",
+                "unknown channel: {} (stable|pre-release)",
+                &[value],
+            )
+        })?,
         None => {
             // K1: config rusak tidak ditimpa dan tidak diam-diam dianggap
             // default; .bak dibuat, peringatan ke stderr, kanal default
@@ -286,6 +375,25 @@ mod tests {
         assert!(validate_cli(&args(&["--review", "hasil.mp4"])).is_ok());
         assert!(validate_cli(&args(&["--export-test", "--export-test-1366", "hasil.mp4"])).is_ok());
         assert!(validate_cli(&args(&["--export-test"])).is_err());
+        // RC11: --export-test-speed aritas + nilai persis.
+        for speed in ["0.5", "1.5", "2.0"] {
+            assert!(validate_cli(&args(&["--export-test-speed", speed, "hasil.mp4"])).is_ok());
+        }
+        assert!(validate_cli(&args(&["--export-test-speed"])).is_err());
+        assert!(validate_cli(&args(&["--export-test-speed", "1.5"])).is_err());
+        assert!(validate_cli(&args(&["--export-test-speed", "1.0", "hasil.mp4"])).is_err());
+        assert!(validate_cli(&args(&["--export-test-speed", "2", "hasil.mp4"])).is_err());
+        assert!(
+            validate_cli(&args(&["--export-test-speed", "1.5", "hasil.mp4", "extra"])).is_err()
+        );
         assert!(validate_cli(&args(&["--review"])).is_err());
+        // S173: --pin tanpa path gambar ditolak (exit 1 di main).
+        let pin_error = validate_cli(&args(&["--pin"])).unwrap_err();
+        assert!(
+            pin_error.contains("membutuhkan path gambar")
+                || pin_error.contains("requires an image path"),
+            "{pin_error}"
+        );
+        assert!(validate_cli(&args(&["--pin", "gambar.png"])).is_ok());
     }
 }

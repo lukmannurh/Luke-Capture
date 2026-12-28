@@ -1,6 +1,6 @@
-# Luke Capture v2.0.0-rc10 — Physical Test Checklist
+# Luke Capture v2.0.0-rc11 — Physical Test Checklist
 
-Status: AWAITING PHYSICAL TEST on Windows 10 LTSC / Core i3 Gen 2 (rc10 has not been tested on physical hardware; green CI is not physical proof).
+Status: AWAITING PHYSICAL TEST on Windows 10 LTSC / Core i3 Gen 2 (rc11 has not been tested on physical hardware; green CI is not physical proof).
 
 Target: Windows 10 LTSC, Intel Core i3 Gen 2, 8 GB RAM. Record results and take screenshots on failure.
 
@@ -8,7 +8,7 @@ Target: Windows 10 LTSC, Intel Core i3 Gen 2, 8 GB RAM. Record results and take 
 - [ ] Verify the SHA-256 of the ZIP and `LukeCapture.exe` with `Get-FileHash`.
 - [ ] Run the exe: no black terminal, tray icon appears in <1 second.
 - [ ] Run it again: no duplicate tray process.
-- [ ] Leave idle for 60 seconds: record idle RAM in Task Manager (target 15–40 MB).
+- [ ] Leave idle for 60 seconds: record idle RAM in Task Manager (target 15–40 MiB).
 - [ ] Tray menu opens; Recent Captures is correct.
 
 ## B. Screenshot
@@ -70,3 +70,16 @@ Target: Windows 10 LTSC, Intel Core i3 Gen 2, 8 GB RAM. Record results and take 
 - [ ] Interactive install, choose "Install folder\Captures", finish the wizard: the folder still exists and `config.toml` `output_directory` points to it. (Before rc11 the installer deleted it at the end.)
 - [ ] Force an export failure (read-only output folder): no `*.partial.mp4` is left behind.
 - [ ] MSI built from the final `v2.0.0` tag reports `ProductVersion` 2.0.99.0 without editing `packaging/LukeCapture.wxs`.
+- [ ] Video Editor audio preview: open a recording with sound, press Play — audio is audible in sync with the playhead; Pause/Resume, seek, J/K/L and the volume slider all move the sound with the picture (no silent preview, no drift).
+- [ ] Split / Hapus Bagian: Split shows a clear cut line and highlights the selected segment, Hapus Bagian removes exactly that segment with visible feedback (toast/status + deleted-range count), Undo restores it; Hapus Bagian is disabled or clearly explained before any valid segment exists.
+- [ ] Review inline: after recording, Play plays video + audio inside the Review window (no external window/tab); "Buka di Pemutar Luar" is the secondary button. Exactly one `Tersimpan: <path>` line is shown, never duplicated.
+- [ ] Save dialog foreground: Save / Save As from the image editor, video editor and Review opens in front of the app window every time (never hidden behind it, no taskbar click needed).
+- [ ] Recording toolbar DPI: at 100%, 125% and 150% scaling the floating toolbar shows Mic ON/OFF, Suara ON/OFF, Jeda, Stop and Buang with no clipped letters; timer freezes while paused.
+- [ ] Recording bitrate: record the full 1366x768 desktop with dense text for ~30 seconds; the file size / duration works out near the 6–12 Mbps target (not ~1.5 Mbps), text stays sharp and playback is not choppy.
+- [ ] Rotated text font: type text in the image editor, rotate it to an arbitrary angle, export — glyphs are smooth anti-aliased vector text (not blocky bitmap), identical to the preview, and crop cuts the text cleanly.
+- [ ] Space+Drag pan: hold Space and drag in the image editor — the canvas pans; releasing Space returns to the active tool. Middle-mouse drag still pans too.
+- [ ] Hub Edit Video (File): the Control Hub shows "Edit Video (File)" next to "Edit Gambar (File)"; picking an old .mp4 opens it directly in the Video Editor.
+- [ ] Inline text transparency: with Latar (text background) OFF, typing inline shows no white box behind the text; with Latar ON the rounded background appears.
+- [ ] Color picker: HSV area + hue strip + #HEX input are reachable in the main picker popup; typing a HEX value applies that exact color.
+- [ ] Screenshot sharpness: Ambil Area and Layar Penuh captures of desktop text are pixel-sharp at 100% zoom in the editor (no blurry preview).
+- [ ] Upgrade rc10 -> rc11 (setup and MSI): config/captures intact, one Apps & features entry, media survives uninstall.

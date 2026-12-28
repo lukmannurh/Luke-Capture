@@ -1,4 +1,4 @@
-# Luke Capture — Design System (RC5)
+# Luke Capture — Design System (RC11)
 
 One design system for every surface: Control Hub, Settings, capture overlay, image editor, video editor, recording toolbar, toast, and dialogs. Calm and professional, like a built-in Windows utility. No gradients, no neon, no emoji as icons. UI language: Indonesian.
 

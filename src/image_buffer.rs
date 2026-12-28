@@ -1,7 +1,7 @@
-use crate::config::ImageFormat;
+use crate::config::{ImageFormat, tr};
 use std::fs::File;
 use std::io::BufWriter;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone)]
 pub struct ImageBuffer {
@@ -117,11 +117,27 @@ pub enum ImageError {
     },
     Io(std::io::Error),
     /// RC9 S142a: galat membaca berkas gambar, terpisah dari galat
-    /// menulis (`Io`) agar pesannya tidak tertukar.
-    Read(std::io::Error),
+    /// menulis (`Io`) agar pesannya tidak tertukar. Path absolut
+    /// disertakan agar dialog menyebut berkas persisnya (S184).
+    Read {
+        path: PathBuf,
+        error: std::io::Error,
+    },
     Encode(image::ImageError),
-    /// RC10: galat decode terpisah dari encode.
-    Decode(image::ImageError),
+    /// RC11 S137: galat decode berkas rusak, terpisah dari encode
+    /// (varian ini dulu mati: `reader.decode()?` jatuh ke
+    /// `From<ImageError>` = Encode, sehingga PNG rusak dilaporkan
+    /// "tidak dapat di-encode"). Ukuran berkas disertakan.
+    Decode {
+        path: PathBuf,
+        file_bytes: u64,
+        error: image::ImageError,
+    },
+    /// RC11 S183: berkas kosong dilaporkan eksplisit "(0 byte)",
+    /// bukan galat decode/encode generik.
+    Empty {
+        path: PathBuf,
+    },
     TooLarge {
         width: u32,
         height: u32,
@@ -130,19 +146,63 @@ pub enum ImageError {
 
 impl std::fmt::Display for ImageError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // S182: Display mengikuti bahasa proses lewat tr()
+        // backend, jadi mode EN tidak lagi bocor Indonesia.
         match self {
             Self::InvalidBuffer { expected, actual } => {
                 write!(
                     f,
-                    "Buffer gambar tidak valid: perlu {expected} byte, diterima {actual} byte"
+                    "{}: {} {expected} byte, {} {actual} byte",
+                    tr("Buffer gambar tidak valid", "Invalid image buffer"),
+                    tr("perlu", "needs"),
+                    tr("diterima", "got")
                 )
             }
-            Self::Io(error) => write!(f, "File gambar tidak dapat ditulis: {error}"),
-            Self::Read(error) => write!(f, "File gambar tidak dapat dibaca: {error}"),
-            Self::Encode(error) => write!(f, "Gambar tidak dapat di-encode: {error}"),
-            Self::Decode(error) => write!(f, "Gambar tidak dapat di-decode: {error}"),
+            Self::Io(error) => write!(
+                f,
+                "{}: {error}",
+                tr(
+                    "File gambar tidak dapat ditulis",
+                    "Image file could not be written"
+                )
+            ),
+            Self::Read { path, error } => write!(
+                f,
+                "{}: {} ({error})",
+                tr(
+                    "File gambar tidak dapat dibaca",
+                    "Image file could not be read"
+                ),
+                path.display()
+            ),
+            Self::Encode(error) => write!(
+                f,
+                "{}: {error}",
+                tr("Gambar tidak dapat di-encode", "Image could not be encoded")
+            ),
+            Self::Decode {
+                path,
+                file_bytes,
+                error,
+            } => write!(
+                f,
+                "{}: {} ({file_bytes} byte; {error})",
+                tr("Gambar tidak dapat di-decode", "Image could not be decoded"),
+                path.display()
+            ),
+            Self::Empty { path } => write!(
+                f,
+                "{}: {} (0 byte)",
+                tr("File gambar kosong", "Image file is empty"),
+                path.display()
+            ),
             Self::TooLarge { width, height } => {
-                write!(f, "Gambar terlalu besar: {width}×{height} (maks 100 Mpx)")
+                write!(
+                    f,
+                    "{}: {width}\u{d7}{height} ({} 100 Mpx)",
+                    tr("Gambar terlalu besar", "Image too large"),
+                    tr("maks", "max")
+                )
             }
         }
     }
@@ -158,9 +218,21 @@ impl ImageError {
                 format!("Invalid image buffer: needs {expected} bytes, got {actual}")
             }
             Self::Io(error) => format!("Image file could not be written: {error}"),
-            Self::Read(error) => format!("Image file could not be read: {error}"),
+            Self::Read { path, error } => {
+                format!("Image file could not be read: {} ({error})", path.display())
+            }
             Self::Encode(error) => format!("Image could not be encoded: {error}"),
-            Self::Decode(error) => format!("Image could not be decoded: {error}"),
+            Self::Decode {
+                path,
+                file_bytes,
+                error,
+            } => format!(
+                "Image could not be decoded: {} ({file_bytes} bytes; {error})",
+                path.display()
+            ),
+            Self::Empty { path } => {
+                format!("Image file is empty: {} (0 byte)", path.display())
+            }
             Self::TooLarge { width, height } => {
                 format!("Image too large: {width}×{height} (max 100 Mpx)")
             }
@@ -313,10 +385,31 @@ impl ImageBuffer {
     }
 
     pub fn load(path: &std::path::Path) -> Result<Self, ImageError> {
+        // S184: path absolut di semua pesan galat, agar dialog
+        // tidak menyebut path relatif yang ambigu.
+        let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+        // S183: berkas 0 byte disebut eksplisit "(0 byte)".
+        let file_bytes = std::fs::metadata(&absolute)
+            .map_err(|error| ImageError::Read {
+                path: absolute.clone(),
+                error,
+            })?
+            .len();
+        if file_bytes == 0 {
+            return Err(ImageError::Empty { path: absolute });
+        }
         // S142a: buka berkas = jalur baca; kegagalannya "tidak
         // dapat dibaca", bukan "tidak dapat ditulis".
-        let reader = image::ImageReader::open(path).map_err(ImageError::Read)?;
-        let decoded = reader.decode()?;
+        let reader = image::ImageReader::open(&absolute).map_err(|error| ImageError::Read {
+            path: absolute.clone(),
+            error,
+        })?;
+        // S137: decode rusak = Decode, bukan Encode.
+        let decoded = reader.decode().map_err(|error| ImageError::Decode {
+            path: absolute,
+            file_bytes,
+            error,
+        })?;
         let rgba = decoded.to_rgba8();
         let (width, height) = rgba.dimensions();
         Self::new(width, height, rgba.into_raw())
@@ -337,6 +430,50 @@ mod tests {
         let message = error.to_string();
         assert!(message.contains("tidak dapat dibaca"), "{message}");
         assert!(!message.contains("ditulis"), "{message}");
+    }
+
+    #[test]
+    fn load_corrupt_png_is_decode_error_not_encode() {
+        // S137: PNG rusak wajib varian Decode + ukuran berkas,
+        // bukan "tidak dapat di-encode".
+        let dir =
+            std::env::temp_dir().join(format!("luke-capture-image-decode-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rusak.png");
+        std::fs::write(&path, b"ini bukan PNG sama sekali").unwrap();
+        let error = ImageBuffer::load(&path).unwrap_err();
+        assert!(
+            matches!(error, ImageError::Decode { file_bytes, .. } if file_bytes > 0),
+            "{error:?}"
+        );
+        let message = error.to_string();
+        assert!(
+            message.contains("di-decode") || message.contains("decoded"),
+            "{message}"
+        );
+        assert!(!message.contains("di-encode"), "{message}");
+        // S184: path absolut disebut di pesan.
+        assert!(message.contains(&path.display().to_string()), "{message}");
+        let en = error.display_lang("en");
+        assert!(en.contains("could not be decoded"), "{en}");
+        assert!(!en.contains("tidak"), "{en}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_zero_byte_file_says_zero_byte() {
+        // S183: berkas kosong = "(0 byte)" eksplisit, dwibahasa.
+        let dir =
+            std::env::temp_dir().join(format!("luke-capture-image-empty-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("kosong.png");
+        std::fs::write(&path, b"").unwrap();
+        let error = ImageBuffer::load(&path).unwrap_err();
+        assert!(matches!(error, ImageError::Empty { .. }), "{error:?}");
+        assert!(error.to_string().contains("(0 byte)"), "{error}");
+        assert!(error.display_lang("en").contains("(0 byte)"));
+        assert!(error.display_lang("en").contains("empty"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
