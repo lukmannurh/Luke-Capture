@@ -146,8 +146,16 @@ try {
     $wix = (Get-Command wix -ErrorAction Stop).Source
   }
   $msi = Join-Path $Out "$Base.msi"
+  # MSI hanya membandingkan 3 field pertama: RC dipetakan ke
+  # field ketiga = patch*100 + rc (final = +99). Nilai ini WAJIB
+  # diteruskan ke WiX; tanpa -d, wxs memakai default lama.
+  $MsiVersionExpected = if ($Version -match '^(\d+)\.(\d+)\.(\d+)(?:-rc\.?(\d+))?$') {
+    $patch = [int]$Matches[3]
+    $third = if ($Matches[4]) { $patch * 100 + [int]$Matches[4] } else { $patch * 100 + 99 }
+    "$($Matches[1]).$($Matches[2]).$third.0"
+  } else { throw "Versi tidak dikenali: $Version" }
   Push-Location $Root
-  & $wix build (Join-Path $Root 'packaging\LukeCapture.wxs') -o $msi | Out-Host
+  & $wix build (Join-Path $Root 'packaging\LukeCapture.wxs') -d "ProductVersion=$MsiVersionExpected" -o $msi | Out-Host
   $wixExit = $LASTEXITCODE
   Pop-Location
   if ($wixExit -ne 0) { throw "WiX build failed: $wixExit" }
@@ -157,15 +165,6 @@ try {
   $msiView = $msiDb.OpenView("SELECT Value FROM Property WHERE Property='ProductVersion'")
   $msiView.Execute()
   $msiProductVersion = $msiView.Fetch().StringData(1)
-  # MSI hanya membandingkan 3 field pertama: RC dipetakan ke
-  # field ketiga (2.0.0-rc9 -> 2.0.9.0), beda dari FileVersion exe.
-  # Skema MSI RC10: field ketiga = patch*100 + rc (final = +99),
-  # jadi final tidak lebih rendah dari RC sebelumnya.
-  $MsiVersionExpected = if ($Version -match '^(\d+)\.(\d+)\.(\d+)(?:-rc\.?(\d+))?$') {
-    $patch = [int]$Matches[3]
-    $third = if ($Matches[4]) { $patch * 100 + [int]$Matches[4] } else { $patch * 100 + 99 }
-    "$($Matches[1]).$($Matches[2]).$third.0"
-  } else { throw "Versi tidak dikenali: $Version" }
   Write-Host "MSI ProductVersion: $msiProductVersion (diharapkan $MsiVersionExpected)"
   if ($msiProductVersion -ne $MsiVersionExpected) { throw "MSI ProductVersion '$msiProductVersion' != '$MsiVersionExpected'" }
   $process = Start-Process msiexec.exe -ArgumentList '/i',"`"$msi`"",'/qn','/norestart',"INSTALLFOLDER=`"$msiDir`"" -Wait -PassThru
