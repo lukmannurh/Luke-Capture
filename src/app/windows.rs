@@ -202,6 +202,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
                     | "--trim-test"
                     | "--export-test"
                     | "--export-test-1366"
+                    | "--export-test-speed"
             )
         ) {
             show_error_box(
@@ -333,6 +334,45 @@ fn run_inner(args: &[String]) -> Result<(), String> {
             };
             println!(
                 "export-test ok output={} duration={:.3}s {}x{} audio={} frames={}",
+                report.output.display(),
+                report.duration.as_secs_f64(),
+                report.width,
+                report.height,
+                report.has_audio,
+                report.frames_written
+            );
+            Ok(())
+        }
+        Some("--export-test-speed") => {
+            // RC11: jalur export native yang sama dengan
+            // --export-test (trim+potong+crop+volume), hanya
+            // kecepatan yang diganti. Validasi aritas + nilai
+            // persis 0.5|1.5|2.0 di main::validate_cli; di sini
+            // tetap ditolak dwibahasa bila dipanggil langsung.
+            let speed = match args.get(1).map(String::as_str) {
+                Some("0.5") => crate::editor_video::PlaybackSpeed::Half,
+                Some("1.5") => crate::editor_video::PlaybackSpeed::OneAndHalf,
+                Some("2.0") => crate::editor_video::PlaybackSpeed::Double,
+                _ => {
+                    return Err(tr(
+                        "--export-test-speed membutuhkan kecepatan 0.5, 1.5, atau 2.0 lalu <out.mp4>",
+                        "--export-test-speed requires speed 0.5, 1.5, or 2.0 then <out.mp4>",
+                    )
+                    .to_string());
+                }
+            };
+            let output = args.get(2).map(PathBuf::from).ok_or_else(|| {
+                tr(
+                    "--export-test-speed membutuhkan <out.mp4>",
+                    "--export-test-speed requires <out.mp4>",
+                )
+                .to_string()
+            })?;
+            let report =
+                crate::editor_video::windows_export::run_export_test_speed(&output, speed)?;
+            println!(
+                "export-test-speed ok speed={} output={} duration={:.3}s {}x{} audio={} frames={}",
+                speed.label(),
                 report.output.display(),
                 report.duration.as_secs_f64(),
                 report.width,
@@ -1215,7 +1255,10 @@ impl HubApp {
                 system_level.store(system_peak.to_bits(), Ordering::Relaxed);
                 std::thread::sleep(std::time::Duration::from_millis(60));
             }
-            crate::audio::windows::uninit_com();
+            // RC11 B08-N3: tanpa uninit manual; ComGuard RAII di
+            // dalam WasapiCapture berpasangan sendiri saat drop.
+            drop(microphone);
+            drop(system);
         }));
     }
 
@@ -2635,28 +2678,52 @@ impl HubApp {
                 self.start_level_meter();
             }
         });
-        // Secondary actions: Edit Gambar (File) selebar penuh,
-        // lalu Folder Hasil | Pengaturan. RC9 5.4: Sematkan
-        // dihapus dari Hub (pindah ikon Pin di toolbar Editor).
-        if hub_icon_button(
-            ui,
-            dark,
-            HubIcon::Edit,
-            ui_text(&lang, "open_editor"),
-            pick(
-                &lang,
-                "Pilih gambar dari disk, lalu edit",
-                "Pick an image from disk, then edit it",
-            ),
-            eframe::egui::vec2(ui.available_width(), 44.0),
-            0,
-        )
-        .clicked()
-            && let Some(path) = open_image_dialog(&self.config)
-        {
-            let path = path.display().to_string();
-            self.launch(ctx, "--editor", &[&path]);
-        }
+        // Secondary actions: Edit Gambar (File) | Edit Video
+        // (File) sejajar (RC11 1.4), lalu Folder Hasil |
+        // Pengaturan. RC9 5.4: Sematkan dihapus dari Hub (pindah
+        // ikon Pin di toolbar Editor).
+        ui.horizontal(|ui| {
+            let width = (ui.available_width() - 8.0) / 2.0;
+            let size = eframe::egui::vec2(width, 44.0);
+            if hub_icon_button(
+                ui,
+                dark,
+                HubIcon::Edit,
+                ui_text(&lang, "open_editor"),
+                pick(
+                    &lang,
+                    "Pilih gambar dari disk, lalu edit",
+                    "Pick an image from disk, then edit it",
+                ),
+                size,
+                0,
+            )
+            .clicked()
+                && let Some(path) = open_image_dialog(&self.config)
+            {
+                let path = path.display().to_string();
+                self.launch(ctx, "--editor", &[&path]);
+            }
+            if hub_icon_button(
+                ui,
+                dark,
+                HubIcon::Play,
+                pick(&lang, "Edit Video (File)", "Edit Video (File)"),
+                pick(
+                    &lang,
+                    "Pilih video lama dari disk, lalu edit",
+                    "Pick an existing video from disk, then edit it",
+                ),
+                size,
+                0,
+            )
+            .clicked()
+                && let Some(path) = open_video_dialog(&self.config)
+            {
+                let path = path.display().to_string();
+                self.launch(ctx, "--video-editor", &[&path]);
+            }
+        });
         ui.horizontal(|ui| {
             let width = (ui.available_width() - 8.0) / 2.0;
             let size = eframe::egui::vec2(width, 44.0);
@@ -4636,18 +4703,34 @@ fn tray_icon_data(hwnd: HWND) -> NOTIFYICONDATAW {
 
 fn add_tray_icon(hwnd: HWND) -> Result<(), String> {
     let data = tray_icon_data(hwnd);
-    // SAFETY: Win32 UI/shell: handle milik proses ini atau diterima dari OS selama pemanggilan; string UTF-16 null-terminated dan hidup selama pemanggilan sinkron.
-    let ok = unsafe { Shell_NotifyIconW(NIM_ADD, &data) };
-    if ok.as_bool() {
-        Ok(())
-    } else {
-        crate::logging::log("add_tray_icon gagal (Shell_NotifyIconW NIM_ADD)");
-        Err(tr(
-            "Ikon system tray gagal ditambahkan.",
-            "The system tray icon could not be added.",
-        )
-        .to_string())
+    // RC11 B15-N3: NIM_ADD bisa gagal sesaat saat Explorer/taskbar
+    // belum siap (mis. tray start bersamaan login); catat
+    // GetLastError dan coba sekali lagi sesudah 1 detik sebelum
+    // menyerah, bukan langsung error tanpa kode penyebab.
+    for attempt in 1..=2 {
+        // SAFETY: Win32 UI/shell: handle milik proses ini atau diterima dari OS selama pemanggilan; string UTF-16 null-terminated dan hidup selama pemanggilan sinkron.
+        let ok = unsafe { Shell_NotifyIconW(NIM_ADD, &data) };
+        if ok.as_bool() {
+            if attempt > 1 {
+                crate::logging::log("add_tray_icon berhasil pada percobaan kedua (NIM_ADD)");
+            }
+            return Ok(());
+        }
+        // SAFETY: GetLastError dibaca tepat sesudah pemanggilan
+        // Shell_NotifyIconW yang gagal di thread yang sama.
+        let error_code = unsafe { GetLastError() }.0;
+        crate::logging::log(&format!(
+            "add_tray_icon gagal percobaan {attempt} (Shell_NotifyIconW NIM_ADD, GetLastError={error_code})"
+        ));
+        if attempt == 1 {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
     }
+    Err(tr(
+        "Ikon system tray gagal ditambahkan.",
+        "The system tray icon could not be added.",
+    )
+    .to_string())
 }
 
 fn remove_tray_icon(hwnd: HWND) {
@@ -7192,6 +7275,74 @@ const OFN_PATHMUSTEXIST: u32 = 0x0000_0800;
 const OFN_FILEMUSTEXIST: u32 = 0x0000_1000;
 const OFN_EXPLORER: u32 = 0x0008_0000;
 
+/// RC11: jendela pemilik dialog berkas = jendela aktif proses ini.
+/// Akar dialog Save di belakang layar: `hwndOwner` dulu NULL dan
+/// tidak ada `SetForegroundWindow`, jadi Windows bebas menaruh
+/// dialog di belakang jendela lain (harus klik taskbar).
+fn active_owner_hwnd() -> HWND {
+    // SAFETY: panggilan baca Win32; handle hasil milik OS/proses
+    // ini dan hanya dipakai sebagai owner dialog sinkron.
+    unsafe {
+        let active = GetActiveWindow();
+        if !active.is_invalid() {
+            return active;
+        }
+        let foreground = GetForegroundWindow();
+        if !foreground.is_invalid() && window_process_id(foreground) == std::process::id() {
+            return foreground;
+        }
+        let mut found = HWND::default();
+        let _ = EnumWindows(
+            Some(enum_owner_proc),
+            LPARAM(&mut found as *mut HWND as isize),
+        );
+        found
+    }
+}
+
+fn window_process_id(hwnd: HWND) -> u32 {
+    let mut pid = 0_u32;
+    // SAFETY: pointer pid lokal valid selama pemanggilan.
+    unsafe {
+        let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
+    pid
+}
+
+// SAFETY: callback EnumWindows; lparam menunjuk HWND lokal di
+// active_owner_hwnd yang hidup selama EnumWindows sinkron.
+unsafe extern "system" fn enum_owner_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    // SAFETY: lihat komentar fungsi; handle dari OS.
+    unsafe {
+        let slot = lparam.0 as *mut HWND;
+        if slot.is_null() {
+            return BOOL(0);
+        }
+        if IsWindowVisible(hwnd).as_bool()
+            && GetWindow(hwnd, GW_OWNER).is_ok_and(|owner| owner.is_invalid())
+            && window_process_id(hwnd) == std::process::id()
+        {
+            *slot = hwnd;
+            return BOOL(0);
+        }
+        BOOL(1)
+    }
+}
+
+/// Bawa pemilik ke depan sebelum dialog modal dibuka, lalu
+/// kembalikan handle-nya untuk `hwndOwner`.
+fn foreground_owner() -> HWND {
+    let owner = active_owner_hwnd();
+    if !owner.is_invalid() {
+        // SAFETY: owner jendela proses ini dari active_owner_hwnd.
+        unsafe {
+            let _ = BringWindowToTop(owner);
+            let _ = SetForegroundWindow(owner);
+        }
+    }
+    owner
+}
+
 fn file_dialog(
     save: bool,
     title: &str,
@@ -7239,7 +7390,9 @@ fn file_dialog_filters(
     let extension_wide = wide_null(default_extension);
     let mut ofn = OpenFileNameW {
         l_struct_size: std::mem::size_of::<OpenFileNameW>() as u32,
-        hwnd_owner: HWND::default(),
+        // RC11: owner aktif + foreground (bukan NULL) agar dialog
+        // Save/Open tidak pernah muncul di belakang layar.
+        hwnd_owner: foreground_owner(),
         h_instance: HINSTANCE::default(),
         lpstr_filter: PCWSTR(filter.as_ptr()),
         lpstr_custom_filter: PWSTR::null(),
@@ -7377,6 +7530,25 @@ pub fn open_image_dialog(config: &Config) -> Option<PathBuf> {
     )
 }
 
+/// RC11 1.4: pemilih berkas video lama untuk Hub "Edit Video
+/// (File)". Format = yang dapat dibuka Source Reader Media
+/// Foundation (MP4/MOV/M4V/WMV/AVI).
+pub fn open_video_dialog(config: &Config) -> Option<PathBuf> {
+    let initial = last_save_dir_or(&config.resolved_output_directory());
+    file_dialog(
+        false,
+        tr("Buka Video", "Open Video"),
+        &initial,
+        "",
+        tr(
+            "Video (*.mp4;*.mov;*.m4v;*.wmv;*.avi)",
+            "Video (*.mp4;*.mov;*.m4v;*.wmv;*.avi)",
+        ),
+        "*.mp4;*.mov;*.m4v;*.wmv;*.avi",
+        "mp4",
+    )
+}
+
 /// Native folder picker for Settings "Pilih Folder...".
 /// BROWSEINFOW/SHBrowseForFolderW need the Win32_UI_Shell_Common crate
 /// feature (not enabled in Cargo.toml), so they are declared directly
@@ -7415,7 +7587,7 @@ pub fn pick_folder_dialog(initial_dir: &Path) -> Option<PathBuf> {
             "Choose the Luke Capture output folder",
         ));
         let browse = BrowseInfoW {
-            hwnd_owner: HWND::default(),
+            hwnd_owner: foreground_owner(),
             pidl_root: std::ptr::null_mut(),
             psz_display_name: PWSTR(display_name.as_mut_ptr()),
             lpsz_title: PCWSTR(title.as_ptr()),
@@ -7601,6 +7773,8 @@ fn action_dialog_inner(
         ) else {
             return None;
         };
+        // RC11 audit dialog: TOPMOST + foreground eksplisit.
+        let _ = SetForegroundWindow(hwnd);
         let font = segoe_font(14, 400, scale, false);
         let heading_font = segoe_font(16, 600, scale, false);
         let mut cursor_y = padding;

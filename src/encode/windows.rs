@@ -31,13 +31,14 @@
 use super::{
     EncodeTestRequest, EncodeTestScenario, EncoderDimensions, EncoderMode, HNS_PER_SECOND,
     Mp4FinalizeReport, Mp4Validation, Mp4ValidationError, Mp4WriterDropAction, VideoAssignment,
-    VideoTimeline, format_hresult, mp4_writer_drop_action, normalize_aac_bitrate_bps,
-    normalize_encoder_dimensions, normalize_record_fps, normalize_video_bitrate_bps,
-    video_timestamp_for_slot,
+    VideoTimeline, format_hresult, format_stage_hresult_error, mp4_writer_drop_action,
+    normalize_aac_bitrate_bps, normalize_encoder_dimensions, normalize_record_fps,
+    normalize_video_bitrate_bps, video_timestamp_for_slot,
 };
 use crate::audio::{
     audio_sample_duration_hns, canonical_audio_timestamp_hns, silence_frames_before,
 };
+use crate::config::{tr, tr_format};
 use std::cell::RefCell;
 use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
@@ -50,7 +51,7 @@ use windows::Win32::System::Com::{
     COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
 };
 use windows::Win32::System::Variant::{VT_I8, VT_UI8};
-use windows::core::{PCWSTR, PWSTR};
+use windows::core::{Interface, PCWSTR, PWSTR};
 
 /// Batas audio PCM yang ditahan sebelum sample video pertama diterima mode
 /// hardware (~5,4 detik 48 kHz stereo s16). Melewati batas ini writer
@@ -62,10 +63,10 @@ const SILENCE_CHUNK_FRAMES: usize = 4_800;
 const AUDIO_LAG_FILL_THRESHOLD_HNS: i64 = HNS_PER_SECOND;
 
 fn mf_error(stage: &str, error: windows::core::Error) -> String {
-    format!(
-        "{stage}: {error} (HRESULT {})",
-        format_hresult(error.code().0)
-    )
+    // S140: Display windows::core::Error sudah memuat "(0x...)";
+    // format_stage_hresult_error membuang token lama dan
+    // mencetak HRESULT tepat sekali.
+    format_stage_hresult_error(stage, &error.to_string(), error.code().0)
 }
 
 fn validation_error(stage: &'static str, error: windows::core::Error) -> Mp4ValidationError {
@@ -81,23 +82,23 @@ struct ComGuard {
 
 impl ComGuard {
     pub(crate) fn acquire() -> Result<Self, String> {
-        // SAFETY: COM/Media Foundation di thread ini; interface dimiliki lokal dan dilepas (Drop/Release) pada jalur yang sama, pointer buffer valid selama pemanggilan sinkron.
-        unsafe {
-            let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
-            if hr.is_ok() {
-                Ok(Self {
-                    needs_uninitialize: true,
-                })
-            } else if hr == RPC_E_CHANGED_MODE {
-                Ok(Self {
-                    needs_uninitialize: false,
-                })
-            } else {
-                Err(format!(
-                    "CoInitializeEx gagal (HRESULT {})",
-                    format_hresult(hr.0)
-                ))
-            }
+        // SAFETY: inisialisasi COM thread ini; pasangan
+        // CoUninitialize di Drop guard yang sama.
+        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        if hr.is_ok() {
+            Ok(Self {
+                needs_uninitialize: true,
+            })
+        } else if hr == RPC_E_CHANGED_MODE {
+            Ok(Self {
+                needs_uninitialize: false,
+            })
+        } else {
+            Err(tr_format(
+                "CoInitializeEx gagal (HRESULT {})",
+                "CoInitializeEx failed (HRESULT {})",
+                &[&format_hresult(hr.0)],
+            ))
         }
     }
 }
@@ -126,7 +127,7 @@ impl MfGuard {
             // SAFETY: COM/Media Foundation di thread ini; interface dimiliki lokal dan dilepas (Drop/Release) pada jalur yang sama, pointer buffer valid selama pemanggilan sinkron.
             unsafe {
                 MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET)
-                    .map_err(|error| mf_error("MFStartup gagal", error))?;
+                    .map_err(|error| mf_error(tr("MFStartup gagal", "MFStartup failed"), error))?;
             }
         }
         *count += 1;
@@ -321,10 +322,21 @@ impl Mp4Writer {
                 mode = EncoderMode::Software;
                 let _ = std::fs::remove_file(path);
                 create_inner(path, config, mode).map_err(|software_error| {
-                    format!("{software_error} (hardware sebelumnya: {error})")
+                    // S140: satu HRESULT per pesan; detail hardware
+                    // disebut tanpa token 0x kedua.
+                    format!(
+                        "{software_error} (hardware sebelumnya: {})",
+                        super::strip_hresult_tokens(&error)
+                    )
                 })?
             }
-            Err(error) => return Err(error),
+            Err(error) => {
+                // Software juga gagal (atau mode HardwareOnly): berkas
+                // parsial yang sudah dibuka create_inner tidak boleh
+                // tertinggal di folder hasil pengguna.
+                let _ = std::fs::remove_file(path);
+                return Err(error);
+            }
         };
         Ok(Self {
             path: path.to_path_buf(),
@@ -413,12 +425,15 @@ impl Mp4Writer {
     ) -> Result<(), String> {
         let expected = self.config.dimensions.nv12_len();
         if nv12.len() != expected {
-            return Err(format!(
+            return Err(tr_format(
                 "Frame NV12 tidak valid: {} byte, perlu {} ({}x{})",
-                nv12.len(),
-                expected,
-                self.width(),
-                self.height()
+                "Invalid NV12 frame: {} bytes, expected {} ({}x{})",
+                &[
+                    &nv12.len().to_string(),
+                    &expected.to_string(),
+                    &self.width().to_string(),
+                    &self.height().to_string(),
+                ],
             ));
         }
         let mut state = self.state.borrow_mut();
@@ -454,7 +469,10 @@ impl Mp4Writer {
                 // putar ulang audio tertahan, lalu coba frame ini sekali lagi.
                 self.recreate_software(&mut state)
                     .map_err(|recreate_error| {
-                        format!("{recreate_error} (hardware sebelumnya: {error})")
+                        format!(
+                            "{recreate_error} (hardware sebelumnya: {})",
+                            super::strip_hresult_tokens(&error)
+                        )
                     })?;
                 self.write_video_sample(&mut state, nv12, assignment)?;
             }
@@ -471,9 +489,10 @@ impl Mp4Writer {
                         "mp4-writer: encoder hardware gagal sesudah {} frame ({error}); berhenti aman, file parsial difinalisasi",
                         state.video_frames_written
                     ));
-                    return Err(format!(
-                        "Encoder hardware gagal di tengah rekaman sesudah {} frame; rekaman dihentikan aman dan file parsial dipertahankan. Detail: {error}",
-                        state.video_frames_written
+                    return Err(tr_format(
+                        "Encoder hardware gagal di tengah rekaman sesudah {} frame; rekaman dihentikan aman dan file parsial dipertahankan. Detail: {}",
+                        "Hardware encoder failed mid-recording after {} frames; recording stopped safely and the partial file was kept. Detail: {}",
+                        &[&state.video_frames_written.to_string(), &error.to_string()],
                     ));
                 }
                 return Err(error);
@@ -522,7 +541,13 @@ impl Mp4Writer {
             assignment.timestamp_hns,
             assignment.duration_hns,
         )
-        .map_err(|error| format!("WriteSample video gagal: {error}"))
+        .map_err(|error| {
+            tr_format(
+                "WriteSample video gagal: {}",
+                "Video WriteSample failed: {}",
+                &[&error],
+            )
+        })
     }
 
     /// Menulis PCM16 48 kHz stereo. Tanpa stream audio: no-op bersih.
@@ -533,9 +558,10 @@ impl Mp4Writer {
             return Ok(());
         }
         if !pcm.len().is_multiple_of(4) {
-            return Err(format!(
+            return Err(tr_format(
                 "PCM16 stereo tidak valid: {} byte bukan kelipatan 4",
-                pcm.len()
+                "Invalid stereo PCM16: {} bytes is not a multiple of 4",
+                &[&pcm.len().to_string()],
             ));
         }
         let mut state = self.state.borrow_mut();
@@ -603,7 +629,13 @@ impl Mp4Writer {
             canonical_audio_timestamp_hns(start_frame),
             audio_sample_duration_hns(start_frame, frames),
         )
-        .map_err(|error| format!("WriteSample audio gagal: {error}"))?;
+        .map_err(|error| {
+            tr_format(
+                "WriteSample audio gagal: {}",
+                "Audio WriteSample failed: {}",
+                &[&error],
+            )
+        })?;
         state.audio_frames_written += frames as u64;
         Ok(())
     }
@@ -631,7 +663,13 @@ impl Mp4Writer {
                 canonical_audio_timestamp_hns(start_frame),
                 audio_sample_duration_hns(start_frame, chunk),
             )
-            .map_err(|error| format!("WriteSample silence gagal: {error}"))?;
+            .map_err(|error| {
+                tr_format(
+                    "WriteSample silence gagal: {}",
+                    "Silence WriteSample failed: {}",
+                    &[&error],
+                )
+            })?;
             state.audio_frames_written += chunk as u64;
             state.silence_frames_written += chunk as u64;
             frames -= chunk;
@@ -683,13 +721,19 @@ impl Mp4Writer {
         if state.video_frames_written == 0 {
             return Err(Mp4ValidationError::new(
                 "finalisasi MP4",
-                "tidak ada frame video yang berhasil ditulis",
+                tr(
+                    "tidak ada frame video yang berhasil ditulis",
+                    "no video frame was written successfully",
+                ),
             ));
         }
         if !state.first_video_written {
             return Err(Mp4ValidationError::new(
                 "finalisasi MP4",
-                "sample video pertama tidak pernah diterima encoder",
+                tr(
+                    "sample video pertama tidak pernah diterima encoder",
+                    "first video sample was never accepted by the encoder",
+                ),
             ));
         }
         // Semua audio tertahan harus masuk sebelum silence penutup dihitung.
@@ -754,10 +798,9 @@ impl Mp4Writer {
         };
         // SAFETY: pemanggilan Win32/COM dengan handle milik proses ini; argumen pointer/string valid selama pemanggilan sinkron dan handle dibebaskan berpasangan pada jalur yang sama.
         unsafe {
-            inner
-                .writer
-                .Finalize()
-                .map_err(|error| validation_error("Finalize MP4 gagal", error))?;
+            inner.writer.Finalize().map_err(|error| {
+                validation_error(tr("Finalize MP4 gagal", "MP4 finalize failed"), error)
+            })?;
         }
         drop(inner);
         drop(state);
@@ -795,10 +838,15 @@ impl Mp4Writer {
         };
         // SAFETY: pemanggilan Win32/COM dengan handle milik proses ini; argumen pointer/string valid selama pemanggilan sinkron dan handle dibebaskan berpasangan pada jalur yang sama.
         let finalize_result = unsafe {
-            inner
-                .writer
-                .Finalize()
-                .map_err(|error| mf_error("Finalize darurat MP4 gagal", error))
+            inner.writer.Finalize().map_err(|error| {
+                mf_error(
+                    tr(
+                        "Finalize darurat MP4 gagal",
+                        "Emergency MP4 finalize failed",
+                    ),
+                    error,
+                )
+            })
         };
         drop(inner); // Release COM + file lock sebelum pemanggil menyentuh file.
         match (finalize_result, first_error) {
@@ -861,9 +909,19 @@ fn create_inner(
     // SAFETY: COM/Media Foundation di thread ini; interface dimiliki lokal dan dilepas (Drop/Release) pada jalur yang sama, pointer buffer valid selama pemanggilan sinkron.
     unsafe {
         let mut attributes = None;
-        MFCreateAttributes(&mut attributes, 4)
-            .map_err(|error| mf_error("Atribut sink writer gagal", error))?;
-        let attributes = attributes.ok_or_else(|| "Atribut sink writer kosong".to_string())?;
+        MFCreateAttributes(&mut attributes, 4).map_err(|error| {
+            mf_error(
+                tr("Atribut sink writer gagal", "Sink writer attributes failed"),
+                error,
+            )
+        })?;
+        let attributes = attributes.ok_or_else(|| {
+            tr(
+                "Atribut sink writer kosong",
+                "Sink writer attributes were empty",
+            )
+            .to_string()
+        })?;
         // Hardware hanya bila probe menemukan encoder hardware terdaftar;
         // selain itu software eksplisit agar tidak ada tebakan driver lama.
         attributes
@@ -886,36 +944,75 @@ fn create_inner(
         let wide: Vec<u16> = path.to_string_lossy().encode_utf16().chain([0]).collect();
         let writer =
             MFCreateSinkWriterFromURL(PCWSTR(wide.as_ptr()), None::<&IMFByteStream>, &attributes)
-                .map_err(|error| mf_error("MP4 writer gagal dibuat", error))?;
+                .map_err(|error| {
+                mf_error(
+                    tr("MP4 writer gagal dibuat", "MP4 writer could not be created"),
+                    error,
+                )
+            })?;
 
         let video_output = media_type_video(config, true)?;
-        let video_stream = writer
-            .AddStream(&video_output)
-            .map_err(|error| mf_error("Stream video gagal ditambah", error))?;
+        let video_stream = writer.AddStream(&video_output).map_err(|error| {
+            mf_error(
+                tr(
+                    "Stream video gagal ditambah",
+                    "Video stream could not be added",
+                ),
+                error,
+            )
+        })?;
         let video_input = media_type_video(config, false)?;
-        // RC9 anti-burik: PeakConstrainedVBR (bitrate rata-rata
-        // dari MF_MT_AVG_BITRATE, puncak 1,5x untuk adegan teks
-        // berubah) + GOP 2 detik (keyframe 1-2 dtk, seek editor
-        // cepat). Best-effort: encoder yang menolak parameter
-        // ini dicoba ulang tanpa parameter, bukan gagal total.
-        let encoding_params = encoder_parameters(config);
+        // RC11 anti-burik (uji fisik ~1,5 Mbps): PeakConstrainedVBR
+        // dengan MeanBitRate eksplisit + MaxBitRate puncak 1,5x +
+        // GOP 2 detik. Akar kegagalan lama yang terbukti dari kode:
+        // (1) HRESULT semua SetUINT32 rate-control dibuang
+        // (`let _ =`), (2) AVEncCommonMeanBitRate tidak pernah
+        // diset — hanya MF_MT_AVG_BITRATE di tipe output, yang
+        // dapat diabaikan encoder VBR/Quick Sync begitu mode
+        // PeakConstrainedVBR aktif tanpa mean, (3) penolakan
+        // SetInputMediaType dicoba ulang TANPA parameter sama
+        // sekali (rate control default encoder), dan (4) tidak ada
+        // baca-balik nilai aktual, jadi semuanya tak terlihat di
+        // log. Sekarang: tiap SetUINT32 diperiksa + dicatat,
+        // penolakan dicoba ulang dengan parameter inti saja
+        // sebelum tanpa parameter, dan nilai aktual dibaca balik
+        // sesudah BeginWriting (log_encoder_readback).
+        let mut params_applied = "penuh";
+        let encoding_params = encoder_parameters(config, true);
         let set_input =
             writer.SetInputMediaType(video_stream, &video_input, encoding_params.as_ref());
         if let Err(error) = set_input {
             crate::logging::log(&format!(
-                "mp4-writer: parameter encoder ditolak ({}), mencoba tanpa parameter",
+                "mp4-writer: parameter encoder penuh ditolak ({}), mencoba parameter inti rate-control",
                 mf_error("SetInputMediaType", error)
             ));
-            writer
-                .SetInputMediaType(video_stream, &video_input, None)
-                .map_err(|error| mf_error("Input NV12 ditolak encoder H.264", error))?;
+            params_applied = "inti";
+            let core_params = encoder_parameters(config, false);
+            if let Err(core_error) =
+                writer.SetInputMediaType(video_stream, &video_input, core_params.as_ref())
+            {
+                crate::logging::log(&format!(
+                    "mp4-writer: parameter inti ditolak ({}), mencoba tanpa parameter (rate control default encoder)",
+                    mf_error("SetInputMediaType", core_error)
+                ));
+                params_applied = "tanpa-parameter";
+                writer
+                    .SetInputMediaType(video_stream, &video_input, None)
+                    .map_err(|error| mf_error("Input NV12 ditolak encoder H.264", error))?;
+            }
         }
 
         let audio_stream = if let Some(bitrate) = config.audio_bitrate_bps {
             let audio_output = media_type_audio(bitrate, true)?;
-            let stream = writer
-                .AddStream(&audio_output)
-                .map_err(|error| mf_error("Stream audio gagal ditambah", error))?;
+            let stream = writer.AddStream(&audio_output).map_err(|error| {
+                mf_error(
+                    tr(
+                        "Stream audio gagal ditambah",
+                        "Audio stream could not be added",
+                    ),
+                    error,
+                )
+            })?;
             let audio_input = media_type_audio(bitrate, false)?;
             writer
                 .SetInputMediaType(stream, &audio_input, None)
@@ -924,9 +1021,16 @@ fn create_inner(
         } else {
             None
         };
-        writer
-            .BeginWriting()
-            .map_err(|error| mf_error("Penulisan MP4 gagal mulai", error))?;
+        writer.BeginWriting().map_err(|error| {
+            mf_error(
+                tr("Penulisan MP4 gagal mulai", "MP4 writing could not start"),
+                error,
+            )
+        })?;
+        // RC11: baca balik nilai aktual encoder sesudah
+        // BeginWriting dan catat — bukti rate control benar-benar
+        // aktif, bukan sekadar diminta.
+        log_encoder_readback(&writer, video_stream, config, params_applied);
         Ok(WriterInner {
             writer,
             video_stream,
@@ -935,45 +1039,158 @@ fn create_inner(
     }
 }
 
-/// Parameter encoder H.264 RC9 sebagai IMFAttributes untuk
-/// SetInputMediaType: PeakConstrainedVBR, bitrate puncak 1,5x
-/// rata-rata, GOP = 2 detik frame (keyframe interval).
-fn encoder_parameters(config: WriterConfig) -> Option<IMFAttributes> {
+/// Parameter encoder H.264 sebagai IMFAttributes untuk
+/// SetInputMediaType. `full=true`: RateControlMode
+/// PeakConstrainedVBR + MeanBitRate (target rata-rata) +
+/// MaxBitRate (puncak 1,5x) + GOP 2 detik. `full=false`:
+/// parameter inti rate-control saja (tanpa GOP), untuk encoder
+/// yang menolak set penuh. HRESULT TIAP SetUINT32 diperiksa dan
+/// kegagalannya dicatat dengan nama parameter (RC11: dulu
+/// dibuang diam-diam, akar bitrate ~1,5 Mbps tak terlihat).
+fn encoder_parameters(config: WriterConfig, full: bool) -> Option<IMFAttributes> {
+    let mean_bitrate = config.video_bitrate_bps;
+    let max_bitrate = mean_bitrate.saturating_mul(3) / 2;
     // SAFETY: atribut COM dibuat lokal dan dikembalikan.
-    unsafe {
+    let attributes = unsafe {
         let mut attributes = None;
-        MFCreateAttributes(&mut attributes, 3).ok()?;
-        let attributes = attributes?;
-        let _ = attributes.SetUINT32(
-            &CODECAPI_AVEncCommonRateControlMode,
-            eAVEncCommonRateControlMode_PeakConstrainedVBR.0 as u32,
-        );
-        let max_bitrate = config.video_bitrate_bps.saturating_mul(3) / 2;
+        match MFCreateAttributes(&mut attributes, 4) {
+            Ok(()) => attributes?,
+            Err(error) => {
+                crate::logging::log(&format!(
+                    "mp4-writer: MFCreateAttributes parameter encoder gagal ({})",
+                    mf_error("MFCreateAttributes", error)
+                ));
+                return None;
+            }
+        }
+    };
+    let set_checked = |name: &str, key: &windows::core::GUID, value: u32| {
+        // SAFETY: atribut COM lokal; SetUINT32 sinkron.
+        let result = unsafe { attributes.SetUINT32(key, value) };
+        match result {
+            Ok(()) => crate::logging::log(&format!(
+                "mp4-writer: parameter {name}={value} diterima atribut"
+            )),
+            Err(error) => crate::logging::log(&format!(
+                "mp4-writer: parameter {name}={value} DITOLAK ({})",
+                mf_error("SetUINT32", error)
+            )),
+        }
+    };
+    set_checked(
+        "AVEncCommonRateControlMode=PeakConstrainedVBR",
+        &CODECAPI_AVEncCommonRateControlMode,
+        eAVEncCommonRateControlMode_PeakConstrainedVBR.0 as u32,
+    );
+    set_checked(
+        "AVEncCommonMeanBitRate",
+        &CODECAPI_AVEncCommonMeanBitRate,
+        mean_bitrate,
+    );
+    set_checked(
+        "AVEncCommonMaxBitRate",
+        &CODECAPI_AVEncCommonMaxBitRate,
+        max_bitrate,
+    );
+    if full {
+        set_checked("AVEncMPVGOPSize", &CODECAPI_AVEncMPVGOPSize, config.fps * 2);
+    }
+    Some(attributes)
+}
+
+/// Baca balik nilai AKTUAL encoder sesudah BeginWriting (RC11):
+/// AVEncCommonMaxBitRate/MeanBitRate/RateControlMode lewat
+/// ICodecAPI transform encoder + MF_MT_AVG_BITRATE tipe output
+/// ternegosiasi. Semua best-effort: kegagalan baca dicatat apa
+/// adanya, tidak menggagalkan rekaman yang sudah mulai.
+fn log_encoder_readback(
+    writer: &IMFSinkWriter,
+    video_stream: u32,
+    config: WriterConfig,
+    params_applied: &str,
+) {
+    let mut avg_bitrate: Option<u32> = None;
+    let mut mean_bitrate: Option<u32> = None;
+    let mut max_bitrate: Option<u32> = None;
+    let mut rate_control: Option<u32> = None;
+    // S148: unsafe per pemanggilan COM, bukan satu blok raksasa.
+    // SAFETY: antarmuka COM dimiliki writer lokal; pemanggilan
+    // sinkron di thread encoder ini.
+    let transform = writer.cast::<IMFSinkWriterEx>().ok().and_then(|writer_ex| {
+        let mut transform: Option<IMFTransform> = None;
+        // SAFETY: writer_ex valid selama pemanggilan.
+        unsafe {
+            writer_ex
+                .GetTransformForStream(video_stream, 0, None, &mut transform)
+                .ok()?;
+        }
+        transform
+    });
+    if let Some(transform) = transform {
+        // SAFETY: transform encoder valid selama pemanggilan.
+        if let Ok(output_type) = unsafe { transform.GetOutputCurrentType(0) } {
+            // SAFETY: media type valid selama pemanggilan.
+            avg_bitrate = unsafe { output_type.GetUINT32(&MF_MT_AVG_BITRATE) }.ok();
+        }
+        if let Ok(codec_api) = transform.cast::<ICodecAPI>() {
+            let read_u32 = |key: &windows::core::GUID| -> Option<u32> {
+                // SAFETY: ICodecAPI valid selama pemanggilan.
+                let value = unsafe { codec_api.GetValue(key) }.ok()?;
+                // VT_UI4=19, VT_I4=3: skalar tanpa alokasi,
+                // tidak perlu VariantClear.
+                // SAFETY: union dibaca sesuai vt yang diperiksa.
+                unsafe {
+                    let variant = &value.Anonymous.Anonymous;
+                    match variant.vt.0 {
+                        19 => Some(variant.Anonymous.ulVal),
+                        3 => Some(variant.Anonymous.lVal as u32),
+                        _ => None,
+                    }
+                }
+            };
+            mean_bitrate = read_u32(&CODECAPI_AVEncCommonMeanBitRate);
+            max_bitrate = read_u32(&CODECAPI_AVEncCommonMaxBitRate);
+            rate_control = read_u32(&CODECAPI_AVEncCommonRateControlMode);
+        }
+    }
+    crate::logging::log(&format!(
+        "mp4-writer readback params={params_applied} target_mean={} target_max={} aktual: MF_MT_AVG_BITRATE={avg_bitrate:?} AVEncCommonMeanBitRate={mean_bitrate:?} AVEncCommonMaxBitRate={max_bitrate:?} AVEncCommonRateControlMode={rate_control:?} (1=PeakConstrainedVBR)",
+        config.video_bitrate_bps,
+        config.video_bitrate_bps.saturating_mul(3) / 2,
+    ));
+    // Peringatan terang bila encoder jelas tidak menahan target:
+    // mean aktual di bawah separuh target = jalur burik lama.
+    if let Some(actual_mean) = mean_bitrate.or(avg_bitrate)
+        && actual_mean < config.video_bitrate_bps / 2
+    {
         crate::logging::log(&format!(
-            "mp4-writer: AVEncCommonMaxBitRate={max_bitrate} (rata-rata {})",
+            "mp4-writer PERINGATAN: bitrate aktual {actual_mean} jauh di bawah target {} — encoder tidak menahan rate control",
             config.video_bitrate_bps
         ));
-        let _ = attributes.SetUINT32(&CODECAPI_AVEncCommonMaxBitRate, max_bitrate);
-        let _ = attributes.SetUINT32(&CODECAPI_AVEncMPVGOPSize, config.fps * 2);
-        Some(attributes)
     }
 }
 
 fn set_u32(media: &IMFMediaType, key: &windows::core::GUID, value: u32) -> Result<(), String> {
     // SAFETY: COM/Media Foundation di thread ini; interface dimiliki lokal dan dilepas (Drop/Release) pada jalur yang sama, pointer buffer valid selama pemanggilan sinkron.
     unsafe {
-        media
-            .SetUINT32(key, value)
-            .map_err(|error| mf_error("Atribut media type gagal", error))
+        media.SetUINT32(key, value).map_err(|error| {
+            mf_error(
+                tr("Atribut media type gagal", "Media type attribute failed"),
+                error,
+            )
+        })
     }
 }
 
 fn set_u64(media: &IMFMediaType, key: &windows::core::GUID, value: u64) -> Result<(), String> {
     // SAFETY: COM/Media Foundation di thread ini; interface dimiliki lokal dan dilepas (Drop/Release) pada jalur yang sama, pointer buffer valid selama pemanggilan sinkron.
     unsafe {
-        media
-            .SetUINT64(key, value)
-            .map_err(|error| mf_error("Atribut media type gagal", error))
+        media.SetUINT64(key, value).map_err(|error| {
+            mf_error(
+                tr("Atribut media type gagal", "Media type attribute failed"),
+                error,
+            )
+        })
     }
 }
 
@@ -984,117 +1201,134 @@ fn set_guid(
 ) -> Result<(), String> {
     // SAFETY: COM/Media Foundation di thread ini; interface dimiliki lokal dan dilepas (Drop/Release) pada jalur yang sama, pointer buffer valid selama pemanggilan sinkron.
     unsafe {
-        media
-            .SetGUID(key, value)
-            .map_err(|error| mf_error("Atribut media type gagal", error))
+        media.SetGUID(key, value).map_err(|error| {
+            mf_error(
+                tr("Atribut media type gagal", "Media type attribute failed"),
+                error,
+            )
+        })
     }
 }
 
 fn media_type_video(config: WriterConfig, output: bool) -> Result<IMFMediaType, String> {
     // SAFETY: COM/Media Foundation di thread ini; interface dimiliki lokal dan dilepas (Drop/Release) pada jalur yang sama, pointer buffer valid selama pemanggilan sinkron.
-    unsafe {
-        let media = MFCreateMediaType()
-            .map_err(|error| mf_error("Media type video gagal dibuat", error))?;
-        let dims = config.dimensions;
-        set_guid(&media, &MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-        set_guid(
+    // S148: hanya MFCreateMediaType yang unsafe; set_*
+    // adalah pembungkus aman dengan HRESULT terperiksa.
+    let media = unsafe { MFCreateMediaType() }.map_err(|error| {
+        mf_error(
+            tr(
+                "Media type video gagal dibuat",
+                "Video media type could not be created",
+            ),
+            error,
+        )
+    })?;
+    let dims = config.dimensions;
+    set_guid(&media, &MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+    set_guid(
+        &media,
+        &MF_MT_SUBTYPE,
+        if output {
+            &MFVideoFormat_H264
+        } else {
+            &MFVideoFormat_NV12
+        },
+    )?;
+    set_u32(
+        &media,
+        &MF_MT_INTERLACE_MODE,
+        MFVideoInterlace_Progressive.0 as u32,
+    )?;
+    set_u64(
+        &media,
+        &MF_MT_FRAME_SIZE,
+        ((dims.width as u64) << 32) | dims.height as u64,
+    )?;
+    // Frame rate eksak 24/1 atau 30/1, PAR 1:1.
+    set_u64(&media, &MF_MT_FRAME_RATE, ((config.fps as u64) << 32) | 1)?;
+    set_u64(&media, &MF_MT_PIXEL_ASPECT_RATIO, (1u64 << 32) | 1)?;
+    if output {
+        set_u32(&media, &MF_MT_AVG_BITRATE, config.video_bitrate_bps)?;
+        // Main Profile: kompatibel luas, lebih efisien dari Baseline
+        // untuk teks layar. Level sengaja tidak ditetapkan; encoder
+        // memilih level yang sah untuk dimensi/bitrate ini.
+        set_u32(
             &media,
-            &MF_MT_SUBTYPE,
-            if output {
-                &MFVideoFormat_H264
-            } else {
-                &MFVideoFormat_NV12
-            },
+            &MF_MT_MPEG2_PROFILE,
+            eAVEncH264VProfile_Main.0 as u32,
+        )?;
+        // Sample H.264 tidak independen (P/B-frame).
+        set_u32(&media, &MF_MT_ALL_SAMPLES_INDEPENDENT, 0)?;
+    } else {
+        // Stride NV12 rapat positif: baris pertama adalah baris atas,
+        // bidang UV tepat sesudah bidang Y tanpa padding.
+        set_u32(&media, &MF_MT_DEFAULT_STRIDE, dims.stride)?;
+        set_u32(&media, &MF_MT_ALL_SAMPLES_INDEPENDENT, 1)?;
+        // Metadata warna cocok dengan konversi BT.709 limited-range.
+        set_u32(
+            &media,
+            &MF_MT_YUV_MATRIX,
+            MFVideoTransferMatrix_BT709.0 as u32,
         )?;
         set_u32(
             &media,
-            &MF_MT_INTERLACE_MODE,
-            MFVideoInterlace_Progressive.0 as u32,
+            &MF_MT_VIDEO_PRIMARIES,
+            MFVideoPrimaries_BT709.0 as u32,
         )?;
-        set_u64(
+        set_u32(
             &media,
-            &MF_MT_FRAME_SIZE,
-            ((dims.width as u64) << 32) | dims.height as u64,
+            &MF_MT_TRANSFER_FUNCTION,
+            MFVideoTransFunc_709.0 as u32,
         )?;
-        // Frame rate eksak 24/1 atau 30/1, PAR 1:1.
-        set_u64(&media, &MF_MT_FRAME_RATE, ((config.fps as u64) << 32) | 1)?;
-        set_u64(&media, &MF_MT_PIXEL_ASPECT_RATIO, (1u64 << 32) | 1)?;
-        if output {
-            set_u32(&media, &MF_MT_AVG_BITRATE, config.video_bitrate_bps)?;
-            // Main Profile: kompatibel luas, lebih efisien dari Baseline
-            // untuk teks layar. Level sengaja tidak ditetapkan; encoder
-            // memilih level yang sah untuk dimensi/bitrate ini.
-            set_u32(
-                &media,
-                &MF_MT_MPEG2_PROFILE,
-                eAVEncH264VProfile_Main.0 as u32,
-            )?;
-            // Sample H.264 tidak independen (P/B-frame).
-            set_u32(&media, &MF_MT_ALL_SAMPLES_INDEPENDENT, 0)?;
-        } else {
-            // Stride NV12 rapat positif: baris pertama adalah baris atas,
-            // bidang UV tepat sesudah bidang Y tanpa padding.
-            set_u32(&media, &MF_MT_DEFAULT_STRIDE, dims.stride)?;
-            set_u32(&media, &MF_MT_ALL_SAMPLES_INDEPENDENT, 1)?;
-            // Metadata warna cocok dengan konversi BT.709 limited-range.
-            set_u32(
-                &media,
-                &MF_MT_YUV_MATRIX,
-                MFVideoTransferMatrix_BT709.0 as u32,
-            )?;
-            set_u32(
-                &media,
-                &MF_MT_VIDEO_PRIMARIES,
-                MFVideoPrimaries_BT709.0 as u32,
-            )?;
-            set_u32(
-                &media,
-                &MF_MT_TRANSFER_FUNCTION,
-                MFVideoTransFunc_709.0 as u32,
-            )?;
-            set_u32(
-                &media,
-                &MF_MT_VIDEO_NOMINAL_RANGE,
-                MFNominalRange_16_235.0 as u32,
-            )?;
-        }
-        Ok(media)
+        set_u32(
+            &media,
+            &MF_MT_VIDEO_NOMINAL_RANGE,
+            MFNominalRange_16_235.0 as u32,
+        )?;
     }
+    Ok(media)
 }
 
 fn media_type_audio(bitrate_bps: u32, output: bool) -> Result<IMFMediaType, String> {
     // SAFETY: COM/Media Foundation di thread ini; interface dimiliki lokal dan dilepas (Drop/Release) pada jalur yang sama, pointer buffer valid selama pemanggilan sinkron.
-    unsafe {
-        let media = MFCreateMediaType()
-            .map_err(|error| mf_error("Media type audio gagal dibuat", error))?;
-        set_guid(&media, &MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
-        set_guid(
-            &media,
-            &MF_MT_SUBTYPE,
-            if output {
-                &MFAudioFormat_AAC
-            } else {
-                &MFAudioFormat_PCM
-            },
-        )?;
-        set_u32(&media, &MF_MT_AUDIO_NUM_CHANNELS, 2)?;
-        set_u32(&media, &MF_MT_AUDIO_SAMPLES_PER_SECOND, 48_000)?;
-        set_u32(&media, &MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
-        // Mask stereo standar: front-left | front-right.
-        set_u32(&media, &MF_MT_AUDIO_CHANNEL_MASK, 0x3)?;
-        set_u32(&media, &MF_MT_ALL_SAMPLES_INDEPENDENT, 1)?;
+    // S148: hanya MFCreateMediaType yang unsafe; set_*
+    // adalah pembungkus aman dengan HRESULT terperiksa.
+    let media = unsafe { MFCreateMediaType() }.map_err(|error| {
+        mf_error(
+            tr(
+                "Media type audio gagal dibuat",
+                "Audio media type could not be created",
+            ),
+            error,
+        )
+    })?;
+    set_guid(&media, &MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
+    set_guid(
+        &media,
+        &MF_MT_SUBTYPE,
         if output {
-            // Bitrate sudah disnap ke nilai yang diterima encoder AAC
-            // Microsoft (96/128/160/192 kbit/s) oleh normalisasi.
-            set_u32(&media, &MF_MT_AUDIO_AVG_BYTES_PER_SECOND, bitrate_bps / 8)?;
-            // Payload raw AAC (tanpa header ADTS) untuk kontainer MP4.
-            set_u32(&media, &MF_MT_AAC_PAYLOAD_TYPE, 0)?;
+            &MFAudioFormat_AAC
         } else {
-            set_u32(&media, &MF_MT_AUDIO_BLOCK_ALIGNMENT, 4)?;
-            set_u32(&media, &MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 48_000 * 4)?;
-        }
-        Ok(media)
+            &MFAudioFormat_PCM
+        },
+    )?;
+    set_u32(&media, &MF_MT_AUDIO_NUM_CHANNELS, 2)?;
+    set_u32(&media, &MF_MT_AUDIO_SAMPLES_PER_SECOND, 48_000)?;
+    set_u32(&media, &MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
+    // Mask stereo standar: front-left | front-right.
+    set_u32(&media, &MF_MT_AUDIO_CHANNEL_MASK, 0x3)?;
+    set_u32(&media, &MF_MT_ALL_SAMPLES_INDEPENDENT, 1)?;
+    if output {
+        // Bitrate sudah disnap ke nilai yang diterima encoder AAC
+        // Microsoft (96/128/160/192 kbit/s) oleh normalisasi.
+        set_u32(&media, &MF_MT_AUDIO_AVG_BYTES_PER_SECOND, bitrate_bps / 8)?;
+        // Payload raw AAC (tanpa header ADTS) untuk kontainer MP4.
+        set_u32(&media, &MF_MT_AAC_PAYLOAD_TYPE, 0)?;
+    } else {
+        set_u32(&media, &MF_MT_AUDIO_BLOCK_ALIGNMENT, 4)?;
+        set_u32(&media, &MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 48_000 * 4)?;
     }
+    Ok(media)
 }
 
 /// Satu sample MF dari byte rapat. Semua HRESULT diperiksa, termasuk
@@ -1107,15 +1341,23 @@ fn write_sample(
     duration_hns: i64,
 ) -> Result<(), String> {
     if bytes.is_empty() || duration_hns <= 0 {
-        return Err(format!(
-            "Sample tidak valid: {} byte, durasi {duration_hns}",
-            bytes.len()
+        return Err(tr_format(
+            "Sample tidak valid: {} byte, durasi {}",
+            "Invalid sample: {} bytes, duration {}",
+            &[&bytes.len().to_string(), &duration_hns.to_string()],
         ));
     }
     // SAFETY: COM/Media Foundation di thread ini; interface dimiliki lokal dan dilepas (Drop/Release) pada jalur yang sama, pointer buffer valid selama pemanggilan sinkron.
     unsafe {
-        let buffer = MFCreateMemoryBuffer(bytes.len() as u32)
-            .map_err(|error| mf_error("Buffer sample gagal dibuat", error))?;
+        let buffer = MFCreateMemoryBuffer(bytes.len() as u32).map_err(|error| {
+            mf_error(
+                tr(
+                    "Buffer sample gagal dibuat",
+                    "Sample buffer could not be created",
+                ),
+                error,
+            )
+        })?;
         let mut pointer = std::ptr::null_mut();
         let mut max_length = 0u32;
         let mut current_length = 0u32;
@@ -1125,7 +1367,15 @@ fn write_sample(
                 Some(&mut max_length),
                 Some(&mut current_length),
             )
-            .map_err(|error| mf_error("Buffer sample gagal dikunci", error))?;
+            .map_err(|error| {
+                mf_error(
+                    tr(
+                        "Buffer sample gagal dikunci",
+                        "Sample buffer could not be locked",
+                    ),
+                    error,
+                )
+            })?;
         if pointer.is_null() || (max_length as usize) < bytes.len() {
             let _ = buffer.Unlock();
             return Err("Buffer sample MF terlalu kecil".to_string());
@@ -1133,18 +1383,41 @@ fn write_sample(
         std::ptr::copy_nonoverlapping(bytes.as_ptr(), pointer, bytes.len());
         let length_result = buffer.SetCurrentLength(bytes.len() as u32);
         let unlock_result = buffer.Unlock();
-        length_result.map_err(|error| mf_error("Panjang sample gagal", error))?;
-        unlock_result.map_err(|error| mf_error("Buffer sample gagal dibuka", error))?;
-        let sample = MFCreateSample().map_err(|error| mf_error("Sample MF gagal dibuat", error))?;
-        sample
-            .AddBuffer(&buffer)
-            .map_err(|error| mf_error("Buffer gagal ditambah ke sample", error))?;
-        sample
-            .SetSampleTime(timestamp_hns)
-            .map_err(|error| mf_error("Timestamp sample gagal", error))?;
-        sample
-            .SetSampleDuration(duration_hns)
-            .map_err(|error| mf_error("Durasi sample gagal", error))?;
+        length_result
+            .map_err(|error| mf_error(tr("Panjang sample gagal", "Sample length failed"), error))?;
+        unlock_result.map_err(|error| {
+            mf_error(
+                tr(
+                    "Buffer sample gagal dibuka",
+                    "Sample buffer could not be unlocked",
+                ),
+                error,
+            )
+        })?;
+        let sample = MFCreateSample().map_err(|error| {
+            mf_error(
+                tr("Sample MF gagal dibuat", "MF sample could not be created"),
+                error,
+            )
+        })?;
+        sample.AddBuffer(&buffer).map_err(|error| {
+            mf_error(
+                tr(
+                    "Buffer gagal ditambah ke sample",
+                    "Buffer could not be added to sample",
+                ),
+                error,
+            )
+        })?;
+        sample.SetSampleTime(timestamp_hns).map_err(|error| {
+            mf_error(
+                tr("Timestamp sample gagal", "Sample timestamp failed"),
+                error,
+            )
+        })?;
+        sample.SetSampleDuration(duration_hns).map_err(|error| {
+            mf_error(tr("Durasi sample gagal", "Sample duration failed"), error)
+        })?;
         writer
             .WriteSample(stream, &sample)
             .map_err(|error| mf_error("WriteSample ditolak", error))
@@ -1165,7 +1438,7 @@ pub fn validate_mp4(path: &Path) -> Result<Mp4Validation, Mp4ValidationError> {
     if file_bytes == 0 {
         return Err(Mp4ValidationError::new(
             "validasi MP4",
-            "file MP4 kosong (0 byte)",
+            tr("file MP4 kosong (0 byte)", "MP4 file is empty (0 byte)"),
         ));
     }
     let _com =
@@ -1175,16 +1448,34 @@ pub fn validate_mp4(path: &Path) -> Result<Mp4Validation, Mp4ValidationError> {
     // SAFETY: COM/Media Foundation di thread ini; interface dimiliki lokal dan dilepas (Drop/Release) pada jalur yang sama, pointer buffer valid selama pemanggilan sinkron.
     unsafe {
         let mut attributes = None;
-        MFCreateAttributes(&mut attributes, 2)
-            .map_err(|error| validation_error("atribut source reader gagal", error))?;
+        MFCreateAttributes(&mut attributes, 2).map_err(|error| {
+            validation_error(
+                tr(
+                    "atribut source reader gagal",
+                    "source reader attributes failed",
+                ),
+                error,
+            )
+        })?;
         let attributes = attributes.ok_or_else(|| {
-            Mp4ValidationError::new("validasi MP4", "atribut source reader kosong")
+            Mp4ValidationError::new(
+                "validasi MP4",
+                tr(
+                    "atribut source reader kosong",
+                    "source reader attributes were empty",
+                ),
+            )
         })?;
         let _ = attributes.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1);
         let _ = attributes.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 0);
         let wide: Vec<u16> = path.to_string_lossy().encode_utf16().chain([0]).collect();
-        let reader = MFCreateSourceReaderFromURL(PCWSTR(wide.as_ptr()), &attributes)
-            .map_err(|error| validation_error("MP4 gagal dibuka ulang", error))?;
+        let reader =
+            MFCreateSourceReaderFromURL(PCWSTR(wide.as_ptr()), &attributes).map_err(|error| {
+                validation_error(
+                    tr("MP4 gagal dibuka ulang", "MP4 could not be reopened"),
+                    error,
+                )
+            })?;
 
         // Durasi presentasi.
         let duration_hns: i64;
@@ -1203,13 +1494,20 @@ pub fn validate_mp4(path: &Path) -> Result<Mp4Validation, Mp4ValidationError> {
                 let _ = PropVariantClear(&mut value as *mut PROPVARIANT);
             }
             Err(error) => {
-                return Err(validation_error("durasi MP4 tidak terbaca", error));
+                return Err(validation_error(
+                    tr("durasi MP4 tidak terbaca", "MP4 duration could not be read"),
+                    error,
+                ));
             }
         }
         if duration_hns <= 0 {
             return Err(Mp4ValidationError::new(
                 "validasi MP4",
-                format!("durasi MP4 tidak valid: {duration_hns} (100 ns)"),
+                tr_format(
+                    "durasi MP4 tidak valid: {} (100 ns)",
+                    "invalid MP4 duration: {} (100 ns)",
+                    &[&duration_hns.to_string()],
+                ),
             ));
         }
 
@@ -1221,17 +1519,32 @@ pub fn validate_mp4(path: &Path) -> Result<Mp4Validation, Mp4ValidationError> {
                 Ok(media) => media,
                 Err(error) => {
                     if index == 0 {
-                        return Err(validation_error("stream MP4 tidak terbaca", error));
+                        return Err(validation_error(
+                            tr("stream MP4 tidak terbaca", "MP4 stream could not be read"),
+                            error,
+                        ));
                     }
                     break;
                 }
             };
-            let major = media
-                .GetGUID(&MF_MT_MAJOR_TYPE)
-                .map_err(|error| validation_error("tipe stream MP4 tidak terbaca", error))?;
-            let subtype = media
-                .GetGUID(&MF_MT_SUBTYPE)
-                .map_err(|error| validation_error("subtipe stream MP4 tidak terbaca", error))?;
+            let major = media.GetGUID(&MF_MT_MAJOR_TYPE).map_err(|error| {
+                validation_error(
+                    tr(
+                        "tipe stream MP4 tidak terbaca",
+                        "MP4 stream type could not be read",
+                    ),
+                    error,
+                )
+            })?;
+            let subtype = media.GetGUID(&MF_MT_SUBTYPE).map_err(|error| {
+                validation_error(
+                    tr(
+                        "subtipe stream MP4 tidak terbaca",
+                        "MP4 stream subtype could not be read",
+                    ),
+                    error,
+                )
+            })?;
             if major == MFMediaType_Video {
                 if subtype != MFVideoFormat_H264 {
                     return Err(Mp4ValidationError::new(
@@ -1239,9 +1552,15 @@ pub fn validate_mp4(path: &Path) -> Result<Mp4Validation, Mp4ValidationError> {
                         "stream video bukan H.264",
                     ));
                 }
-                let size = media
-                    .GetUINT64(&MF_MT_FRAME_SIZE)
-                    .map_err(|error| validation_error("ukuran frame MP4 tidak terbaca", error))?;
+                let size = media.GetUINT64(&MF_MT_FRAME_SIZE).map_err(|error| {
+                    validation_error(
+                        tr(
+                            "ukuran frame MP4 tidak terbaca",
+                            "MP4 frame size could not be read",
+                        ),
+                        error,
+                    )
+                })?;
                 let width = (size >> 32) as u32;
                 let height = (size & 0xFFFF_FFFF) as u32;
                 if normalize_encoder_dimensions(width, height)
@@ -1249,7 +1568,11 @@ pub fn validate_mp4(path: &Path) -> Result<Mp4Validation, Mp4ValidationError> {
                 {
                     return Err(Mp4ValidationError::new(
                         "validasi MP4",
-                        format!("dimensi video tidak valid/genap: {width}x{height}"),
+                        tr_format(
+                            "dimensi video tidak valid/genap: {}x{}",
+                            "invalid/even video dimensions: {}x{}",
+                            &[&width.to_string(), &height.to_string()],
+                        ),
                     ));
                 }
                 // Audit rc6: catat profil H.264 + frame rate nyata dari
@@ -1278,7 +1601,7 @@ pub fn validate_mp4(path: &Path) -> Result<Mp4Validation, Mp4ValidationError> {
         let Some((video_index, width, height)) = video else {
             return Err(Mp4ValidationError::new(
                 "validasi MP4",
-                "tidak ada stream video H.264",
+                tr("tidak ada stream video H.264", "no H.264 video stream"),
             ));
         };
 
@@ -1288,9 +1611,21 @@ pub fn validate_mp4(path: &Path) -> Result<Mp4Validation, Mp4ValidationError> {
             .map_err(|error| validation_error("pemilihan stream validasi gagal", error))?;
         reader
             .SetStreamSelection(video_index, true)
-            .map_err(|error| validation_error("stream video validasi gagal dipilih", error))?;
-        let decode_type = MFCreateMediaType()
-            .map_err(|error| validation_error("media type decode gagal", error))?;
+            .map_err(|error| {
+                validation_error(
+                    tr(
+                        "stream video validasi gagal dipilih",
+                        "validation video stream could not be selected",
+                    ),
+                    error,
+                )
+            })?;
+        let decode_type = MFCreateMediaType().map_err(|error| {
+            validation_error(
+                tr("media type decode gagal", "decode media type failed"),
+                error,
+            )
+        })?;
         let _ = decode_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video);
         let _ = decode_type.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12);
         let _ = decode_type.SetUINT64(&MF_MT_FRAME_SIZE, ((width as u64) << 32) | height as u64);
@@ -1315,7 +1650,15 @@ pub fn validate_mp4(path: &Path) -> Result<Mp4Validation, Mp4ValidationError> {
                     Some(&mut timestamp),
                     Some(&mut sample),
                 )
-                .map_err(|error| validation_error("frame pertama gagal dibaca", error))?;
+                .map_err(|error| {
+                    validation_error(
+                        tr(
+                            "frame pertama gagal dibaca",
+                            "first frame could not be read",
+                        ),
+                        error,
+                    )
+                })?;
             if flags & MF_SOURCE_READERF_ERROR.0 as u32 != 0 {
                 return Err(Mp4ValidationError::new(
                     "validasi MP4",
@@ -1324,12 +1667,21 @@ pub fn validate_mp4(path: &Path) -> Result<Mp4Validation, Mp4ValidationError> {
             }
             if let Some(sample) = sample {
                 let bytes = sample.GetTotalLength().map_err(|error| {
-                    validation_error("panjang frame pertama tidak terbaca", error)
+                    validation_error(
+                        tr(
+                            "panjang frame pertama tidak terbaca",
+                            "first frame length could not be read",
+                        ),
+                        error,
+                    )
                 })?;
                 if bytes == 0 {
                     return Err(Mp4ValidationError::new(
                         "validasi MP4",
-                        "frame pertama ter-decode tetapi kosong",
+                        tr(
+                            "frame pertama ter-decode tetapi kosong",
+                            "first frame decoded but was empty",
+                        ),
                     ));
                 }
                 first_frame = Some((timestamp, bytes));
@@ -1343,7 +1695,10 @@ pub fn validate_mp4(path: &Path) -> Result<Mp4Validation, Mp4ValidationError> {
         let Some((first_frame_timestamp_hns, first_frame_bytes)) = first_frame else {
             return Err(Mp4ValidationError::new(
                 "validasi MP4",
-                "frame video pertama tidak ter-decode sebelum akhir stream",
+                tr(
+                    "frame video pertama tidak ter-decode sebelum akhir stream",
+                    "first video frame did not decode before end of stream",
+                ),
             ));
         };
 
@@ -1400,7 +1755,7 @@ fn run_encode_test_inner(
         EncodeTestScenario::VideoOnly => None,
         _ => Some(128_000),
     };
-    let bitrate = super::estimate_bitrate_bps(width, height, FPS, 5_000_000.0);
+    let bitrate = super::estimate_bitrate_bps(width, height, FPS, 5_600_000.0);
     let writer = Mp4Writer::new(path, width, height, FPS, bitrate, audio_bitrate)?;
     let mut nv12 = vec![128u8; (width * height * 3 / 2) as usize];
     let mut pcm = vec![0u8; (48_000 / FPS * 4) as usize];
@@ -1436,17 +1791,20 @@ fn run_encode_test_inner(
     let validation = &report.validation;
     let expected_audio = scenario != EncodeTestScenario::VideoOnly;
     if validation.has_audio != expected_audio {
-        return Err(format!(
+        return Err(tr_format(
             "Encode test {}: has_audio={} tidak sesuai skenario",
-            scenario.name(),
-            validation.has_audio
+            "Encode test {}: has_audio={} does not match the scenario",
+            &[scenario.name(), &validation.has_audio.to_string()],
         ));
     }
     if !(29_000_000..=32_000_000).contains(&validation.duration_hns) {
-        return Err(format!(
-            "Encode test {}: durasi {:.3} detik, perlu sekitar 3 detik",
-            scenario.name(),
-            validation.duration_seconds()
+        return Err(tr_format(
+            "Encode test {}: durasi {} detik, perlu sekitar 3 detik",
+            "Encode test {}: duration {} seconds, expected about 3 seconds",
+            &[
+                scenario.name(),
+                &format!("{:.3}", validation.duration_seconds()),
+            ],
         ));
     }
     Ok(EncodeTestReport { scenario, report })

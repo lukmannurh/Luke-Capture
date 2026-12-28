@@ -7,6 +7,8 @@
 
 pub mod gif;
 #[cfg(windows)]
+pub mod windows_audio_preview;
+#[cfg(windows)]
 pub mod windows_export;
 #[cfg(windows)]
 pub mod windows_reader;

@@ -5,9 +5,28 @@ const RESERVED: &[&str] = &[
     "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
 ];
 
+/// Panjang dalam unit UTF-16 — satuan yang dipakai Windows
+/// (MAX_PATH) untuk batas path, bukan jumlah `char` Unicode.
+/// 100 emoji = 100 char tetapi 200 unit UTF-16 (S144).
+pub fn utf16_len(text: &str) -> usize {
+    text.encode_utf16().count()
+}
+
+/// Karakter bidi override/isolate (S144): dapat menyamarkan
+/// ekstensi berkas asli di Explorer (mis. `foto\u{202E}gpj.exe`
+/// tampil seperti `fotoexe.jpg`), jadi selalu disaring.
+fn is_bidi_control(ch: char) -> bool {
+    matches!(ch, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+}
+
 pub fn sanitize_file_stem(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for ch in input.chars() {
+        if is_bidi_control(ch) {
+            // Dibuang, bukan diganti '_': tidak ada sisa penanda
+            // arah yang dapat membalik tampilan nama berkas.
+            continue;
+        }
         if ch.is_control() || matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
             out.push('_');
         } else {
@@ -34,9 +53,11 @@ pub fn sanitize_file_stem(input: &str) -> String {
 
 pub fn unique_output_path(directory: &Path, stem: &str, extension: &str) -> PathBuf {
     let safe_ext = extension.trim_start_matches('.').to_ascii_lowercase();
-    // R3: stem (mis. dari judul jendela panjang) dipotong agar path
-    // penuh tetap di bawah batas aman MAX_PATH, termasuk sufiks "-2".
-    let fixed = directory.to_string_lossy().chars().count() + 1 + 1 + safe_ext.chars().count() + 4;
+    // R3+S144: stem (mis. dari judul jendela panjang) dipotong agar
+    // path penuh tetap di bawah batas aman MAX_PATH dalam unit
+    // UTF-16, termasuk reservasi sufiks unik terpanjang "-9999"
+    // (5 unit) + titik ekstensi.
+    let fixed = utf16_len(&directory.to_string_lossy()) + 1 + 5 + 1 + utf16_len(&safe_ext);
     let budget = MAX_SAFE_PATH_CHARS.saturating_sub(fixed).max(8);
     let safe_stem = truncate_title_for_filename(stem, budget);
     let first = directory.join(format!("{safe_stem}.{safe_ext}"));
@@ -130,14 +151,25 @@ pub fn save_as_filter_wide() -> Vec<u16> {
 /// untuk sufiks unik "-2" dan perbedaan penghitungan Windows.
 pub const MAX_SAFE_PATH_CHARS: usize = 240;
 
-/// Potong judul jendela agar aman dipakai di nama file (R3): sanitasi
-/// karakter ilegal lalu potong pada batas karakter (bukan byte).
-pub fn truncate_title_for_filename(title: &str, max_chars: usize) -> String {
+/// Potong judul jendela agar aman dipakai di nama file (R3):
+/// sanitasi karakter ilegal/bidi lalu potong pada batas karakter
+/// dengan anggaran `max_utf16_units` unit UTF-16 (S144) — emoji
+/// dihitung 2 unit, sesuai batas MAX_PATH Windows.
+pub fn truncate_title_for_filename(title: &str, max_utf16_units: usize) -> String {
     let sanitized = sanitize_file_stem(title);
-    if sanitized.chars().count() <= max_chars {
+    if utf16_len(&sanitized) <= max_utf16_units {
         return sanitized;
     }
-    let truncated: String = sanitized.chars().take(max_chars).collect();
+    let mut truncated = String::new();
+    let mut used = 0usize;
+    for ch in sanitized.chars() {
+        let width = ch.len_utf16();
+        if used + width > max_utf16_units {
+            break;
+        }
+        truncated.push(ch);
+        used += width;
+    }
     let truncated = truncated.trim_end_matches(['.', ' ', '-']).to_string();
     if truncated.is_empty() {
         "capture".to_string()
@@ -162,13 +194,16 @@ pub fn filename_with_title(
     extension: &str,
 ) -> String {
     let ext = extension.trim_start_matches('.').to_ascii_lowercase();
-    // Anggaran judul = batas - folder - pemisah - "_" - timestamp - "." - ext.
-    let fixed = directory.to_string_lossy().chars().count()
+    // Anggaran judul (unit UTF-16, S144) = batas - folder -
+    // pemisah - "_" - timestamp - "." - ext - reservasi sufiks
+    // unik "-9999" (5 unit) bila nama bentrok.
+    let fixed = utf16_len(&directory.to_string_lossy())
         + 1
         + 1
-        + timestamp_stem.chars().count()
+        + utf16_len(timestamp_stem)
         + 1
-        + ext.chars().count();
+        + utf16_len(&ext)
+        + 5;
     let budget = MAX_SAFE_PATH_CHARS.saturating_sub(fixed).max(8);
     let title = truncate_title_for_filename(title, budget);
     format!("{title}_{timestamp_stem}.{ext}")
@@ -302,9 +337,47 @@ mod rc10_path_tests {
     }
     #[test]
     fn emoji_dan_bidi_aman() {
+        // S144: bidi override/isolate wajib hilang seluruhnya —
+        // test lama hanya memeriksa tidak kosong (false pass).
         let out = sanitize_file_stem("halo \u{1F600} \u{202E}tes");
-        assert!(!out.is_empty());
+        assert!(!out.contains('\u{202E}'), "{out:?}");
+        for bidi in [
+            '\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}', '\u{2066}', '\u{2067}', '\u{2068}',
+            '\u{2069}',
+        ] {
+            let cleaned = sanitize_file_stem(&format!("a{bidi}b"));
+            assert!(!cleaned.contains(bidi), "{cleaned:?}");
+            assert_eq!(cleaned, "ab");
+        }
         assert!(!out.contains(['<', '>', ':', '"', '/', '\\', '|', '?', '*']));
+    }
+
+    #[test]
+    fn seratus_emoji_dihitung_utf16_bukan_char() {
+        // S144: 100 emoji = 200 unit UTF-16; anggaran 240 unit
+        // path penuh tidak boleh dilampaui walau char hanya 100.
+        let title = "\u{1F600}".repeat(100);
+        assert_eq!(utf16_len(&title), 200);
+        let directory = Path::new("C:/Users/Lukman/Pictures/Luke Capture");
+        let name = filename_with_title(directory, &title, "2026-12-24_12-00-00", "png");
+        let full = directory.join(&name);
+        assert!(
+            utf16_len(&full.to_string_lossy()) + 5 <= MAX_SAFE_PATH_CHARS,
+            "{} unit: {}",
+            utf16_len(&full.to_string_lossy()),
+            full.display()
+        );
+        let unique = unique_output_path(directory, &title, "png");
+        assert!(
+            utf16_len(&unique.to_string_lossy()) + 5 <= MAX_SAFE_PATH_CHARS,
+            "{} unit: {}",
+            utf16_len(&unique.to_string_lossy()),
+            unique.display()
+        );
+        // Potong pada anggaran unit: 10 unit = tepat 5 emoji.
+        let cut = truncate_title_for_filename(&title, 10);
+        assert_eq!(utf16_len(&cut), 10);
+        assert_eq!(cut.chars().count(), 5);
     }
     #[test]
     fn karakter_ilegal_diganti() {

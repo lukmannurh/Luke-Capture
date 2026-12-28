@@ -458,7 +458,11 @@ pub fn check_for_update(channel: UpdateChannel) -> Result<UpdateCheck, UpdateErr
     let releases = parse_releases(&text);
     if releases.is_empty() {
         return Err(UpdateError::Unexpected(
-            "daftar rilis GitHub kosong atau tidak terbaca".to_string(),
+            pick(
+                "daftar rilis GitHub kosong atau tidak terbaca",
+                "the GitHub release list is empty or unreadable",
+            )
+            .to_string(),
         ));
     }
     Ok(
@@ -551,18 +555,28 @@ pub fn download_and_apply(release: &Release) -> Result<InstallKind, UpdateError>
     }
     .ok_or_else(|| {
         UpdateError::Unexpected(format!(
-            "aset {} tidak ada pada rilis {}",
+            "{} {} {} {}",
+            pick("aset", "asset"),
             match kind {
                 InstallKind::Installer => "setup.exe",
                 InstallKind::Portable => "portable .exe",
             },
+            pick("tidak ada pada rilis", "is missing from release"),
             release.tag
         ))
     })?;
     let sums_asset = release.checksums_asset().ok_or_else(|| {
         UpdateError::Unexpected(format!(
-            "aset SHA256SUMS tidak ada pada rilis {}; pembaruan dibatalkan demi keamanan",
-            release.tag
+            "{} {}; {}",
+            pick(
+                "aset SHA256SUMS tidak ada pada rilis",
+                "the SHA256SUMS asset is missing from release",
+            ),
+            release.tag,
+            pick(
+                "pembaruan dibatalkan demi keamanan",
+                "update cancelled for safety",
+            )
         ))
     })?;
 
@@ -572,14 +586,23 @@ pub fn download_and_apply(release: &Release) -> Result<InstallKind, UpdateError>
     let sums = parse_sha256sums(&String::from_utf8_lossy(&sums_body));
     let expected = expected_hash(&sums, &asset.name).ok_or_else(|| {
         UpdateError::Unexpected(format!(
-            "SHA256SUMS rilis {} tidak memuat hash untuk {}; pembaruan dibatalkan",
-            release.tag, asset.name
+            "{} {} {} {}; {}",
+            pick("SHA256SUMS rilis", "SHA256SUMS for release"),
+            release.tag,
+            pick("tidak memuat hash untuk", "does not contain a hash for"),
+            asset.name,
+            pick("pembaruan dibatalkan", "update cancelled")
         ))
     })?;
 
     // RC10: sanitasi nama aset (anti path traversal dari JSON).
-    let safe_name = sanitize_asset_name(&asset.name)
-        .ok_or_else(|| UpdateError::Unexpected(format!("nama aset tidak aman: {}", asset.name)))?;
+    let safe_name = sanitize_asset_name(&asset.name).ok_or_else(|| {
+        UpdateError::Unexpected(format!(
+            "{}: {}",
+            pick("nama aset tidak aman", "unsafe asset name"),
+            asset.name
+        ))
+    })?;
     let downloaded = dir.join(&safe_name);
     let body = http_get(&asset.download_url, "application/octet-stream")?;
     std::fs::write(&downloaded, &body)?;
@@ -649,17 +672,17 @@ fn validate_helper_exe_path(
     allow_exe_new: bool,
 ) -> Result<(), String> {
     let label = pick(label_id, label_en);
-    let invalid = |reason_id: &'static str, reason_en: &'static str| {
+    let invalid = |reason: &'static str| {
         format!(
             "{} {}: {} ({})",
             pick("Path", "Path"),
             label,
-            pick(reason_id, reason_en),
+            reason,
             path.display()
         )
     };
     if !path.is_absolute() {
-        return Err(invalid("harus absolut", "must be absolute"));
+        return Err(invalid(pick("harus absolut", "must be absolute")));
     }
     let name = path
         .file_name()
@@ -667,19 +690,22 @@ fn validate_helper_exe_path(
         .unwrap_or_default();
     let extension_ok = name.ends_with(".exe") || (allow_exe_new && name.ends_with(".exe.new"));
     if !extension_ok {
-        return Err(invalid("harus berkas .exe", "must be an .exe file"));
+        return Err(invalid(pick("harus berkas .exe", "must be an .exe file")));
     }
     match path.parent() {
         Some(parent) if parent.is_dir() => {}
         _ => {
-            return Err(invalid(
+            return Err(invalid(pick(
                 "folder lokasinya tidak ada",
                 "its folder does not exist",
-            ));
+            )));
         }
     }
     if !path.is_file() {
-        return Err(invalid("berkasnya tidak ada", "the file does not exist"));
+        return Err(invalid(pick(
+            "berkasnya tidak ada",
+            "the file does not exist",
+        )));
     }
     Ok(())
 }
@@ -789,16 +815,36 @@ fn run_update_helper_inner(
             "/CLOSEAPPLICATIONS",
         ])
         .status()
-        .map_err(|error| format!("setup pembaruan tidak dapat dijalankan: {error}"))?;
+        .map_err(|error| {
+            format!(
+                "{}: {error}",
+                pick(
+                    "setup pembaruan tidak dapat dijalankan",
+                    "the update setup could not be run",
+                )
+            )
+        })?;
     if !status.success() {
         return Err(format!(
-            "setup pembaruan gagal dengan kode {}",
+            "{} {}",
+            pick(
+                "setup pembaruan gagal dengan kode",
+                "update setup failed with code",
+            ),
             status.code().unwrap_or(-1)
         ));
     }
     std::process::Command::new(app_exe)
         .spawn()
-        .map_err(|error| format!("aplikasi tidak dapat dibuka lagi: {error}"))?;
+        .map_err(|error| {
+            format!(
+                "{}: {error}",
+                pick(
+                    "aplikasi tidak dapat dibuka lagi",
+                    "the application could not be reopened",
+                )
+            )
+        })?;
     // RC9 M4: setup unduhan di %TEMP%\LukeCapture-update dan
     // helper lama dibersihkan setelah sukses (best-effort;
     // helper berjalan dibersihkan start aplikasi berikutnya).
@@ -822,7 +868,15 @@ pub fn run_portable_swap(staged_new: &Path, app_exe: &Path) -> Result<(), String
                 Ok(()) => {
                     std::process::Command::new(app_exe)
                         .spawn()
-                        .map_err(|error| format!("aplikasi tidak dapat dibuka lagi: {error}"))?;
+                        .map_err(|error| {
+                            format!(
+                                "{}: {error}",
+                                pick(
+                                    "aplikasi tidak dapat dibuka lagi",
+                                    "the application could not be reopened",
+                                )
+                            )
+                        })?;
                     let _ = std::fs::remove_file(&old);
                     cleanup_stale_update_helper();
                     return Ok(());
@@ -830,14 +884,21 @@ pub fn run_portable_swap(staged_new: &Path, app_exe: &Path) -> Result<(), String
                 Err(error) => {
                     // Pulihkan exe lama; jangan tinggalkan folder tanpa exe.
                     let _ = std::fs::rename(&old, app_exe);
-                    return Err(format!("penukaran portable gagal: {error}"));
+                    return Err(format!(
+                        "{}: {error}",
+                        pick("penukaran portable gagal", "portable swap failed")
+                    ));
                 }
             },
             Err(error) => last_error = error.to_string(),
         }
     }
     Err(format!(
-        "exe lama masih terkunci setelah 10 detik: {last_error}"
+        "{}: {last_error}",
+        pick(
+            "exe lama masih terkunci setelah 10 detik",
+            "the old exe is still locked after 10 seconds",
+        )
     ))
 }
 
@@ -909,7 +970,13 @@ impl WinHttpFailure {
 
 impl std::fmt::Display for WinHttpFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{} gagal [proxy={}]", self.step, self.proxy.name())?;
+        write!(
+            f,
+            "{} {} [proxy={}]",
+            self.step,
+            pick("gagal", "failed"),
+            self.proxy.name()
+        )?;
         if let Some(hresult) = self.hresult {
             write!(f, " (0x{hresult:08X})")?;
         } else if let Some(code) = self.win32_code {
@@ -953,16 +1020,30 @@ pub fn redirect_host_allowed(host: &str) -> bool {
 pub fn validate_redirect_url(current_url: &str, location: &str) -> Result<String, UpdateError> {
     let location = location.trim();
     if let Some(path) = location.strip_prefix('/') {
-        let (host, _) = split_https_url(current_url)
-            .ok_or_else(|| UpdateError::Unexpected(format!("URL tidak valid: {current_url}")))?;
+        let (host, _) = split_https_url(current_url).ok_or_else(|| {
+            UpdateError::Unexpected(format!(
+                "{}: {current_url}",
+                pick("URL tidak valid", "invalid URL")
+            ))
+        })?;
         return Ok(format!("https://{host}/{path}"));
     }
     let (host, _) = split_https_url(location).ok_or_else(|| {
-        UpdateError::Unexpected(format!("redirect ditolak (bukan HTTPS valid): {location}"))
+        UpdateError::Unexpected(format!(
+            "{}: {location}",
+            pick(
+                "redirect ditolak (bukan HTTPS valid)",
+                "redirect rejected (not valid HTTPS)",
+            )
+        ))
     })?;
     if !redirect_host_allowed(&host) {
         return Err(UpdateError::Unexpected(format!(
-            "redirect ditolak ke host tidak dikenal: {host}"
+            "{}: {host}",
+            pick(
+                "redirect ditolak ke host tidak dikenal",
+                "redirect rejected to an unknown host",
+            )
         )));
     }
     Ok(location.to_string())
@@ -1025,7 +1106,9 @@ fn http_get(url: &str, accept: &str) -> Result<Vec<u8>, UpdateError> {
                 return Err(UpdateError::Network(
                     last_failure
                         .map(|failure| failure.to_string())
-                        .unwrap_or_else(|| "WinHttpOpen gagal".to_string()),
+                        .unwrap_or_else(|| {
+                            pick("WinHttpOpen gagal", "WinHttpOpen failed").to_string()
+                        }),
                 ));
             }
         };
@@ -1035,14 +1118,17 @@ fn http_get(url: &str, accept: &str) -> Result<Vec<u8>, UpdateError> {
             301 | 302 | 303 | 307 | 308 => {
                 let location = location.ok_or_else(|| {
                     UpdateError::Unexpected(format!(
-                        "HTTP {status} dari {host} tanpa header Location"
+                        "HTTP {status} {} {host} {}",
+                        pick("dari", "from"),
+                        pick("tanpa header Location", "without a Location header")
                     ))
                 })?;
                 current_url = validate_redirect_url(&current_url, &location)?;
             }
             403 | 429 => {
                 return Err(UpdateError::RateLimited(format!(
-                    "HTTP {status} dari {host}"
+                    "HTTP {status} {} {host}",
+                    pick("dari", "from")
                 )));
             }
             404 => {
@@ -1050,14 +1136,25 @@ fn http_get(url: &str, accept: &str) -> Result<Vec<u8>, UpdateError> {
                 // dapat menenangkan 404 releases/latest kanal stable;
                 // jalur unduhan aset tetap memperlakukannya error.
                 return Err(UpdateError::NotFound(format!(
-                    "HTTP 404 dari {host}: rilis/aset tidak ditemukan"
+                    "HTTP 404 {} {host}: {}",
+                    pick("dari", "from"),
+                    pick("rilis/aset tidak ditemukan", "release/asset not found")
                 )));
             }
-            _ => return Err(UpdateError::Network(format!("HTTP {status} dari {host}"))),
+            _ => {
+                return Err(UpdateError::Network(format!(
+                    "HTTP {status} {} {host}",
+                    pick("dari", "from")
+                )));
+            }
         }
     }
     Err(UpdateError::Unexpected(
-        "terlalu banyak redirect dari GitHub (maksimal 5)".to_string(),
+        pick(
+            "terlalu banyak redirect dari GitHub (maksimal 5)",
+            "too many redirects from GitHub (maximum 5)",
+        )
+        .to_string(),
     ))
 }
 
@@ -1102,7 +1199,7 @@ fn http_get_once(
         proxy,
         hresult: None,
         win32_code: None,
-        message: format!("URL tidak valid: {url}"),
+        message: format!("{}: {url}", pick("URL tidak valid", "invalid URL")),
     })?;
     let wide = |text: &str| -> Vec<u16> { text.encode_utf16().chain([0]).collect() };
     let agent = wide(USER_AGENT);
@@ -1222,7 +1319,11 @@ fn http_get_once(
                     proxy,
                     hresult: None,
                     win32_code: None,
-                    message: "unduhan melebihi batas 128 MB; dibatalkan".to_string(),
+                    message: pick(
+                        "unduhan melebihi batas 128 MB; dibatalkan",
+                        "download exceeds the 128 MB limit; cancelled",
+                    )
+                    .to_string(),
                 });
             }
         }
@@ -1271,7 +1372,11 @@ fn query_location_header(
 #[cfg(not(windows))]
 fn http_get(_url: &str, _accept: &str) -> Result<Vec<u8>, UpdateError> {
     Err(UpdateError::Network(
-        "cek pembaruan hanya tersedia pada build Windows".to_string(),
+        pick(
+            "cek pembaruan hanya tersedia pada build Windows",
+            "update checks are only available on Windows builds",
+        )
+        .to_string(),
     ))
 }
 

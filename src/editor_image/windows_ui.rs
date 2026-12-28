@@ -21,8 +21,9 @@ use crate::config::{Config, ImageFormat, ThemeMode, default_config_path};
 use crate::editor_image::{
     Color as EditorColor, CropHandle, CropPreset, CropSession, EditorDocument, EditorTool,
     EditorTopBarLayout, FontFamily, Padding, Point, RectF, SaveDecision, Shape, StampKind,
-    TextAlign, ToolSettings, decide_save, format_bytes_id, hsv_to_rgb, parse_hex_color, rgb_to_hsv,
-    screenshot_filename_wib,
+    TextAlign, TextMask, TextRasterRequest, ToolSettings, canvas_press_is_pan, decide_save,
+    format_bytes_id, hsv_to_rgb, parse_hex_color, preview_uses_nearest, rgb_to_hsv,
+    screenshot_filename_wib, slider_fill_color,
 };
 use crate::image_buffer::ImageBuffer;
 use eframe::egui;
@@ -35,8 +36,29 @@ use std::path::PathBuf;
 const TEAL: egui::Color32 = egui::Color32::from_rgb(0x0F, 0x76, 0x6E);
 const TEAL_ACCENT: egui::Color32 = egui::Color32::from_rgb(0x14, 0xB8, 0xA6);
 
+/// 16 swatch preset popup warna (tetap 16, teruji unit test).
+const COLOR_PRESETS: [(u8, u8, u8); 16] = [
+    (0x11, 0x18, 0x27),
+    (0xFF, 0xFF, 0xFF),
+    (0x6B, 0x72, 0x80),
+    (0xDC, 0x26, 0x26),
+    (0xEA, 0x58, 0x0C),
+    (0xF5, 0x9E, 0x0B),
+    (0xFA, 0xCC, 0x15),
+    (0x16, 0xA3, 0x4A),
+    (0x0F, 0x76, 0x6E),
+    (0x14, 0xB8, 0xA6),
+    (0x02, 0x84, 0xC7),
+    (0x1D, 0x4E, 0xD8),
+    (0x7C, 0x3A, 0xED),
+    (0xDB, 0x27, 0x77),
+    (0x92, 0x4D, 0x00),
+    (0xFE, 0xF0, 0x8A),
+];
+
 #[derive(Clone, Copy)]
 struct Palette {
+    dark: bool,
     bg: egui::Color32,
     surface: egui::Color32,
     border: egui::Color32,
@@ -50,6 +72,7 @@ struct Palette {
 fn palette(dark: bool) -> Palette {
     if dark {
         Palette {
+            dark: true,
             bg: egui::Color32::from_rgb(0x11, 0x13, 0x17),
             surface: egui::Color32::from_rgb(0x1B, 0x1F, 0x26),
             border: egui::Color32::from_rgb(0x30, 0x36, 0x3D),
@@ -61,6 +84,7 @@ fn palette(dark: bool) -> Palette {
         }
     } else {
         Palette {
+            dark: false,
             bg: egui::Color32::from_rgb(0xF5, 0xF6, 0xF8),
             surface: egui::Color32::from_rgb(0xFF, 0xFF, 0xFF),
             border: egui::Color32::from_rgb(0xD0, 0xD7, 0xDE),
@@ -75,6 +99,221 @@ fn palette(dark: bool) -> Palette {
 
 fn editor_to_egui(color: EditorColor) -> egui::Color32 {
     egui::Color32::from_rgba_unmultiplied(color.r, color.g, color.b, color.a)
+}
+
+/// Keluarga egui untuk objek teks: nama font sistem yang sama
+/// dengan ekspor GDI, terdaftar di FontDefinitions oleh
+/// `register_editor_fonts` (bukan Name tanpa registrasi).
+fn editor_font_family(family: FontFamily) -> egui::FontFamily {
+    egui::FontFamily::Name(family.label().into())
+}
+
+/// Daftarkan Segoe UI / Georgia / Consolas dari folder Fonts
+/// Windows ke FontDefinitions egui agar preview teks objek
+/// memakai font yang sama dengan ekspor GDI (WYSIWYG).
+/// Berkas yang tidak ada (LTSC ramping) jatuh ke rantai
+/// Proportional/Monospace bawaan, jadi keluarga bernama selalu
+/// terdaftar dan egui tidak pernah panik mencari keluarga.
+fn register_editor_fonts(ctx: &egui::Context) {
+    let mut definitions = ctx.fonts(|fonts| fonts.definitions().clone());
+    let fonts_dir = std::env::var_os("WINDIR")
+        .map(|windir| PathBuf::from(windir).join("Fonts"))
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows\Fonts"));
+    for (name, file, fallback) in [
+        ("Segoe UI", "segoeui.ttf", egui::FontFamily::Proportional),
+        ("Georgia", "georgia.ttf", egui::FontFamily::Proportional),
+        ("Consolas", "consola.ttf", egui::FontFamily::Monospace),
+    ] {
+        if !definitions.font_data.contains_key(name)
+            && let Ok(bytes) = std::fs::read(fonts_dir.join(file))
+            && !bytes.is_empty()
+        {
+            definitions.font_data.insert(
+                name.to_string(),
+                std::sync::Arc::new(egui::FontData::from_owned(bytes)),
+            );
+        }
+        let fallback_chain = definitions
+            .families
+            .get(&fallback)
+            .cloned()
+            .unwrap_or_default();
+        let chain = definitions
+            .families
+            .entry(egui::FontFamily::Name(name.into()))
+            .or_default();
+        if definitions.font_data.contains_key(name) && !chain.iter().any(|entry| entry == name) {
+            chain.insert(0, name.to_string());
+        }
+        if chain.is_empty() {
+            *chain = fallback_chain;
+        }
+    }
+    ctx.set_fonts(definitions);
+}
+
+/// Opsi filter tekstur preview mengikuti zoom (master 3.1).
+fn preview_texture_options(nearest: bool) -> egui::TextureOptions {
+    if nearest {
+        egui::TextureOptions::NEAREST
+    } else {
+        egui::TextureOptions::LINEAR
+    }
+}
+
+/// Render ekspor/preview-rotasi lewat font sistem Windows
+/// (GDI) agar teks sama rupa dengan preview egui; kegagalan
+/// GDI jatuh ke rasterizer vektor anti-alias di mod.rs.
+fn render_export(
+    document: &EditorDocument,
+    base: &ImageBuffer,
+) -> Result<ImageBuffer, crate::editor_image::EditorError> {
+    document.render_with_text_rasterizer(base, gdi_text_rasterizer)
+}
+
+/// Rasterizer teks font sistem Windows lewat GDI (B05-N3).
+///
+/// Akar masalah lama: ekspor memakai glyph bitmap 3x5 sedangkan
+/// preview memakai font asli, jadi rupa berbeda dan rotasi
+/// bergerigi. Di sini keluarga yang sama dengan preview
+/// (Segoe UI / Georgia / Consolas) digambar putih di atas hitam
+/// pada DIB 32-bpp dengan supersample 2x dan kualitas
+/// ANTIALIASED (bukan ClearType, agar tidak ada fringing warna
+/// saat mask diputar), lalu diturunkan menjadi mask coverage.
+/// Komposit + rotasi supersampled ada di mod.rs. Kegagalan
+/// apa pun mengembalikan `None` dan mod.rs memakai fallback
+/// vektor anti-alias, jadi ekspor tidak pernah gagal karena font.
+fn gdi_text_rasterizer(request: &TextRasterRequest<'_>) -> Option<TextMask> {
+    use windows::Win32::Foundation::{COLORREF, SIZE};
+    use windows::Win32::Graphics::Gdi::*;
+    use windows::core::PCWSTR;
+
+    const SS: i32 = 2;
+    let font_size = request.font_size.clamp(1.0, 400.0);
+    let font_height = ((font_size * SS as f32).round() as i32).max(1);
+    let family_wide: Vec<u16> = request
+        .family
+        .label()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let text_wide: Vec<u16> = request.text.encode_utf16().collect();
+    if text_wide.is_empty() {
+        return Some(TextMask {
+            width: 0,
+            height: 0,
+            coverage: Vec::new(),
+            origin: Point::default(),
+            advance: 0.0,
+        });
+    }
+    // SAFETY: semua handle GDI dibuat di sini, dipakai sinkron,
+    // dan dihapus berpasangan sebelum kembali di setiap jalur;
+    // pointer bit DIB hanya dibaca selama bitmap masih hidup
+    // dan ukurannya persis bmp_w*bmp_h*4 byte yang diminta.
+    unsafe {
+        let dc = CreateCompatibleDC(None);
+        if dc.is_invalid() {
+            return None;
+        }
+        let font = CreateFontW(
+            -font_height,
+            0,
+            0,
+            0,
+            if request.bold { 700 } else { 400 },
+            u32::from(request.italic),
+            0,
+            0,
+            DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS,
+            CLIP_DEFAULT_PRECIS,
+            ANTIALIASED_QUALITY,
+            (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
+            PCWSTR(family_wide.as_ptr()),
+        );
+        if font.is_invalid() {
+            let _ = DeleteDC(dc);
+            return None;
+        }
+        let old_font = SelectObject(dc, font.into());
+        let mut extent = SIZE::default();
+        let measured = GetTextExtentPoint32W(dc, &text_wide, &mut extent).as_bool();
+        let pad_ss = ((font_size * 0.20 * SS as f32).ceil() as i32 + 4).max(4);
+        let bmp_w = extent.cx + pad_ss * 2;
+        let bmp_h = (font_size * 1.30 * SS as f32).ceil() as i32 + pad_ss * 2;
+        if !measured || extent.cx <= 0 || bmp_w > 40000 || bmp_h > 4000 {
+            SelectObject(dc, old_font);
+            let _ = DeleteObject(font.into());
+            let _ = DeleteDC(dc);
+            return None;
+        }
+        let mut info = BITMAPINFO::default();
+        info.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+        info.bmiHeader.biWidth = bmp_w;
+        info.bmiHeader.biHeight = -bmp_h;
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        info.bmiHeader.biCompression = BI_RGB.0;
+        let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+        let bitmap = match CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0) {
+            Ok(bitmap) if !bitmap.is_invalid() && !bits.is_null() => bitmap,
+            _ => {
+                SelectObject(dc, old_font);
+                let _ = DeleteObject(font.into());
+                let _ = DeleteDC(dc);
+                return None;
+            }
+        };
+        let byte_len = bmp_w as usize * bmp_h as usize * 4;
+        std::ptr::write_bytes(bits as *mut u8, 0, byte_len);
+        let old_bitmap = SelectObject(dc, bitmap.into());
+        let _ = SetBkMode(dc, TRANSPARENT);
+        let _ = SetTextColor(dc, COLORREF(0x00FF_FFFF));
+        let drawn = TextOutW(dc, pad_ss, pad_ss, &text_wide).as_bool();
+        let _ = GdiFlush();
+        // Turunkan supersample 2x2 menjadi coverage abu-abu.
+        let out_w = (bmp_w as u32).div_ceil(SS as u32);
+        let out_h = (bmp_h as u32).div_ceil(SS as u32);
+        let mut coverage = vec![0u8; out_w as usize * out_h as usize];
+        if drawn {
+            let pixels = std::slice::from_raw_parts(bits as *const u8, byte_len);
+            for out_y in 0..out_h as i32 {
+                for out_x in 0..out_w as i32 {
+                    let mut sum = 0u32;
+                    for sub_y in 0..SS {
+                        for sub_x in 0..SS {
+                            let sx = (out_x * SS + sub_x).min(bmp_w - 1);
+                            let sy = (out_y * SS + sub_y).min(bmp_h - 1);
+                            let index = (sy as usize * bmp_w as usize + sx as usize) * 4;
+                            // BGRA putih di atas hitam: kanal
+                            // terbesar = coverage anti-alias.
+                            sum += u32::from(
+                                pixels[index].max(pixels[index + 1]).max(pixels[index + 2]),
+                            );
+                        }
+                    }
+                    coverage[out_y as usize * out_w as usize + out_x as usize] =
+                        (sum / (SS * SS) as u32) as u8;
+                }
+            }
+        }
+        SelectObject(dc, old_bitmap);
+        SelectObject(dc, old_font);
+        let _ = DeleteObject(bitmap.into());
+        let _ = DeleteObject(font.into());
+        let _ = DeleteDC(dc);
+        if !drawn {
+            return None;
+        }
+        Some(TextMask {
+            width: out_w,
+            height: out_h,
+            coverage,
+            origin: Point::new(pad_ss as f32 / SS as f32, pad_ss as f32 / SS as f32),
+            advance: extent.cx as f32 / SS as f32,
+        })
+    }
 }
 
 /// Canvas geometry: where the image sits on screen and how document-space
@@ -258,6 +497,12 @@ pub struct ImageEditorApp {
     show_text_style: bool,
     rotated_rx: Option<std::sync::mpsc::Receiver<(u64, Option<ImageBuffer>)>>,
     rotated_texture: Option<egui::TextureHandle>,
+    /// Filter tekstur preview aktif: true = NEAREST (zoom >=100%).
+    preview_nearest: bool,
+    /// Scene screenshot CI dari env LUKE_CAPTURE_EDITOR_CI_SCENE
+    /// (select | inline-text | color-picker), diterapkan sekali.
+    ci_scene: Option<String>,
+    ci_scene_applied: bool,
     rotated_revision: Option<u64>,
     pub cleanup: Option<crate::handoff::HandoffCleanup>,
     copy_callback: fn(&ImageBuffer) -> Result<(), String>,
@@ -348,6 +593,11 @@ impl ImageEditorApp {
             show_text_style: false,
             rotated_rx: None,
             rotated_texture: None,
+            preview_nearest: false,
+            ci_scene: std::env::var("LUKE_CAPTURE_EDITOR_CI_SCENE")
+                .ok()
+                .filter(|value| !value.trim().is_empty()),
+            ci_scene_applied: false,
             rotated_revision: None,
             cleanup,
             copy_callback,
@@ -480,8 +730,7 @@ impl ImageEditorApp {
                 let (tx, rx) = std::sync::mpsc::channel();
                 self.estimate_rx = Some(rx);
                 std::thread::spawn(move || {
-                    let bytes = document
-                        .render(&base)
+                    let bytes = render_export(&document, &base)
                         .ok()
                         .and_then(|image| image.encode_to_vec(format, quality, lossless).ok())
                         .map(|encoded| encoded.len() as u64);
@@ -506,12 +755,13 @@ impl ImageEditorApp {
                             &image.rgba,
                         );
                         match &mut self.censor_texture {
-                            Some(texture) => texture.set(color_image, egui::TextureOptions::LINEAR),
+                            Some(texture) => texture
+                                .set(color_image, preview_texture_options(self.preview_nearest)),
                             None => {
                                 self.censor_texture = Some(ctx.load_texture(
                                     "luke-capture-editor-censor",
                                     color_image,
-                                    egui::TextureOptions::LINEAR,
+                                    preview_texture_options(self.preview_nearest),
                                 ));
                             }
                         }
@@ -561,12 +811,13 @@ impl ImageEditorApp {
                             &image.rgba,
                         );
                         match &mut self.rotated_texture {
-                            Some(texture) => texture.set(color_image, egui::TextureOptions::LINEAR),
+                            Some(texture) => texture
+                                .set(color_image, preview_texture_options(self.preview_nearest)),
                             None => {
                                 self.rotated_texture = Some(ctx.load_texture(
                                     "luke-capture-editor-rotated",
                                     color_image,
-                                    egui::TextureOptions::LINEAR,
+                                    preview_texture_options(self.preview_nearest),
                                 ));
                             }
                         }
@@ -596,7 +847,7 @@ impl ImageEditorApp {
             let (tx, rx) = std::sync::mpsc::channel();
             self.rotated_rx = Some(rx);
             std::thread::spawn(move || {
-                let image = document.render(&base).ok();
+                let image = render_export(&document, &base).ok();
                 let _ = tx.send((revision, image));
             });
             ctx.request_repaint_after(std::time::Duration::from_millis(60));
@@ -610,6 +861,7 @@ impl ImageEditorApp {
             return;
         }
         self.style_applied = true;
+        register_editor_fonts(ctx);
         // Follow the theme chosen in Settings (system / light / dark).
         let theme = Config::load(&default_config_path())
             .map(|config| config.theme)
@@ -721,8 +973,7 @@ impl ImageEditorApp {
         let (tx, rx) = std::sync::mpsc::channel();
         self.io_rx = Some(rx);
         std::thread::spawn(move || {
-            let outcome = match document
-                .render(&base)
+            let outcome = match render_export(&document, &base)
                 .map_err(|e| e.to_string())
                 .and_then(|image| callback(&image))
             {
@@ -748,8 +999,7 @@ impl ImageEditorApp {
         let (tx, rx) = std::sync::mpsc::channel();
         self.io_rx = Some(rx);
         std::thread::spawn(move || {
-            let result = document
-                .render(&base)
+            let result = render_export(&document, &base)
                 .map_err(|e| e.to_string())
                 .and_then(|image| {
                     let dir = std::env::temp_dir().join("LukeCapture");
@@ -819,7 +1069,18 @@ impl ImageEditorApp {
                         .unwrap_or_else(|| self.timestamp_name()),
                     None => self.timestamp_name(),
                 };
-                match native_save_dialog(&initial_dir, &initial_name, self.format, &self.language) {
+                let owner_title = if self.source_name.is_empty() {
+                    "Luke Capture — Editor".to_string()
+                } else {
+                    format!("{} — Luke Capture Editor", self.source_name)
+                };
+                match native_save_dialog(
+                    &initial_dir,
+                    &initial_name,
+                    self.format,
+                    &self.language,
+                    &owner_title,
+                ) {
                     SaveDialogResult::Picked(path) => {
                         // The chosen extension wins over the format combo.
                         if let Some(format) = format_from_path(&path) {
@@ -908,8 +1169,7 @@ impl ImageEditorApp {
         self.io_rx = Some(rx);
         self.set_status(self.t("Menyimpan…", "Saving…"), false);
         std::thread::spawn(move || {
-            let outcome = document
-                .render(&base)
+            let outcome = render_export(&document, &base)
                 .map_err(|e| e.to_string())
                 .and_then(|image| {
                     image
@@ -1118,7 +1378,10 @@ impl ImageEditorApp {
         // satu baris tetap muat kanvas, minimum 13 agar tetap
         // terbaca saat zoom sangat kecil.
         let font_screen = (self.settings.font_size * view.doc_scale * view.px).clamp(13.0, 160.0);
-        let font_id = egui::FontId::new(font_screen, egui::FontFamily::Proportional);
+        let font_id = egui::FontId::new(
+            font_screen,
+            editor_font_family(self.settings.text_style.family),
+        );
         let text_color = editor_to_egui(self.settings.color);
         let placeholder = crate::app::pick(
             crate::app::windows::ui_language(),
@@ -1183,14 +1446,14 @@ impl ImageEditorApp {
                 canvas_rect.bottom(),
             ),
         );
-        let pal = palette(ctx.theme() == egui::Theme::Dark);
         // Latar aktif: isi kotak = warna chip teks, sama seperti
-        // hasil akhir; tanpa latar: permukaan tema.
+        // hasil akhir; Latar OFF: transparan penuh (B04-N1),
+        // bukan kotak putih permukaan tema.
         let fill = self
             .settings
             .text_background_color()
             .map(editor_to_egui)
-            .unwrap_or(pal.surface);
+            .unwrap_or(egui::Color32::TRANSPARENT);
         let mut changed = false;
         let mut has_focus = false;
         let mut edit_rect: Option<egui::Rect> = None;
@@ -1585,7 +1848,85 @@ unsafe extern "system" {
 #[link(name = "user32")]
 // SAFETY: deklarasi FFI Win32; tanda tangan sesuai dokumentasi OS.
 unsafe extern "system" {
-    fn GetForegroundWindow() -> *mut std::ffi::c_void;
+    fn GetActiveWindow() -> *mut std::ffi::c_void;
+    fn IsWindow(hwnd: *mut std::ffi::c_void) -> i32;
+    fn IsWindowVisible(hwnd: *mut std::ffi::c_void) -> i32;
+    fn GetWindowThreadProcessId(hwnd: *mut std::ffi::c_void, pid: *mut u32) -> u32;
+    fn GetWindowTextW(hwnd: *mut std::ffi::c_void, text: *mut u16, max: i32) -> i32;
+    fn EnumWindows(
+        callback: unsafe extern "system" fn(*mut std::ffi::c_void, isize) -> i32,
+        lparam: isize,
+    ) -> i32;
+    fn SetForegroundWindow(hwnd: *mut std::ffi::c_void) -> i32;
+}
+
+#[link(name = "kernel32")]
+// SAFETY: deklarasi FFI Win32; tanda tangan sesuai dokumentasi OS.
+unsafe extern "system" {
+    fn GetCurrentProcessId() -> u32;
+}
+
+/// Apakah `hwnd` jendela hidup milik proses editor ini sendiri.
+fn is_own_window(hwnd: *mut std::ffi::c_void) -> bool {
+    if hwnd.is_null() {
+        return false;
+    }
+    // SAFETY: hwnd hanya ditanyakan ke OS, tidak didereferensi.
+    unsafe {
+        if IsWindow(hwnd) == 0 {
+            return false;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        pid == GetCurrentProcessId()
+    }
+}
+
+struct OwnerSearch {
+    title: String,
+    found: *mut std::ffi::c_void,
+}
+
+// SAFETY: callback EnumWindows; lparam menunjuk OwnerSearch yang
+// hidup selama EnumWindows berjalan sinkron di thread ini.
+unsafe extern "system" fn find_editor_window(hwnd: *mut std::ffi::c_void, lparam: isize) -> i32 {
+    let search = unsafe { &mut *(lparam as *mut OwnerSearch) };
+    // SAFETY: hwnd dari OS; buffer judul lokal berukuran tetap.
+    unsafe {
+        if !is_own_window(hwnd) || IsWindowVisible(hwnd) == 0 {
+            return 1;
+        }
+        let mut buffer = [0u16; 512];
+        let len = GetWindowTextW(hwnd, buffer.as_mut_ptr(), buffer.len() as i32);
+        if len > 0 && String::from_utf16_lossy(&buffer[..len as usize]) == search.title {
+            search.found = hwnd;
+            return 0;
+        }
+    }
+    1
+}
+
+/// HWND jendela editor aktif untuk pemilik dialog Save.
+/// Bukan GetForegroundWindow sembarang (bisa jendela aplikasi
+/// lain bila fokus berpindah) dan bukan NULL (dialog bisa
+/// muncul di belakang): jendela aktif thread UI ini yang
+/// terverifikasi milik proses sendiri, atau jendela terlihat
+/// proses ini dengan judul editor persis.
+fn editor_owner_hwnd(title: &str) -> *mut std::ffi::c_void {
+    // SAFETY: panggilan baca Win32; hasil diverifikasi PID.
+    let active = unsafe { GetActiveWindow() };
+    if is_own_window(active) {
+        return active;
+    }
+    let mut search = OwnerSearch {
+        title: title.to_string(),
+        found: std::ptr::null_mut(),
+    };
+    // SAFETY: search hidup selama EnumWindows sinkron.
+    unsafe {
+        EnumWindows(find_editor_window, &mut search as *mut OwnerSearch as isize);
+    }
+    search.found
 }
 
 fn wide(text: &str) -> Vec<u16> {
@@ -1597,6 +1938,7 @@ fn native_save_dialog(
     initial_name: &str,
     format: ImageFormat,
     language: &str,
+    owner_title: &str,
 ) -> SaveDialogResult {
     debug_assert_eq!(std::mem::size_of::<OpenFileNameW>(), 152);
     // Double-NUL terminated filter pairs, 3 pilihan terpisah
@@ -1626,11 +1968,10 @@ fn native_save_dialog(
     const OFN_PATHMUSTEXIST: u32 = 0x0000_0800;
     const OFN_EXPLORER: u32 = 0x0008_0000;
 
+    let owner = editor_owner_hwnd(owner_title);
     let mut ofn = OpenFileNameW {
         lStructSize: std::mem::size_of::<OpenFileNameW>() as u32,
-        // SAFETY: GetForegroundWindow returns the editor window (it has
-        // focus when Simpan is clicked) or null; either is a valid owner.
-        hwndOwner: unsafe { GetForegroundWindow() },
+        hwndOwner: owner,
         hInstance: std::ptr::null_mut(),
         lpstrFilter: filter.as_ptr(),
         lpstrCustomFilter: std::ptr::null_mut(),
@@ -1662,6 +2003,15 @@ fn native_save_dialog(
         FlagsEx: 0,
     };
 
+    if !owner.is_null() {
+        // Dialog modal milik editor dan dibuka di depan:
+        // bawa pemilik ke foreground dulu agar dialog tidak
+        // pernah tersembunyi di belakang jendela lain.
+        // SAFETY: owner terverifikasi jendela proses ini.
+        unsafe {
+            SetForegroundWindow(owner);
+        }
+    }
     // SAFETY: `ofn` and every buffer it points to outlive the call; the
     // dialog writes at most nMaxFile wide chars into file_buffer.
     let picked = unsafe { GetSaveFileNameW(&mut ofn) };
@@ -2142,14 +2492,18 @@ impl ImageEditorApp {
     }
 
     fn sub_bar_contents(&mut self, ui: &mut egui::Ui) {
+        // RC11: di 1024x768/1024x744 sub-bar Select + opsi
+        // simpan melebihi lebar dan label "Tanya lokasi"
+        // terpangkas/tertumpuk. Di bawah 1180 px kontrol
+        // dirampingkan (label tetap utuh, tanpa scroll).
+        let compact = ui.available_width() < 1180.0;
         ui.horizontal_centered(|ui| {
-            // RC9 1.2: gap antar kontrol >= 8 px.
-            ui.spacing_mut().item_spacing.x = 8.0;
+            ui.spacing_mut().item_spacing.x = if compact { 6.0 } else { 8.0 };
             if self.crop.is_some() {
                 self.crop_sub_bar(ui);
             } else {
-                self.tool_sub_bar(ui);
-                self.save_options_sub_bar(ui);
+                self.tool_sub_bar(ui, compact);
+                self.save_options_sub_bar(ui, compact);
             }
         });
     }
@@ -2178,7 +2532,7 @@ impl ImageEditorApp {
                 session.set_preset(preset);
             }
         }
-        let (width, height) = session.dimensions();
+        let (width, height) = session.dimensions_for_rotation(self.document.rotation());
         ui.label(
             egui::RichText::new(format!(
                 "{}: {width} × {height} px",
@@ -2233,25 +2587,7 @@ impl ImageEditorApp {
     /// dan "Warna Lain..." (slider Merah/Hijau/Biru, tanpa label
     /// teknis U8/RGB mentah sebagai antarmuka utama), di samping
     /// tombol pipet (eyedropper) dengan preview warna real-time.
-    fn color_controls(&mut self, ui: &mut egui::Ui, pal: &Palette) {
-        const PRESETS: [(u8, u8, u8); 16] = [
-            (0x11, 0x18, 0x27),
-            (0xFF, 0xFF, 0xFF),
-            (0x6B, 0x72, 0x80),
-            (0xDC, 0x26, 0x26),
-            (0xEA, 0x58, 0x0C),
-            (0xF5, 0x9E, 0x0B),
-            (0xFA, 0xCC, 0x15),
-            (0x16, 0xA3, 0x4A),
-            (0x0F, 0x76, 0x6E),
-            (0x14, 0xB8, 0xA6),
-            (0x02, 0x84, 0xC7),
-            (0x1D, 0x4E, 0xD8),
-            (0x7C, 0x3A, 0xED),
-            (0xDB, 0x27, 0x77),
-            (0x92, 0x4D, 0x00),
-            (0xFE, 0xF0, 0x8A),
-        ];
+    fn color_controls(&mut self, ui: &mut egui::Ui, pal: &Palette, compact: bool) {
         let current = self.settings.color;
         let (rect, response) = ui.allocate_exact_size(egui::vec2(36.0, 32.0), egui::Sense::click());
         let painter = ui.painter();
@@ -2279,240 +2615,259 @@ impl ImageEditorApp {
                 "Warna objek baru / objek terpilih",
                 "Colour of new / selected objects",
             ));
-        ui.label(
-            egui::RichText::new(self.t("Warna", "Colour"))
-                .size(14.0)
-                .color(pal.muted),
-        );
+        if !compact {
+            ui.label(
+                egui::RichText::new(self.t("Warna", "Colour"))
+                    .size(14.0)
+                    .color(pal.muted),
+            );
+        }
         let mut picked: Option<EditorColor> = None;
         let mut show_custom = self.show_custom_color;
         let mut custom = [current.r, current.g, current.b];
         let mut custom_changed = false;
-        let mut hex_draft = self.hex_input.clone();
+        // Draft #HEX mengikuti warna aktif selama tidak sedang
+        // diketik, jadi popup utama selalu menunjukkan kode
+        // warna sekarang (S055).
+        let mut hex_draft = if self.subbar_text_focused {
+            self.hex_input.clone()
+        } else {
+            format!("#{:02X}{:02X}{:02X}", current.r, current.g, current.b)
+        };
         let mut hex_focused = false;
         let mut alpha = self.picker_alpha;
         let mut cancel_custom = false;
         let recent = self.recent_colors.clone();
         let pal2 = pal;
         let lang = self.language.clone();
-        egui::Popup::menu(&response)
-            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-            .show(|ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
-                for row in PRESETS.chunks(4) {
-                    ui.horizontal(|ui| {
-                        for &(r, g, b) in row {
-                            let (swatch, swatch_response) = ui
-                                .allocate_exact_size(egui::vec2(30.0, 30.0), egui::Sense::click());
-                            let active = current.r == r && current.g == g && current.b == b;
-                            let painter = ui.painter();
-                            painter.rect_filled(
-                                swatch,
-                                egui::CornerRadius::same(6),
-                                egui::Color32::from_rgb(r, g, b),
-                            );
-                            painter.rect_stroke(
-                                swatch,
-                                egui::CornerRadius::same(6),
-                                egui::Stroke::new(
-                                    if active { 3.0 } else { 1.0 },
-                                    if active {
-                                        TEAL_ACCENT
-                                    } else {
-                                        egui::Color32::from_rgb(0x9C, 0xA3, 0xAF)
-                                    },
-                                ),
-                                egui::StrokeKind::Inside,
-                            );
-                            if swatch_response
-                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .on_hover_text(format!("#{r:02X}{g:02X}{b:02X}"))
-                                .clicked()
-                            {
-                                picked = Some(EditorColor::rgb(r, g, b));
-                            }
+        let mut popup = egui::Popup::menu(&response)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+        if self.ci_scene.as_deref() == Some("color-picker") {
+            // Scene screenshot CI: popup + HSV + #HEX terbuka.
+            popup = popup.open(true);
+        }
+        popup.show(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+            for row in COLOR_PRESETS.chunks(4) {
+                ui.horizontal(|ui| {
+                    for &(r, g, b) in row {
+                        let (swatch, swatch_response) =
+                            ui.allocate_exact_size(egui::vec2(30.0, 30.0), egui::Sense::click());
+                        let active = current.r == r && current.g == g && current.b == b;
+                        let painter = ui.painter();
+                        painter.rect_filled(
+                            swatch,
+                            egui::CornerRadius::same(6),
+                            egui::Color32::from_rgb(r, g, b),
+                        );
+                        painter.rect_stroke(
+                            swatch,
+                            egui::CornerRadius::same(6),
+                            egui::Stroke::new(
+                                if active { 3.0 } else { 1.0 },
+                                if active {
+                                    TEAL_ACCENT
+                                } else {
+                                    egui::Color32::from_rgb(0x9C, 0xA3, 0xAF)
+                                },
+                            ),
+                            egui::StrokeKind::Inside,
+                        );
+                        if swatch_response
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(format!("#{r:02X}{g:02X}{b:02X}"))
+                            .clicked()
+                        {
+                            picked = Some(EditorColor::rgb(r, g, b));
                         }
-                    });
-                }
-                ui.separator();
+                    }
+                });
+            }
+            ui.separator();
+            // #HEX di popup utama (S055), bukan tersembunyi
+            // di dalam Warna Lain.
+            ui.horizontal(|ui| {
+                ui.label("#HEX");
+                let resp = ui.add_sized(
+                    egui::vec2(96.0, 28.0),
+                    egui::TextEdit::singleline(&mut hex_draft).hint_text("#RRGGBB"),
+                );
+                hex_focused = resp.has_focus();
                 if ui
-                    .button(crate::app::pick(&lang, "Warna Lain...", "More Colours..."))
+                    .button(crate::app::pick(&lang, "Terapkan", "Apply"))
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .clicked()
+                    && let Some((r, g, b)) = parse_hex_color(&hex_draft)
                 {
-                    show_custom = !show_custom;
+                    picked = Some(EditorColor::rgba(r, g, b, current.a));
                 }
-                if !recent.is_empty() {
-                    ui.label(crate::app::pick(&lang, "Terakhir dipakai", "Recently used"));
-                    ui.horizontal(|ui| {
-                        for color in &recent {
-                            let (swatch, resp) = ui
-                                .allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::click());
-                            ui.painter().rect_filled(
-                                swatch,
-                                egui::CornerRadius::same(5),
-                                editor_to_egui(*color),
-                            );
-                            if resp
-                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .on_hover_text(format!(
-                                    "#{:02X}{:02X}{:02X}",
-                                    color.r, color.g, color.b
-                                ))
-                                .clicked()
-                            {
-                                picked = Some(*color);
-                            }
+            });
+            ui.label(
+                egui::RichText::new(crate::app::pick(
+                    &lang,
+                    "Kode warna, mis. #14B8A6",
+                    "Colour code, e.g. #14B8A6",
+                ))
+                .size(12.0)
+                .color(pal2.muted),
+            );
+            if ui
+                .button(crate::app::pick(&lang, "Warna Lain...", "More Colours..."))
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked()
+            {
+                show_custom = !show_custom;
+            }
+            if !recent.is_empty() {
+                ui.label(crate::app::pick(&lang, "Terakhir dipakai", "Recently used"));
+                ui.horizontal(|ui| {
+                    for color in &recent {
+                        let (swatch, resp) =
+                            ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::click());
+                        ui.painter().rect_filled(
+                            swatch,
+                            egui::CornerRadius::same(5),
+                            editor_to_egui(*color),
+                        );
+                        if resp
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(format!(
+                                "#{:02X}{:02X}{:02X}",
+                                color.r, color.g, color.b
+                            ))
+                            .clicked()
+                        {
+                            picked = Some(*color);
                         }
-                    });
-                }
-                if show_custom {
-                    // RC10: kotak gradien HSV 2D (S horizontal, V vertikal).
-                    let (hue, sat, val) = rgb_to_hsv(custom[0], custom[1], custom[2]);
-                    let (box_rect, box_resp) = ui.allocate_exact_size(
-                        egui::vec2(168.0, 112.0),
-                        egui::Sense::click_and_drag(),
-                    );
-                    {
-                        let painter = ui.painter();
-                        let cols = 28;
-                        let rows = 18;
-                        for row in 0..rows {
-                            for col in 0..cols {
-                                let s_v = col as f32 / (cols - 1) as f32;
-                                let v_v = 1.0 - row as f32 / (rows - 1) as f32;
-                                let (r, g, b) = hsv_to_rgb(hue, s_v, v_v);
-                                let cell = egui::Rect::from_min_size(
-                                    egui::pos2(
-                                        box_rect.left()
-                                            + col as f32 * box_rect.width() / cols as f32,
-                                        box_rect.top()
-                                            + row as f32 * box_rect.height() / rows as f32,
-                                    ),
-                                    egui::vec2(
-                                        box_rect.width() / cols as f32 + 1.0,
-                                        box_rect.height() / rows as f32 + 1.0,
-                                    ),
-                                );
-                                painter.rect_filled(
-                                    cell,
-                                    egui::CornerRadius::ZERO,
-                                    egui::Color32::from_rgb(r, g, b),
-                                );
-                            }
-                        }
-                        let marker = egui::pos2(
-                            box_rect.left() + sat * box_rect.width(),
-                            box_rect.top() + (1.0 - val) * box_rect.height(),
-                        );
-                        painter.circle_stroke(
-                            marker,
-                            6.0,
-                            egui::Stroke::new(2.0, egui::Color32::WHITE),
-                        );
-                        painter.circle_stroke(
-                            marker,
-                            7.5,
-                            egui::Stroke::new(1.0, egui::Color32::BLACK),
-                        );
                     }
-                    if (box_resp.dragged() || box_resp.clicked())
-                        && let Some(pos) = box_resp.interact_pointer_pos()
-                    {
-                        let s_v = ((pos.x - box_rect.left()) / box_rect.width()).clamp(0.0, 1.0);
-                        let v_v =
-                            1.0 - ((pos.y - box_rect.top()) / box_rect.height()).clamp(0.0, 1.0);
-                        let (r, g, b) = hsv_to_rgb(hue, s_v, v_v);
-                        custom = [r, g, b];
-                        custom_changed = true;
-                    }
-                    // Slider Hue gradien pelangi.
-                    let (hue_rect, hue_resp) = ui.allocate_exact_size(
-                        egui::vec2(168.0, 18.0),
-                        egui::Sense::click_and_drag(),
-                    );
-                    {
-                        let painter = ui.painter();
-                        for i in 0..56 {
-                            let (r, g, b) = hsv_to_rgb(i as f32 * 360.0 / 56.0, 1.0, 1.0);
-                            let x = hue_rect.left() + i as f32 * hue_rect.width() / 56.0;
-                            painter.rect_filled(
-                                egui::Rect::from_min_size(
-                                    egui::pos2(x, hue_rect.top()),
-                                    egui::vec2(hue_rect.width() / 56.0 + 1.0, hue_rect.height()),
+                });
+            }
+            if show_custom {
+                // RC10: kotak gradien HSV 2D (S horizontal, V vertikal).
+                let (hue, sat, val) = rgb_to_hsv(custom[0], custom[1], custom[2]);
+                let (box_rect, box_resp) =
+                    ui.allocate_exact_size(egui::vec2(168.0, 112.0), egui::Sense::click_and_drag());
+                {
+                    let painter = ui.painter();
+                    let cols = 28;
+                    let rows = 18;
+                    for row in 0..rows {
+                        for col in 0..cols {
+                            let s_v = col as f32 / (cols - 1) as f32;
+                            let v_v = 1.0 - row as f32 / (rows - 1) as f32;
+                            let (r, g, b) = hsv_to_rgb(hue, s_v, v_v);
+                            let cell = egui::Rect::from_min_size(
+                                egui::pos2(
+                                    box_rect.left() + col as f32 * box_rect.width() / cols as f32,
+                                    box_rect.top() + row as f32 * box_rect.height() / rows as f32,
                                 ),
+                                egui::vec2(
+                                    box_rect.width() / cols as f32 + 1.0,
+                                    box_rect.height() / rows as f32 + 1.0,
+                                ),
+                            );
+                            painter.rect_filled(
+                                cell,
                                 egui::CornerRadius::ZERO,
                                 egui::Color32::from_rgb(r, g, b),
                             );
                         }
-                        let mx = hue_rect.left() + hue / 360.0 * hue_rect.width();
-                        painter.rect_stroke(
-                            egui::Rect::from_center_size(
-                                egui::pos2(mx, hue_rect.center().y),
-                                egui::vec2(8.0, 22.0),
+                    }
+                    let marker = egui::pos2(
+                        box_rect.left() + sat * box_rect.width(),
+                        box_rect.top() + (1.0 - val) * box_rect.height(),
+                    );
+                    painter.circle_stroke(
+                        marker,
+                        6.0,
+                        egui::Stroke::new(2.0, egui::Color32::WHITE),
+                    );
+                    painter.circle_stroke(
+                        marker,
+                        7.5,
+                        egui::Stroke::new(1.0, egui::Color32::BLACK),
+                    );
+                }
+                if (box_resp.dragged() || box_resp.clicked())
+                    && let Some(pos) = box_resp.interact_pointer_pos()
+                {
+                    let s_v = ((pos.x - box_rect.left()) / box_rect.width()).clamp(0.0, 1.0);
+                    let v_v = 1.0 - ((pos.y - box_rect.top()) / box_rect.height()).clamp(0.0, 1.0);
+                    let (r, g, b) = hsv_to_rgb(hue, s_v, v_v);
+                    custom = [r, g, b];
+                    custom_changed = true;
+                }
+                // Slider Hue gradien pelangi.
+                let (hue_rect, hue_resp) =
+                    ui.allocate_exact_size(egui::vec2(168.0, 18.0), egui::Sense::click_and_drag());
+                {
+                    let painter = ui.painter();
+                    for i in 0..56 {
+                        let (r, g, b) = hsv_to_rgb(i as f32 * 360.0 / 56.0, 1.0, 1.0);
+                        let x = hue_rect.left() + i as f32 * hue_rect.width() / 56.0;
+                        painter.rect_filled(
+                            egui::Rect::from_min_size(
+                                egui::pos2(x, hue_rect.top()),
+                                egui::vec2(hue_rect.width() / 56.0 + 1.0, hue_rect.height()),
                             ),
-                            egui::CornerRadius::same(3),
-                            egui::Stroke::new(2.0, egui::Color32::WHITE),
-                            egui::StrokeKind::Outside,
+                            egui::CornerRadius::ZERO,
+                            egui::Color32::from_rgb(r, g, b),
                         );
                     }
-                    if (hue_resp.dragged() || hue_resp.clicked())
-                        && let Some(pos) = hue_resp.interact_pointer_pos()
-                    {
-                        let new_hue =
-                            ((pos.x - hue_rect.left()) / hue_rect.width()).clamp(0.0, 1.0) * 360.0;
-                        let (r, g, b) = hsv_to_rgb(new_hue, sat.max(0.01), val.max(0.01));
-                        custom = [r, g, b];
-                        custom_changed = true;
-                    }
-                    for (index, label) in ["R", "G", "B"].iter().enumerate() {
-                        ui.horizontal(|ui| {
-                            ui.add_sized(egui::vec2(20.0, 24.0), egui::Label::new(*label));
-                            let mut v = custom[index] as f32;
-                            let (changed, _) = contrast_slider(ui, pal2, &mut v, 0.0, 255.0, 110.0);
-                            if changed {
-                                custom[index] = v.round().clamp(0.0, 255.0) as u8;
-                                custom_changed = true;
-                            }
-                            ui.label(format!("{}", custom[index]));
-                        });
-                    }
+                    let mx = hue_rect.left() + hue / 360.0 * hue_rect.width();
+                    painter.rect_stroke(
+                        egui::Rect::from_center_size(
+                            egui::pos2(mx, hue_rect.center().y),
+                            egui::vec2(8.0, 22.0),
+                        ),
+                        egui::CornerRadius::same(3),
+                        egui::Stroke::new(2.0, egui::Color32::WHITE),
+                        egui::StrokeKind::Outside,
+                    );
+                }
+                if (hue_resp.dragged() || hue_resp.clicked())
+                    && let Some(pos) = hue_resp.interact_pointer_pos()
+                {
+                    let new_hue =
+                        ((pos.x - hue_rect.left()) / hue_rect.width()).clamp(0.0, 1.0) * 360.0;
+                    let (r, g, b) = hsv_to_rgb(new_hue, sat.max(0.01), val.max(0.01));
+                    custom = [r, g, b];
+                    custom_changed = true;
+                }
+                for (index, label) in ["R", "G", "B"].iter().enumerate() {
                     ui.horizontal(|ui| {
-                        ui.add_sized(
-                            egui::vec2(52.0, 24.0),
-                            egui::Label::new(crate::app::pick(&lang, "Opasitas", "Opacity")),
-                        );
-                        let (changed, _) = contrast_slider(ui, pal2, &mut alpha, 0.0, 255.0, 110.0);
+                        ui.add_sized(egui::vec2(20.0, 24.0), egui::Label::new(*label));
+                        let mut v = custom[index] as f32;
+                        let (changed, _) = contrast_slider(ui, pal2, &mut v, 0.0, 255.0, 110.0);
                         if changed {
+                            custom[index] = v.round().clamp(0.0, 255.0) as u8;
                             custom_changed = true;
                         }
-                        ui.label(format!("{:.0}%", alpha / 255.0 * 100.0));
-                    });
-                    ui.horizontal(|ui| {
-                        let resp = ui.add_sized(
-                            egui::vec2(96.0, 28.0),
-                            egui::TextEdit::singleline(&mut hex_draft).hint_text("#RRGGBB"),
-                        );
-                        hex_focused = resp.has_focus();
-                        if ui
-                            .button(crate::app::pick(&lang, "Terapkan", "Apply"))
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .clicked()
-                            && let Some((r, g, b)) = parse_hex_color(&hex_draft)
-                        {
-                            custom = [r, g, b];
-                            custom_changed = true;
-                        }
-                        if ui
-                            .button(crate::app::pick(&lang, "Batal", "Cancel"))
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .clicked()
-                        {
-                            cancel_custom = true;
-                        }
+                        ui.label(format!("{}", custom[index]));
                     });
                 }
-            });
+                ui.horizontal(|ui| {
+                    ui.add_sized(
+                        egui::vec2(52.0, 24.0),
+                        egui::Label::new(crate::app::pick(&lang, "Opasitas", "Opacity")),
+                    );
+                    let (changed, _) = contrast_slider(ui, pal2, &mut alpha, 0.0, 255.0, 110.0);
+                    if changed {
+                        custom_changed = true;
+                    }
+                    ui.label(format!("{:.0}%", alpha / 255.0 * 100.0));
+                });
+                ui.horizontal(|ui| {
+                    if ui
+                        .button(crate::app::pick(&lang, "Batal", "Cancel"))
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        cancel_custom = true;
+                    }
+                });
+            }
+        });
         if show_custom && !self.show_custom_color {
             self.color_before_custom = Some(current);
             self.hex_input = format!("#{:02X}{:02X}{:02X}", current.r, current.g, current.b);
@@ -2553,7 +2908,16 @@ impl ImageEditorApp {
         if self.action_button(
             ui,
             eyedropper_label,
-            egui::vec2(if self.eyedropper_active { 118.0 } else { 76.0 }, 32.0),
+            egui::vec2(
+                if self.eyedropper_active {
+                    if compact { 104.0 } else { 118.0 }
+                } else if compact {
+                    68.0
+                } else {
+                    76.0
+                },
+                32.0,
+            ),
             if self.eyedropper_active { 1 } else { 0 },
             true,
             self.t(
@@ -2596,11 +2960,11 @@ impl ImageEditorApp {
         }
     }
 
-    fn tool_sub_bar(&mut self, ui: &mut egui::Ui) {
+    fn tool_sub_bar(&mut self, ui: &mut egui::Ui, compact: bool) {
         let pal = palette(ui.visuals().dark_mode);
         let lang = self.language.clone();
         // RC9 1.3: preset swatches + Warna Lain... + eyedropper.
-        self.color_controls(ui, &pal);
+        self.color_controls(ui, &pal, compact);
         ui.separator();
 
         match self.tool {
@@ -2611,7 +2975,7 @@ impl ImageEditorApp {
                 if self.action_button(
                     ui,
                     self.t("Putar 90°", "Rotate 90°"),
-                    egui::vec2(88.0, 32.0),
+                    egui::vec2(if compact { 76.0 } else { 88.0 }, 32.0),
                     0,
                     true,
                     self.t("Putar gambar 90 derajat", "Rotate image 90 degrees"),
@@ -2623,7 +2987,7 @@ impl ImageEditorApp {
                 if self.action_button(
                     ui,
                     "Flip H",
-                    egui::vec2(68.0, 32.0),
+                    egui::vec2(if compact { 60.0 } else { 68.0 }, 32.0),
                     0,
                     true,
                     self.t("Balik horizontal", "Flip horizontally"),
@@ -2635,7 +2999,7 @@ impl ImageEditorApp {
                 if self.action_button(
                     ui,
                     "Flip V",
-                    egui::vec2(68.0, 32.0),
+                    egui::vec2(if compact { 60.0 } else { 68.0 }, 32.0),
                     0,
                     true,
                     self.t("Balik vertikal", "Flip vertically"),
@@ -2648,7 +3012,7 @@ impl ImageEditorApp {
                 if self.action_button(
                     ui,
                     self.t("Hapus Objek", "Delete Object"),
-                    egui::vec2(112.0, 32.0),
+                    egui::vec2(if compact { 104.0 } else { 112.0 }, 32.0),
                     0,
                     has_selection,
                     self.t(
@@ -2663,7 +3027,7 @@ impl ImageEditorApp {
                 if self.action_button(
                     ui,
                     "⧉",
-                    egui::vec2(40.0, 32.0),
+                    egui::vec2(if compact { 36.0 } else { 40.0 }, 32.0),
                     0,
                     has_selection,
                     self.t("Duplikat objek (Ctrl+D)", "Duplicate object (Ctrl+D)"),
@@ -2675,7 +3039,7 @@ impl ImageEditorApp {
                 if self.action_button(
                     ui,
                     "↑",
-                    egui::vec2(34.0, 32.0),
+                    egui::vec2(if compact { 30.0 } else { 34.0 }, 32.0),
                     0,
                     has_selection,
                     self.t("Layer naik (PageUp)", "Bring forward (PageUp)"),
@@ -2687,7 +3051,7 @@ impl ImageEditorApp {
                 if self.action_button(
                     ui,
                     "↓",
-                    egui::vec2(34.0, 32.0),
+                    egui::vec2(if compact { 30.0 } else { 34.0 }, 32.0),
                     0,
                     has_selection,
                     self.t("Layer turun (PageDown)", "Send backward (PageDown)"),
@@ -2699,7 +3063,7 @@ impl ImageEditorApp {
                 // RC10: stempel vektor di tengah gambar.
                 let mut stamp_pick: Option<StampKind> = None;
                 egui::ComboBox::from_id_salt("editor-stamp")
-                    .width(96.0)
+                    .width(if compact { 84.0 } else { 96.0 })
                     .selected_text(self.t("Stempel", "Stamp"))
                     .show_ui(ui, |ui| {
                         for kind in [
@@ -3099,11 +3463,11 @@ impl ImageEditorApp {
         self.mark_objects_dirty(ctx);
     }
 
-    fn save_options_sub_bar(&mut self, ui: &mut egui::Ui) {
+    fn save_options_sub_bar(&mut self, ui: &mut egui::Ui, compact: bool) {
         let lang = self.language.clone();
         let pal = palette(ui.visuals().dark_mode);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
+            ui.spacing_mut().item_spacing.x = if compact { 6.0 } else { 8.0 };
             // Right-to-left: first added sits furthest right.
             if ui
                 .checkbox(
@@ -3123,7 +3487,7 @@ impl ImageEditorApp {
             if self.action_button(
                 ui,
                 "Padding",
-                egui::vec2(84.0, 32.0),
+                egui::vec2(if compact { 72.0 } else { 84.0 }, 32.0),
                 if padding_on { 1 } else { 0 },
                 true,
                 self.t("Padding 24 px + bingkai teal", "24 px padding + teal frame"),
@@ -3146,7 +3510,14 @@ impl ImageEditorApp {
                     // (slider custom yang sama dengan Tebal), bukan
                     // kapsul putih slider bawaan.
                     let mut quality = self.jpeg_quality as f32;
-                    let (changed, _) = contrast_slider(ui, &pal, &mut quality, 95.0, 100.0, 110.0);
+                    let (changed, _) = contrast_slider(
+                        ui,
+                        &pal,
+                        &mut quality,
+                        95.0,
+                        100.0,
+                        if compact { 88.0 } else { 110.0 },
+                    );
                     if changed {
                         self.jpeg_quality = quality.round().clamp(95.0, 100.0) as u8;
                         let ctx = ui.ctx().clone();
@@ -3176,7 +3547,7 @@ impl ImageEditorApp {
             }
             let previous = self.format;
             egui::ComboBox::from_id_salt("editor-format")
-                .width(84.0)
+                .width(if compact { 72.0 } else { 84.0 })
                 .selected_text(match self.format {
                     ImageFormat::Png => "PNG",
                     ImageFormat::Jpeg => "JPEG",
@@ -3531,7 +3902,11 @@ fn contrast_slider(
     let t = ((*value - min_v) / (max_v - min_v)).clamp(0.0, 1.0);
     let thumb_x = slider_rect.left() + 9.0 + t * (slider_rect.width() - 18.0).max(1.0);
     let filled = egui::Rect::from_min_max(track.min, egui::pos2(thumb_x, track.bottom()));
-    painter.rect_filled(filled, egui::CornerRadius::same(3), TEAL);
+    painter.rect_filled(
+        filled,
+        egui::CornerRadius::same(3),
+        editor_to_egui(slider_fill_color(pal.dark)),
+    );
     let thumb_center = egui::pos2(thumb_x, cy);
     painter.circle_filled(thumb_center, 9.0, pal.text);
     painter.circle_stroke(thumb_center, 9.0, egui::Stroke::new(2.5, pal.surface));
@@ -3580,8 +3955,6 @@ impl ImageEditorApp {
             )
             .show(ui, |ui| {
                 let ctx = ui.ctx().clone();
-                self.refresh_textures(&ctx);
-
                 let available = ui.available_size();
                 let (image_width, image_height) = if self.crop.is_some() {
                     (self.base.width, self.base.height)
@@ -3593,10 +3966,26 @@ impl ImageEditorApp {
                     .clamp(0.01, 4.0);
                 let px = self.zoom.map(|z| z.clamp(0.1, 8.0)).unwrap_or(fit);
                 self.last_effective_scale = px;
+                // Preview tajam 3.1: NEAREST/pixel-grid pada
+                // zoom >=100%, LINEAR hanya di bawahnya. Ganti
+                // filter hanya saat melintasi ambang: tekstur
+                // diunggah ulang sekali, bukan tiap frame.
+                let nearest = preview_uses_nearest(px);
+                if nearest != self.preview_nearest {
+                    self.preview_nearest = nearest;
+                    self.texture_dirty = true;
+                    self.base_texture = None;
+                    self.censor_revision = None;
+                    self.rotated_revision = None;
+                }
+                self.refresh_textures(&ctx);
                 let canvas_size = egui::vec2(image_width as f32 * px, image_height as f32 * px);
                 let (rect, response) =
                     ui.allocate_exact_size(available, egui::Sense::click_and_drag());
-                let origin = rect.center() - canvas_size / 2.0 + self.pan;
+                // Origin dibulatkan ke piksel bulat agar teks
+                // screenshot tidak burik oleh offset sub-piksel.
+                let raw_origin = rect.center() - canvas_size / 2.0 + self.pan;
+                let origin = egui::pos2(raw_origin.x.round(), raw_origin.y.round());
                 let image_rect = egui::Rect::from_min_size(origin, canvas_size);
                 let padding = self.document.padding();
                 let view = View {
@@ -3675,12 +4064,14 @@ impl ImageEditorApp {
                     &rendered.rgba,
                 );
                 match &mut self.texture {
-                    Some(texture) => texture.set(image, egui::TextureOptions::LINEAR),
+                    Some(texture) => {
+                        texture.set(image, preview_texture_options(self.preview_nearest))
+                    }
                     None => {
                         self.texture = Some(ctx.load_texture(
                             "luke-capture-editor-base",
                             image,
-                            egui::TextureOptions::LINEAR,
+                            preview_texture_options(self.preview_nearest),
                         ));
                     }
                 }
@@ -3695,7 +4086,7 @@ impl ImageEditorApp {
             self.base_texture = Some(ctx.load_texture(
                 "luke-capture-editor-full-base",
                 image,
-                egui::TextureOptions::LINEAR,
+                preview_texture_options(self.preview_nearest),
             ));
         }
     }
@@ -3892,7 +4283,7 @@ impl ImageEditorApp {
             );
         }
         // Result size chip.
-        let (width, height) = session.dimensions();
+        let (width, height) = session.dimensions_for_rotation(self.document.rotation());
         let label = format!("{width} × {height}");
         let font = egui::FontId::new(13.0, egui::FontFamily::Proportional);
         let galley = painter.layout_no_wrap(label, font, egui::Color32::WHITE);
@@ -3983,10 +4374,27 @@ impl ImageEditorApp {
             if self.eyedropper_active {
                 self.eyedropper_preview = self.sample_at_screen(view, pos);
             }
-            if (pressed && (!space_down || typing)) || middle_pressed {
-                self.canvas_press(&ctx, view, pos, middle_pressed || (space_down && !typing));
+            // B05-N1: kondisi lama mengecualikan press saat
+            // Space ditahan sehingga Space+Drag tidak pernah
+            // memulai pan. Press selalu diproses; pan ditentukan
+            // canvas_press_is_pan.
+            if pressed || middle_pressed {
+                self.canvas_press(
+                    &ctx,
+                    view,
+                    pos,
+                    canvas_press_is_pan(middle_pressed, space_down, typing),
+                );
             }
-            self.update_cursor(&ctx, view, pos);
+            if space_down && !typing {
+                ctx.set_cursor_icon(if self.drag.as_ref().is_some_and(|drag| drag.panning) {
+                    egui::CursorIcon::Grabbing
+                } else {
+                    egui::CursorIcon::Grab
+                });
+            } else {
+                self.update_cursor(&ctx, view, pos);
+            }
         }
         if hover.is_none() || hover.is_some_and(|pos| !canvas_rect.contains(pos)) {
             self.eyedropper_preview = None;
@@ -4503,9 +4911,10 @@ fn draw_checkerboard(painter: &egui::Painter, rect: egui::Rect, pal: &Palette) {
     }
 }
 
-/// Vector preview of one object. Export rasterises the same shape in
-/// `editor_image::render`; preview text uses a real font, export block
-/// glyphs (pre-existing, documented difference).
+/// Vector preview of one object. Export rasterises the same
+/// shape in `editor_image::render`; preview and export text
+/// both use the registered system font family (Segoe UI /
+/// Georgia / Consolas), export via a GDI coverage mask.
 fn draw_shape(
     painter: &egui::Painter,
     view: &View,
@@ -4590,11 +4999,7 @@ fn draw_shape(
             style,
         } => {
             let pos = view.doc_to_screen(*position);
-            let family = match style.family {
-                FontFamily::Sans => egui::FontFamily::Proportional,
-                FontFamily::Serif => egui::FontFamily::Name("Georgia".into()),
-                FontFamily::Mono => egui::FontFamily::Monospace,
-            };
+            let family = editor_font_family(style.family);
             let font = egui::FontId::new((font_size * factor).max(6.0), family);
             let galley = painter.layout_no_wrap(text.clone(), font.clone(), color);
             if let Some(background) = background {
@@ -4795,6 +5200,69 @@ fn draw_shape(
     }
 }
 
+impl ImageEditorApp {
+    /// Scene screenshot CI (env LUKE_CAPTURE_EDITOR_CI_SCENE),
+    /// diterapkan sekali pada frame pertama:
+    /// - `select`: mode Select, objek terpilih, Hapus Objek aktif.
+    /// - `inline-text`: edit teks inline, Latar OFF (transparan).
+    /// - `color-picker`: popup warna terbuka, HSV + #HEX tampil.
+    ///
+    /// Tanpa env ini tidak ada perubahan perilaku sama sekali.
+    fn apply_ci_scene(&mut self) {
+        if self.ci_scene_applied {
+            return;
+        }
+        self.ci_scene_applied = true;
+        let Some(scene) = self.ci_scene.clone() else {
+            return;
+        };
+        let (doc_w, doc_h) = self.document.document_dimensions();
+        let (w, h) = (doc_w as f32, doc_h as f32);
+        match scene.as_str() {
+            "select" => {
+                self.tool = EditorTool::Select;
+                self.document.add_object(
+                    Shape::Rectangle {
+                        rect: RectF::new(w * 0.25, h * 0.25, w * 0.4, h * 0.4),
+                        filled: false,
+                    },
+                    EditorColor::rgb(0xDC, 0x26, 0x26),
+                    4.0,
+                );
+            }
+            "inline-text" => {
+                self.tool = EditorTool::Text;
+                self.settings.text_background = false;
+                self.settings.color = EditorColor::BLACK;
+                self.settings.font_size = 36.0;
+                self.document.add_object(
+                    Shape::Text {
+                        position: Point::new(w * 0.2, h * 0.3),
+                        text: "Teks inline".to_string(),
+                        font_size: 36.0,
+                        background: None,
+                        style: self.settings.text_style,
+                    },
+                    EditorColor::BLACK,
+                    1.0,
+                );
+                self.begin_inline_text(false);
+            }
+            "color-picker" => {
+                self.tool = EditorTool::Select;
+                self.show_custom_color = true;
+                let current = self.settings.color;
+                self.hex_input = format!("#{:02X}{:02X}{:02X}", current.r, current.g, current.b);
+            }
+            _ => return,
+        }
+        // Scene CI bukan perubahan pengguna: jangan memicu
+        // dialog konfirmasi tutup saat workflow menutup jendela.
+        self.saved_revision = self.document.revision();
+        self.source_is_temp = false;
+    }
+}
+
 // ---------------------------------------------------------------------------
 // eframe::App
 // ---------------------------------------------------------------------------
@@ -4815,6 +5283,7 @@ impl eframe::App for ImageEditorApp {
             ));
         }
         self.apply_style(&ctx);
+        self.apply_ci_scene();
         self.handle_shortcuts(&ctx);
 
         // S6: debounced (350 ms) background-thread size estimate.
@@ -4848,5 +5317,19 @@ impl eframe::App for ImageEditorApp {
         self.sub_bar(ui);
         self.status_bar(ui);
         self.canvas(ui);
+    }
+}
+
+#[cfg(test)]
+mod rc11_windows_tests {
+    use super::*;
+
+    #[test]
+    fn swatch_preset_tetap_16_dan_unik() {
+        assert_eq!(COLOR_PRESETS.len(), 16);
+        let mut sorted = COLOR_PRESETS.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted.len(), 16, "swatch tidak boleh duplikat");
     }
 }

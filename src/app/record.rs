@@ -5,10 +5,10 @@
 
 use super::windows::{
     ActionCopy, HubIcon, action_dialog, action_dialog_with_copy, apply_design, capture_gdi_cursor,
-    centered_column, clear_zoom_markers, copy_text_to_clipboard, dpi_scale, hub_button_state,
-    last_save_dir_or, list_monitors, load_ui_prefs, move_file_with_fallback, read_zoom_markers,
-    run_countdown, save_as_dialog, scaled, segoe_font, spawn_mode, spawn_mode_args_list, toast, tr,
-    ui_language, unix_ms_now, virtual_screen_rect,
+    centered_column, clear_zoom_markers, copy_text_to_clipboard, dpi_scale, dpi_scale_for,
+    hub_button_state, last_save_dir_or, list_monitors, load_ui_prefs, move_file_with_fallback,
+    read_zoom_markers, run_countdown, save_as_dialog, scaled, segoe_font, spawn_mode,
+    spawn_mode_args_list, toast, tr, ui_language, unix_ms_now, virtual_screen_rect,
 };
 use crate::audio::windows::WasapiCapture;
 use crate::audio::{
@@ -49,7 +49,9 @@ struct RecordState {
     /// capture, audio, dan timer toolbar (dulu tiap thread
     /// menghitung sendiri dan toolbar tidak mengurangi jeda).
     paused_total_ms: AtomicU64,
-    pause_started_ms: AtomicU64,
+    /// Tick QPC saat jeda dimulai (0 = tidak jeda). QPC kebal
+    /// lompatan jam dinding/NTP (RC11).
+    pause_started_qpc: AtomicU64,
     system_audio: AtomicBool,
     microphone: AtomicBool,
     frames: AtomicU64,
@@ -107,6 +109,10 @@ fn qpc_now() -> i64 {
     counter
 }
 
+fn qpc_ticks_to_ms(ticks: u64) -> u64 {
+    (ticks as u128 * 1_000 / qpc_frequency().max(1) as u128) as u64
+}
+
 impl RecordState {
     fn wait_for_gate(&self) -> bool {
         loop {
@@ -144,25 +150,30 @@ impl RecordState {
     }
 
     fn toggle_pause(&self) {
-        let now = unix_ms_now();
+        // RC11: pause_started memakai QPC, bukan unix_ms_now,
+        // agar lompatan jam NTP tidak menggeser timer/PTS.
+        let now = qpc_now().max(0) as u64;
         if self.paused.load(Ordering::Relaxed) {
-            let started = self.pause_started_ms.swap(0, Ordering::Relaxed);
+            let started = self.pause_started_qpc.swap(0, Ordering::Relaxed);
             if started > 0 {
-                self.paused_total_ms
-                    .fetch_add(now.saturating_sub(started), Ordering::Relaxed);
+                self.paused_total_ms.fetch_add(
+                    qpc_ticks_to_ms(now.saturating_sub(started)),
+                    Ordering::Relaxed,
+                );
             }
             self.paused.store(false, Ordering::Relaxed);
         } else {
-            self.pause_started_ms.store(now, Ordering::Relaxed);
+            self.pause_started_qpc.store(now, Ordering::Relaxed);
             self.paused.store(true, Ordering::Relaxed);
         }
     }
 
     fn paused_total(&self) -> Duration {
         let mut total = self.paused_total_ms.load(Ordering::Relaxed);
-        let started = self.pause_started_ms.load(Ordering::Relaxed);
+        let started = self.pause_started_qpc.load(Ordering::Relaxed);
         if started > 0 {
-            total += unix_ms_now().saturating_sub(started);
+            let now = qpc_now().max(0) as u64;
+            total += qpc_ticks_to_ms(now.saturating_sub(started));
         }
         Duration::from_millis(total)
     }
@@ -437,17 +448,22 @@ fn run_record_inner(args: &[String]) -> Result<(), String> {
         // SAFETY: objek kernel bernama Local\ milik sesi pengguna; handle ditutup pada jalur yang sama, tanpa berbagi pointer.
         let pace_timer = unsafe { CreateWaitableTimerW(None, false, None).ok() };
         let mut drop_armed_seen = false;
-        let mut pause_started: Option<Instant> = None;
+        let mut pause_started: Option<i64> = None; // tick QPC (RC11)
         let mut capture_error_logged = false;
         let mut consecutive_errors: u32 = 0;
         // Epoch PTS: timestamp frame pertama yang benar-benar
         // terkirim menjadi 0, sehingga stall inisialisasi tidak
         // menggeser timeline/durasi hasil.
         let mut epoch_hns: Option<i64> = None;
+        // RC11 B07-N2/N6: log berkala fps efektif + skipped +
+        // reopen agar burik/patah-patah terdiagnosis dari log.
+        let mut last_stats_log = Instant::now();
+        let mut frames_at_last_log: u64 = 0;
+        let mut active_at_last_log = Duration::ZERO;
         while !capture_state.stop.load(Ordering::Relaxed) {
             if capture_state.paused.load(Ordering::Relaxed) {
                 if pause_started.is_none() {
-                    pause_started = Some(Instant::now());
+                    pause_started = Some(qpc_now());
                 }
                 pace_wait(pace_timer, Duration::from_millis(50));
                 continue;
@@ -463,6 +479,24 @@ fn run_record_inner(args: &[String]) -> Result<(), String> {
                 // slot pada poll berikutnya.
                 drop_armed_seen = true;
                 pacer.reset();
+            }
+            if last_stats_log.elapsed() >= Duration::from_secs(10) {
+                let frames_now = capture_state.frames.load(Ordering::Relaxed);
+                let active_now = capture_state.active_elapsed();
+                let window = active_now.saturating_sub(active_at_last_log).as_secs_f64();
+                let fps_efektif = if window > 0.0 {
+                    frames_now.saturating_sub(frames_at_last_log) as f64 / window
+                } else {
+                    0.0
+                };
+                crate::logging::log(&format!(
+                    "record stats fps_efektif={fps_efektif:.1} skipped_slots={} reopen_count={} frames={frames_now}",
+                    pacer.skipped_total(),
+                    session.reopen_count()
+                ));
+                last_stats_log = Instant::now();
+                frames_at_last_log = frames_now;
+                active_at_last_log = active_now;
             }
             let active = capture_state.active_elapsed();
             let active_hns = active.as_nanos() as i64 / 100;
@@ -557,11 +591,19 @@ fn run_record_inner(args: &[String]) -> Result<(), String> {
                 let _ = CloseHandle(timer);
             }
         }
+        let total_frames = capture_state.frames.load(Ordering::Relaxed);
+        let total_active = capture_state.active_elapsed().as_secs_f64();
+        let fps_efektif = if total_active > 0.0 {
+            total_frames as f64 / total_active
+        } else {
+            0.0
+        };
         crate::logging::log(&format!(
-            "record capture done conversions={} idle_reuses={} skipped_slots={} dropped_counted={}",
+            "record capture done fps_efektif={fps_efektif:.1} conversions={} idle_reuses={} skipped_slots={} reopen_count={} dropped_counted={}",
             cache.conversions(),
             cache.reuses(),
             pacer.skipped_total(),
+            session.reopen_count(),
             capture_state.dropped_count()
         ));
         Ok(())
@@ -668,7 +710,7 @@ fn run_record_inner(args: &[String]) -> Result<(), String> {
         if !audio_state.wait_for_gate() {
             return;
         }
-        let mut pause_started: Option<Instant> = None;
+        let mut pause_started: Option<i64> = None; // tick QPC (RC11)
         let mut frames_written: u64 = 0;
         // RC8 1.2: sampel hasil mix yang belum terkirim disimpan
         // untuk iterasi berikutnya, tidak dipotong/dibuang.
@@ -678,7 +720,7 @@ fn run_record_inner(args: &[String]) -> Result<(), String> {
         while !audio_state.stop.load(Ordering::Relaxed) {
             if audio_state.paused.load(Ordering::Relaxed) {
                 if pause_started.is_none() {
-                    pause_started = Some(Instant::now());
+                    pause_started = Some(qpc_now());
                 }
                 // Kuras paket WASAPI selama jeda agar audio lama
                 // tidak meledak masuk sesudah Resume.
@@ -870,12 +912,75 @@ fn run_record_inner(args: &[String]) -> Result<(), String> {
             }
             std::thread::sleep(Duration::from_millis(20));
         }
-        // RC10: lepas antarmuka WASAPI dulu, lalu CoUninitialize
-        // berpasangan untuk tiap init_com yang sukses di thread ini.
+        // RC11 B08-N2: Stop wajib menguras paket WASAPI terakhir
+        // + ekor resampler (stop_and_flush) SEBELUM sender audio
+        // drop, agar encoder menerima ekor itu sebelum finalize.
+        // Hanya sumber yang aktif: sumber nonaktif tidak dibaca
+        // selama rekam, ekornya basi dan tidak boleh masuk mix.
+        let system_tail = if audio_state.system_audio.load(Ordering::Relaxed) {
+            system
+                .as_ref()
+                .map(|capture| capture.stop_and_flush())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let mut mic_tail = if audio_state.microphone.load(Ordering::Relaxed) {
+            microphone
+                .as_ref()
+                .map(|capture| capture.stop_and_flush())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        if microphone_agc_enabled && !microphone_settings.muted {
+            mic_agc.process(&mut mic_tail, microphone_settings.effective_gain());
+        }
+        let mixed_tail = mix_system_and_microphone(
+            Some(&system_tail),
+            Some(&mic_tail),
+            system_settings,
+            microphone_settings,
+        );
+        sample_queue.push(&mixed_tail);
+        // Kirim sampai tepat akhir timeline aktif (jeda tidak
+        // dihitung): ekor resampler + backlog antrean terkirim,
+        // audio sesudah titik Stop/jeda tidak memanjangkan hasil.
+        // take_frames mengisi silence bila antrean kurang, jadi
+        // durasi audio = durasi aktif persis. Send memblokir
+        // (bukan try_send): encoder masih hidup selama sender ini
+        // ada; bila encoder sudah mati, send Err dan berhenti.
+        let final_target_frames = (audio_state.active_elapsed().as_secs_f64() * 48_000.0) as u64;
+        while frames_written < final_target_frames {
+            let needed = (final_target_frames - frames_written).min(4_800) as usize;
+            let stereo = sample_queue.take_frames(needed);
+            let pcm16 = f32_slice_to_i16(&stereo);
+            let mut pcm = Vec::with_capacity(pcm16.len() * 2);
+            for sample in pcm16 {
+                pcm.extend_from_slice(&sample.to_le_bytes());
+            }
+            let timestamp = canonical_audio_timestamp_hns(frames_written);
+            if audio_sender
+                .send(Packet::Audio {
+                    pcm,
+                    timestamp_hns: timestamp,
+                })
+                .is_err()
+            {
+                break;
+            }
+            frames_written += needed as u64;
+        }
+        crate::logging::log(&format!(
+            "record audio stop: ekor sistem {} frame, ekor mic {} frame, total terkirim {frames_written} frame",
+            system_tail.len() / 2,
+            mic_tail.len() / 2
+        ));
+        // RC11 B08-N3: ComGuard RAII di dalam WasapiCapture yang
+        // berpasangan sendiri; uninit manual lama dihapus (no-op
+        // dan meng-uninitialize apartment pemanggil bila nyata).
         drop(system);
         drop(microphone);
-        crate::audio::windows::uninit_com();
-        crate::audio::windows::uninit_com();
     });
 
     let stop_event_state = state.clone();
@@ -1418,6 +1523,10 @@ pub fn run_trim_test(mp4: PathBuf) -> Result<(), String> {
 /// seperti pasca-Stop. Berkas sumber tidak diubah sampai pengguna
 /// memilih Simpan/Simpan Sebagai/Buang di layar Review.
 pub fn run_review_file(path: PathBuf, saved: bool) -> Result<(), String> {
+    // Screenshot CI RC11: LUKE_CAPTURE_CI_REVIEW_SAVED=1 membuka
+    // Review dalam keadaan tersimpan (tepat satu baris
+    // "Tersimpan:") tanpa perlu klik Simpan dulu.
+    let saved = saved || std::env::var_os("LUKE_CAPTURE_CI_REVIEW_SAVED").is_some_and(|v| v == "1");
     if !path.is_file() {
         return Err(format!(
             "{}: {}",
@@ -1564,6 +1673,14 @@ fn review_recording(
         finished: false,
         copied: super::CopiedFeedback::new(),
         applied_dark: None,
+        duration: Duration::from_secs_f64(validation.duration_seconds().max(0.0)),
+        reader: None,
+        audio: None,
+        playing: false,
+        playhead: Duration::ZERO,
+        play_anchor: None,
+        volume_percent: 100,
+        last_frame_fetch: None,
     };
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Glow,
@@ -1618,6 +1735,15 @@ struct ReviewApp {
     /// Umpan balik hijau "✓ Tersalin!" tombol Salin Path.
     copied: super::CopiedFeedback,
     applied_dark: Option<bool>,
+    // RC11 inline playback di jendela Review yang sama.
+    duration: Duration,
+    reader: Option<crate::editor_video::windows_reader::SourceReader>,
+    audio: Option<crate::editor_video::windows_audio_preview::AudioPreview>,
+    playing: bool,
+    playhead: Duration,
+    play_anchor: Option<Instant>,
+    volume_percent: u32,
+    last_frame_fetch: Option<Instant>,
 }
 
 impl ReviewApp {
@@ -1626,6 +1752,7 @@ impl ReviewApp {
     }
 
     fn save_to(&mut self, chosen: PathBuf) {
+        self.stop_playback();
         let source = self.current_path().to_path_buf();
         if chosen == source {
             self.status = tr(
@@ -1647,7 +1774,10 @@ impl ReviewApp {
                 }
                 write_sidecar(&chosen, &self.telemetry);
                 self.saved_path = Some(chosen.clone());
-                self.status = format!("{}: {}", tr("Tersimpan", "Saved"), chosen.display());
+                // RC11: baris "Tersimpan: <path>" dirender sekali
+                // dari saved_path; status tidak mengulang path
+                // (akar duplikasi dua baris di screenshot fisik).
+                self.status = tr("✓ Rekaman tersimpan.", "✓ Recording saved.").to_string();
                 toast(
                     tr("Rekaman tersimpan", "Recording saved"),
                     &chosen.display().to_string(),
@@ -1728,6 +1858,7 @@ impl ReviewApp {
     }
 
     fn discard(&mut self) {
+        self.stop_playback();
         if self.saved_path.is_some() {
             self.status = tr(
                 "Rekaman sudah tersimpan permanen; Buang hanya untuk temp Review.",
@@ -1760,6 +1891,7 @@ impl ReviewApp {
     }
 
     fn back_to_hub(&mut self) {
+        self.stop_playback();
         if self.saved_path.is_none() {
             // Belum disimpan: file tetap di temp Review (tidak
             // dihapus, tidak disimpan permanen) dan path-nya jelas.
@@ -1782,6 +1914,7 @@ impl ReviewApp {
     }
 
     fn edit_trim(&mut self) {
+        self.stop_playback();
         let path = self.current_path().display().to_string();
         if self.saved_path.is_some() {
             spawn_mode_args_list("--video-editor", &[&path, "--from-review", "--saved"]);
@@ -1791,7 +1924,147 @@ impl ReviewApp {
         self.finished = true;
     }
 
-    fn play(&mut self) {
+    /// RC11: Putar/Jeda inline di jendela Review yang sama:
+    /// frame SourceReader::frame_at mengikuti playhead + audio
+    /// AudioPreview. Pemutar luar = tombol sekunder terpisah.
+    fn toggle_play(&mut self) {
+        if self.playing {
+            self.playhead = self.current_position();
+            self.playing = false;
+            self.play_anchor = None;
+            if let Some(audio) = &mut self.audio {
+                audio.pause();
+            }
+            return;
+        }
+        if self.playhead >= self.duration && !self.duration.is_zero() {
+            self.playhead = Duration::ZERO;
+            if let Some(audio) = &mut self.audio {
+                audio.seek(Duration::ZERO);
+            }
+        }
+        if self.audio.is_none() {
+            let path = self.current_path().to_path_buf();
+            match crate::editor_video::windows_audio_preview::AudioPreview::start(
+                &path,
+                self.playhead,
+                self.volume_percent,
+            ) {
+                Ok(audio) => self.audio = Some(audio),
+                Err(error) => {
+                    // Tanpa trek audio / perangkat gagal: video
+                    // tetap diputar inline tanpa suara.
+                    crate::logging::log(&format!(
+                        "Review audio preview tidak mulai {}: {error}",
+                        path.display()
+                    ));
+                }
+            }
+        } else if let Some(audio) = &mut self.audio {
+            audio.seek(self.playhead);
+            audio.resume();
+        }
+        self.playing = true;
+        self.play_anchor = Some(Instant::now());
+        self.play_error = None;
+        self.fetch_frame(self.playhead);
+    }
+
+    fn current_position(&self) -> Duration {
+        if self.playing {
+            if let Some(audio) = &self.audio {
+                return audio.position().min(self.duration);
+            }
+            if let Some(anchor) = self.play_anchor {
+                return (self.playhead + anchor.elapsed()).min(self.duration);
+            }
+        }
+        self.playhead
+    }
+
+    fn seek_to(&mut self, position: Duration) {
+        self.playhead = position.min(self.duration);
+        if self.playing {
+            self.play_anchor = Some(Instant::now());
+        }
+        if let Some(audio) = &mut self.audio {
+            audio.seek(self.playhead);
+        }
+        self.fetch_frame(self.playhead);
+    }
+
+    fn stop_playback(&mut self) {
+        self.playing = false;
+        self.play_anchor = None;
+        if let Some(mut audio) = self.audio.take() {
+            audio.stop();
+        }
+    }
+
+    fn fetch_frame(&mut self, position: Duration) {
+        if self.reader.is_none() {
+            let path = self.current_path().to_path_buf();
+            match crate::editor_video::windows_reader::SourceReader::open(&path) {
+                Ok(reader) => self.reader = Some(reader),
+                Err(error) => {
+                    crate::logging::log(&format!(
+                        "Review reader gagal {}: {error}",
+                        path.display()
+                    ));
+                    self.play_error = Some(error);
+                    self.playing = false;
+                    return;
+                }
+            }
+        }
+        if let Some(reader) = &self.reader {
+            match reader.frame_at(position) {
+                Ok(frame) => {
+                    self.thumbnail = Some(frame.downscale_max_width(640));
+                    self.texture = None;
+                    self.last_frame_fetch = Some(Instant::now());
+                }
+                Err(error) => {
+                    crate::logging::log(&format!("Review frame gagal: {error}"));
+                    self.play_error = Some(error);
+                    self.playing = false;
+                    if let Some(audio) = &mut self.audio {
+                        audio.pause();
+                    }
+                }
+            }
+        }
+    }
+
+    /// Maju playhead + ambil frame baru maks ~10 fps (ringan di
+    /// i3 Gen 2); dipanggil tiap frame egui saat memutar.
+    fn poll_playback(&mut self, ctx: &eframe::egui::Context) {
+        if !self.playing {
+            return;
+        }
+        let position = self.current_position();
+        if position >= self.duration && !self.duration.is_zero() {
+            self.playhead = self.duration;
+            self.playing = false;
+            self.play_anchor = None;
+            if let Some(audio) = &mut self.audio {
+                audio.pause();
+            }
+            self.fetch_frame(self.duration);
+            return;
+        }
+        self.playhead = position;
+        let due = self
+            .last_frame_fetch
+            .is_none_or(|at| at.elapsed() >= Duration::from_millis(100));
+        if due {
+            self.fetch_frame(position);
+        }
+        ctx.request_repaint_after(Duration::from_millis(50));
+    }
+
+    /// Tombol sekunder: pemutar default Windows (ShellExecuteW).
+    fn play_external(&mut self) {
         let path = self.current_path().to_path_buf();
         match play_video(&path) {
             Ok(()) => self.play_error = None,
@@ -1815,6 +2088,12 @@ impl ReviewApp {
     }
 }
 
+impl Drop for ReviewApp {
+    fn drop(&mut self) {
+        self.stop_playback();
+    }
+}
+
 impl eframe::App for ReviewApp {
     fn ui(&mut self, root_ui: &mut eframe::egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = root_ui.ctx().clone();
@@ -1826,6 +2105,7 @@ impl eframe::App for ReviewApp {
             apply_design(&ctx, dark);
         }
         let dark = self.applied_dark.unwrap_or(false);
+        self.poll_playback(&ctx);
         if ctx.input(|input| input.key_pressed(eframe::egui::Key::F11)) {
             let fullscreen = ctx.input(|input| input.viewport().fullscreen.unwrap_or(false));
             ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Fullscreen(!fullscreen));
@@ -1907,9 +2187,50 @@ impl eframe::App for ReviewApp {
                         self.temp_path.display()
                     ));
                 }
-                if !self.status.is_empty() {
+                // Tepat satu baris "Tersimpan: <path>": status
+                // yang identik dengan baris itu tidak dirender lagi.
+                let saved_line = self
+                    .saved_path
+                    .as_ref()
+                    .map(|saved| format!("{}: {}", tr("Tersimpan", "Saved"), saved.display()));
+                if !self.status.is_empty() && Some(&self.status) != saved_line.as_ref() {
                     ui.label(&self.status);
                 }
+                // Kontrol putar inline: seek + volume + pemutar luar.
+                ui.horizontal(|ui| {
+                    let total = self.duration.as_secs_f32().max(0.1);
+                    let mut position = self.current_position().as_secs_f32();
+                    let seek = ui.add(
+                        eframe::egui::Slider::new(&mut position, 0.0..=total).show_value(false),
+                    );
+                    if seek.changed() {
+                        self.seek_to(Duration::from_secs_f32(position.max(0.0)));
+                    }
+                    ui.label(format!(
+                        "{} / {}",
+                        format_play_time(self.current_position()),
+                        format_play_time(self.duration)
+                    ));
+                });
+                ui.horizontal(|ui| {
+                    ui.label(tr("Volume", "Volume"));
+                    let mut volume = self.volume_percent;
+                    if ui
+                        .add(eframe::egui::Slider::new(&mut volume, 0..=200).suffix("%"))
+                        .changed()
+                    {
+                        self.volume_percent = volume;
+                        if let Some(audio) = &mut self.audio {
+                            audio.set_volume(volume);
+                        }
+                    }
+                    if ui
+                        .small_button(tr("Buka di Pemutar Luar", "Open in External Player"))
+                        .clicked()
+                    {
+                        self.play_external();
+                    }
+                });
                 if let Some(error) = &self.play_error {
                     ui.colored_label(eframe::egui::Color32::RED, error);
                 }
@@ -1924,15 +2245,22 @@ impl eframe::App for ReviewApp {
                         ui,
                         dark,
                         Some(HubIcon::Play),
-                        tr("Putar", "Play"),
-                        tr("Putar rekaman", "Play the recording"),
+                        if self.playing {
+                            tr("Jeda", "Pause")
+                        } else {
+                            tr("Putar", "Play")
+                        },
+                        tr(
+                            "Putar rekaman di jendela ini",
+                            "Play the recording in this window",
+                        ),
                         size,
                         0,
                         true,
                     )
                     .clicked()
                     {
-                        self.play();
+                        self.toggle_play();
                     }
                     if hub_button_state(
                         ui,
@@ -2052,6 +2380,11 @@ impl eframe::App for ReviewApp {
     }
 }
 
+fn format_play_time(position: Duration) -> String {
+    let total = position.as_secs();
+    format!("{:02}:{:02}", total / 60, total % 60)
+}
+
 /// Fallback Review bila egui/OpenGL gagal: dialog Win32 dengan aksi
 /// yang sama (Putar, Edit/Trim, Simpan, Simpan Sebagai, Salin Path,
 /// Buang, Kembali ke Hub) dan ringkasan validasi Source Reader.
@@ -2105,7 +2438,8 @@ fn review_fallback_dialog(
             tr("Review Rekaman", "Recording Review"),
             &body,
             &[
-                tr("Putar", "Play"),
+                // Fallback Win32 tidak bisa inline: nama jujur.
+                tr("Buka di Pemutar Luar", "Open in External Player"),
                 "Edit / Trim Video",
                 tr("Simpan", "Save"),
                 tr("Simpan Sebagai...", "Save As..."),
@@ -2518,10 +2852,14 @@ static TOOLBAR_PRESSED: AtomicI32 = AtomicI32::new(-1);
 /// Sampel laju drop untuk badge: (waktu sampel, total drop, terlihat).
 static DROP_BADGE: Mutex<Option<(Instant, u64, bool)>> = Mutex::new(None);
 
-/// RC8 3.1: toolbar minimalis pill 420x48 (sebelumnya 880x56),
-/// semi-transparan, auto-dim, tanpa tombol Zoom.
-const TOOLBAR_WIDTH: i32 = 420;
+/// Toolbar pill semi-transparan, auto-dim, tanpa tombol Zoom.
+/// RC11: lebar TIDAK lagi tetap 420 — dihitung dari lebar teks
+/// tombol terlebar (GetTextExtentPoint32W + padding) agar
+/// Mic ON/OFF, Suara ON/OFF, Jeda, Stop, Buang tidak terpotong
+/// di DPI 100/125/150% maupun bahasa EN.
 const TOOLBAR_HEIGHT: i32 = 48;
+/// Area kiri tetap: drag handle + titik REC + timer.
+const TOOLBAR_TIMER_WIDTH: i32 = 140;
 
 #[derive(Clone, Copy, PartialEq)]
 enum ToolbarButton {
@@ -2532,16 +2870,117 @@ enum ToolbarButton {
     SystemAudio,
 }
 
-/// (button, x, width) piksel logis, pill 420x48:
-/// [REC 00:00:01] | [Jeda] [Stop] [Buang] [Mic] [Suara]
-/// Ikon + label kecil; area non-tombol dapat diseret.
-const TOOLBAR_BUTTONS: [(ToolbarButton, i32, i32); 5] = [
-    (ToolbarButton::Pause, 122, 48),
-    (ToolbarButton::Stop, 174, 48),
-    (ToolbarButton::Discard, 226, 48),
-    (ToolbarButton::Microphone, 278, 58),
-    (ToolbarButton::SystemAudio, 340, 68),
+const TOOLBAR_BUTTON_ORDER: [ToolbarButton; 5] = [
+    ToolbarButton::Pause,
+    ToolbarButton::Stop,
+    ToolbarButton::Discard,
+    ToolbarButton::Microphone,
+    ToolbarButton::SystemAudio,
 ];
+
+/// Kandidat label terlebar per tombol (semua keadaan), agar lebar
+/// tidak berubah-ubah saat ON/OFF atau Jeda/Lanjut berganti.
+fn toolbar_label_candidates(button: ToolbarButton) -> Vec<String> {
+    match button {
+        ToolbarButton::Pause => vec![
+            tr("Jeda", "Pause").to_string(),
+            tr("Lanjut", "Resume").to_string(),
+        ],
+        ToolbarButton::Stop => vec!["Stop".to_string()],
+        ToolbarButton::Discard => vec![tr("Buang", "Discard").to_string()],
+        ToolbarButton::Microphone => vec!["Mic ON".to_string(), "Mic OFF".to_string()],
+        ToolbarButton::SystemAudio => vec![
+            format!("{} ON", tr("Suara", "Audio")),
+            format!("{} OFF", tr("Suara", "Audio")),
+        ],
+    }
+}
+
+fn toolbar_label(
+    button: ToolbarButton,
+    paused: bool,
+    mic_on: bool,
+    system_on: bool,
+) -> (String, Option<bool>) {
+    match button {
+        ToolbarButton::Pause => (
+            if paused {
+                tr("Lanjut", "Resume")
+            } else {
+                tr("Jeda", "Pause")
+            }
+            .to_string(),
+            None,
+        ),
+        ToolbarButton::Stop => ("Stop".to_string(), None),
+        ToolbarButton::Discard => (tr("Buang", "Discard").to_string(), None),
+        ToolbarButton::Microphone => (
+            format!("Mic {}", if mic_on { "ON" } else { "OFF" }),
+            Some(mic_on),
+        ),
+        ToolbarButton::SystemAudio => (
+            format!(
+                "{} {}",
+                tr("Suara", "Audio"),
+                if system_on { "ON" } else { "OFF" }
+            ),
+            Some(system_on),
+        ),
+    }
+}
+
+/// Cache layout per skala DPI: (skala bit, lebar total, rect tombol).
+type ToolbarLayoutCache = Option<(u32, i32, [(i32, i32); 5])>;
+static TOOLBAR_LAYOUT: Mutex<ToolbarLayoutCache> = Mutex::new(None);
+
+/// Layout tombol piksel fisik pada skala DPI tertentu. Lebar tiap
+/// tombol = teks terlebar terukur + padding, minimum 44 logis.
+fn toolbar_layout(scale: f32) -> (i32, [(i32, i32); 5]) {
+    if let Ok(cache) = TOOLBAR_LAYOUT.lock()
+        && let Some((bits, total, rects)) = *cache
+        && bits == scale.to_bits()
+    {
+        return (total, rects);
+    }
+    let s = |value: i32| scaled(value, scale);
+    let (_, _, small_font) = toolbar_fonts(scale);
+    // SAFETY: DC layar sementara untuk ukur teks; font cache
+    // dipilih lalu DC dilepas pada jalur yang sama.
+    let widths: Vec<i32> = unsafe {
+        let hdc = GetDC(None);
+        let old_font = SelectObject(hdc, small_font.into());
+        let widths = TOOLBAR_BUTTON_ORDER
+            .iter()
+            .map(|button| {
+                let text_width = toolbar_label_candidates(*button)
+                    .iter()
+                    .map(|label| {
+                        let wide: Vec<u16> = label.encode_utf16().collect();
+                        let mut extent = SIZE::default();
+                        let _ = GetTextExtentPoint32W(hdc, &wide, &mut extent);
+                        extent.cx
+                    })
+                    .max()
+                    .unwrap_or(0);
+                (text_width + s(20)).max(s(48))
+            })
+            .collect();
+        SelectObject(hdc, old_font);
+        let _ = ReleaseDC(None, hdc);
+        widths
+    };
+    let mut rects = [(0, 0); 5];
+    let mut x = s(TOOLBAR_TIMER_WIDTH);
+    for (index, width) in widths.iter().enumerate() {
+        rects[index] = (x, *width);
+        x += width + s(4);
+    }
+    let total = x - s(4) + s(8);
+    if let Ok(mut cache) = TOOLBAR_LAYOUT.lock() {
+        *cache = Some((scale.to_bits(), total, rects));
+    }
+    (total, rects)
+}
 /// Terakhir kursor berada di atas toolbar (auto-dim RC8 3.1).
 static TOOLBAR_LAST_HOVER_MS: AtomicU64 = AtomicU64::new(0);
 /// Alpha toolbar terakhir (RC10: repaint hanya saat berubah).
@@ -2564,7 +3003,7 @@ fn run_toolbar(state: Arc<RecordState>) {
         };
         let _ = RegisterClassW(&class);
         let scale = dpi_scale();
-        let width = scaled(TOOLBAR_WIDTH, scale);
+        let (width, _) = toolbar_layout(scale);
         let height = scaled(TOOLBAR_HEIGHT, scale);
         let monitors = list_monitors().unwrap_or_default();
         let work = monitors
@@ -2599,8 +3038,14 @@ fn run_toolbar(state: Arc<RecordState>) {
         // Toolbar is excluded from captures so it never appears in the
         // recording. CI screenshot inspection opts out explicitly via
         // env var (never set in normal use) to photograph the toolbar.
-        let capturable_for_ci =
-            std::env::var_os("LUKE_CAPTURE_TOOLBAR_CAPTURABLE").is_some_and(|v| v == "1");
+        // Screenshot CI: LUKE_CAPTURE_TOOLBAR_CAPTURABLE=1 (lama)
+        // atau LUKE_CAPTURE_CI_CAPTURABLE=1 (gabungan RC11).
+        let capturable_for_ci = [
+            "LUKE_CAPTURE_TOOLBAR_CAPTURABLE",
+            "LUKE_CAPTURE_CI_CAPTURABLE",
+        ]
+        .iter()
+        .any(|name| std::env::var_os(name).is_some_and(|v| v == "1"));
         if !capturable_for_ci && supports_exclude_from_capture(windows_build_number()) {
             let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
         }
@@ -2622,15 +3067,14 @@ fn toolbar_button_index_at(x: i32, y: i32, scale: f32) -> Option<usize> {
     if y < scaled(4, scale) || y > scaled(TOOLBAR_HEIGHT - 4, scale) {
         return None;
     }
-    TOOLBAR_BUTTONS
+    let (_, rects) = toolbar_layout(scale);
+    rects
         .iter()
-        .position(|(_, button_x, button_width)| {
-            x >= scaled(*button_x, scale) && x < scaled(button_x + button_width, scale)
-        })
+        .position(|(button_x, button_width)| x >= *button_x && x < button_x + button_width)
 }
 
 fn toolbar_button_at(x: i32, y: i32, scale: f32) -> Option<ToolbarButton> {
-    toolbar_button_index_at(x, y, scale).map(|index| TOOLBAR_BUTTONS[index].0)
+    toolbar_button_index_at(x, y, scale).map(|index| TOOLBAR_BUTTON_ORDER[index])
 }
 
 // SAFETY: window proc toolbar rekam; state bersama lewat
@@ -2647,7 +3091,8 @@ unsafe extern "system" fn toolbar_proc(
         match message {
             WM_MOUSEMOVE => {
                 TOOLBAR_LAST_HOVER_MS.store(unix_ms_now(), Ordering::Relaxed);
-                let scale = dpi_scale();
+                // B07-N1: skala jendela ini, sama dengan paint.
+                let scale = dpi_scale_for(hwnd);
                 let x = (lparam.0 & 0xffff) as i16 as i32;
                 let y = ((lparam.0 >> 16) & 0xffff) as i16 as i32;
                 let index = toolbar_button_index_at(x, y, scale)
@@ -2685,7 +3130,7 @@ unsafe extern "system" fn toolbar_proc(
                 LRESULT(0)
             }
             WM_LBUTTONDOWN => {
-                let scale = dpi_scale();
+                let scale = dpi_scale_for(hwnd);
                 let x = (lparam.0 & 0xffff) as i16 as i32;
                 let y = ((lparam.0 >> 16) & 0xffff) as i16 as i32;
                 if toolbar_button_at(x, y, scale).is_none() {
@@ -2729,9 +3174,44 @@ unsafe extern "system" fn toolbar_proc(
                 LRESULT(0)
             }
             WM_ERASEBKGND => LRESULT(1),
-            WM_DISPLAYCHANGE | WM_DPICHANGED => {
-                // RC10 S092: display/DPI berubah di tengah rekam;
-                // gambar ulang dengan skala jendela terbaru.
+            WM_DISPLAYCHANGE => {
+                let _ = InvalidateRect(Some(hwnd), None, true);
+                LRESULT(0)
+            }
+            WM_DPICHANGED => {
+                // B07-N1/RC11: DPI berubah di tengah rekam ->
+                // ukur ulang lebar dinamis, SetWindowPos ke rect
+                // saran OS (posisi), dan buat ulang region pill.
+                let dpi = (wparam.0 & 0xffff) as u32;
+                let scale = if dpi == 0 {
+                    dpi_scale_for(hwnd)
+                } else {
+                    (dpi as f32 / 96.0).clamp(1.0, 2.5)
+                };
+                if let Ok(mut cache) = TOOLBAR_LAYOUT.lock() {
+                    *cache = None;
+                }
+                let (width, _) = toolbar_layout(scale);
+                let height = scaled(TOOLBAR_HEIGHT, scale);
+                let suggested = lparam.0 as *const RECT;
+                let (x, y) = if suggested.is_null() {
+                    (0, 0)
+                } else {
+                    // SAFETY: lparam WM_DPICHANGED menunjuk RECT
+                    // saran OS yang valid selama pesan diproses.
+                    ((*suggested).left, (*suggested).top)
+                };
+                let _ = SetWindowPos(
+                    hwnd,
+                    Some(HWND_TOPMOST),
+                    x,
+                    y,
+                    width,
+                    height,
+                    SWP_NOACTIVATE,
+                );
+                let region = CreateRoundRectRgn(0, 0, width + 1, height + 1, height, height);
+                let _ = SetWindowRgn(hwnd, Some(region), true);
                 let _ = InvalidateRect(Some(hwnd), None, true);
                 LRESULT(0)
             }
@@ -2823,12 +3303,9 @@ fn paint_toolbar(hwnd: HWND) {
         let system_on = state.system_audio.load(Ordering::Relaxed);
         // Background card #1B1F26 with border #30363D.
         let bg = CreateSolidBrush(COLORREF(0x0026_1F1B));
-        let full = RECT {
-            left: 0,
-            top: 0,
-            right: s(TOOLBAR_WIDTH),
-            bottom: s(TOOLBAR_HEIGHT),
-        };
+        let mut client = RECT::default();
+        let _ = GetClientRect(hwnd, &mut client);
+        let full = client;
         let _ = FillRect(hdc, &full, bg);
         let _ = DeleteObject(bg.into());
         let _ = SetBkMode(hdc, TRANSPARENT);
@@ -2886,39 +3363,17 @@ fn paint_toolbar(hwnd: HWND) {
         SelectObject(hdc, font.into());
         let hover = TOOLBAR_HOVER.load(Ordering::Relaxed);
         let pressed = TOOLBAR_PRESSED.load(Ordering::Relaxed);
-        for (index, (button, button_x, button_width)) in TOOLBAR_BUTTONS.iter().enumerate() {
-            let (button, button_x, button_width) = (*button, *button_x, *button_width);
+        let (_, button_rects) = toolbar_layout(scale);
+        for (index, button) in TOOLBAR_BUTTON_ORDER.iter().enumerate() {
+            let button = *button;
+            let (button_x, button_width) = button_rects[index];
             let rect = RECT {
-                left: s(button_x),
+                left: button_x,
                 top: s(4),
-                right: s(button_x + button_width),
+                right: button_x + button_width,
                 bottom: s(TOOLBAR_HEIGHT - 4),
             };
-            let (label, active): (String, Option<bool>) = match button {
-                ToolbarButton::Pause => (
-                    if paused {
-                        tr("Lanjut", "Resume")
-                    } else {
-                        tr("Jeda", "Pause")
-                    }
-                    .to_string(),
-                    None,
-                ),
-                ToolbarButton::Stop => ("Stop".to_string(), None),
-                ToolbarButton::Discard => (tr("Buang", "Discard").to_string(), None),
-                ToolbarButton::Microphone => (
-                    format!("Mic {}", if mic_on { "ON" } else { "OFF" }),
-                    Some(mic_on),
-                ),
-                ToolbarButton::SystemAudio => (
-                    format!(
-                        "{} {}",
-                        tr("Suara", "Audio"),
-                        if system_on { "ON" } else { "OFF" }
-                    ),
-                    Some(system_on),
-                ),
-            };
+            let (label, active) = toolbar_label(button, paused, mic_on, system_on);
             let is_hover = hover == index as i32;
             let is_pressed = pressed == index as i32;
             let fill = match (button == ToolbarButton::Stop, is_pressed, is_hover) {
@@ -3065,9 +3520,38 @@ fn paint_toolbar(hwnd: HWND) {
             let wide: Vec<u16> = label.encode_utf16().collect();
             let mut extent = SIZE::default();
             let _ = GetTextExtentPoint32W(hdc, &wide, &mut extent);
-            let text_x = rect.left + (rect.right - rect.left - extent.cx) / 2;
+            // Label Mic/Suara digeser kanan agar titik status di
+            // kiri tidak menimpa huruf pertama (screenshot CI RC11).
+            let text_x = rect.left
+                + (rect.right - rect.left - extent.cx) / 2
+                + if active.is_some() { s(6) } else { 0 };
             let text_y = rect.bottom - s(17);
             let _ = TextOutW(hdc, text_x, text_y, &wide);
+            // Titik status hijau (aktif) / merah (mati) Mic/Suara.
+            if let Some(on) = active {
+                let dot_color = if on {
+                    COLORREF(0x005E_C522)
+                } else {
+                    COLORREF(0x0026_26DC)
+                };
+                let dot_brush = CreateSolidBrush(dot_color);
+                let old_dot_brush = SelectObject(hdc, dot_brush.into());
+                let dot_pen = CreatePen(PS_SOLID, 1, dot_color);
+                let old_dot_pen = SelectObject(hdc, dot_pen.into());
+                let dot_cx = rect.left + s(8);
+                let dot_cy = text_y + s(6);
+                let _ = Ellipse(
+                    hdc,
+                    dot_cx - s(3),
+                    dot_cy - s(3),
+                    dot_cx + s(3),
+                    dot_cy + s(3),
+                );
+                SelectObject(hdc, old_dot_brush);
+                SelectObject(hdc, old_dot_pen);
+                let _ = DeleteObject(dot_brush.into());
+                let _ = DeleteObject(dot_pen.into());
+            }
             // Level bar under Mic/Suara.
             let level = match button {
                 ToolbarButton::Microphone => f32::from_bits(state.mic_peak.load(Ordering::Relaxed)),

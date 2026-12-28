@@ -181,6 +181,11 @@ var
     kembali ke halaman media tanpa mengubah folder tidak menimpa
     pilihan manual pengguna. }
   MediaAutoDir: String;
+  { RC11: folder Captures di bawah folder instalasi hanya dihapus
+    bila instalasi TIDAK selesai. Tanpa flag ini, DeinitializeSetup
+    menghapus folder yang baru ditulis ke config.toml pada instalasi
+    yang berhasil. }
+  MediaFolderKept: Boolean;
 
 function IsUpgradeInstall: Boolean;
 begin
@@ -216,7 +221,7 @@ begin
     'Install folder\Captures (recommended when the install folder is writable)'));
   MediaPage.Add(PickText('Pictures\Luke Capture (folder Pictures Windows)',
     'Pictures\Luke Capture (the Windows Pictures folder)'));
-  MediaPage.SelectedValueIndex := 1;
+  MediaPage.Values[1] := True;
 end;
 
 function ShouldSkipPage(PageID: Integer): Boolean;
@@ -260,8 +265,12 @@ begin
   if (MediaPage = nil) or (CurPageID <> MediaPage.ID) then
     Exit;
   { Tampilkan path Captures yang sebenarnya sesuai folder
-    instalasi yang baru dipilih pengguna. }
-  MediaPage.CheckListBox.Items[0] :=
+    instalasi yang baru dipilih pengguna. RC11: pakai
+    ItemCaption, BUKAN CheckListBox.Items[0] -- mutasi langsung
+    Items merusak sinkronisasi daftar internal halaman opsi dan
+    memicu "List index out of bounds (1)" saat halaman tampil
+    (terbukti di CI wizard interaktif, opsi kedua hilang). }
+  MediaPage.CheckListBox.ItemCaption[0] :=
     AddBackslash(WizardDirValue) + 'Captures' +
     PickText(' (folder instalasi)', ' (install folder)');
   if MediaAutoDir = WizardDirValue then
@@ -269,9 +278,9 @@ begin
   MediaAutoDir := WizardDirValue;
   if (not IsProgramFilesPath(WizardDirValue)) and
      InstallDirWritable(WizardDirValue) then
-    MediaPage.SelectedValueIndex := 0
+    MediaPage.Values[0] := True
   else
-    MediaPage.SelectedValueIndex := 1;
+    MediaPage.Values[1] := True;
   Log('LukeCapture media default: dir=' + WizardDirValue +
     ' selected=' + IntToStr(MediaPage.SelectedValueIndex));
 end;
@@ -330,12 +339,13 @@ begin
 end;
 
 { RC10: wizard dibatalkan -> folder Captures kosong yang
-  sempat dibuat halaman media dihapus lagi. }
+  sempat dibuat halaman media dihapus lagi.
+  RC11: jangan hapus bila instalasi selesai (MediaFolderKept). }
 procedure DeinitializeSetup;
 var
   CapturesDir: String;
 begin
-  if not WasUpgradeInstall then
+  if (not WasUpgradeInstall) and (not MediaFolderKept) then
   begin
     CapturesDir := AddBackslash(WizardDirValue) + 'Captures';
     if DirExists(CapturesDir) then
@@ -378,6 +388,9 @@ begin
   begin
     MediaDir := ExpandConstant('{app}\Captures');
     ForceDirectories(MediaDir);
+    { RC11: folder ini milik pengguna dan sudah dirujuk config.toml.
+      Tandai supaya DeinitializeSetup tidak menghapusnya. }
+    MediaFolderKept := True;
     EscapedDir := MediaDir;
     StringChangeEx(EscapedDir, '\', '\\', True);
     ConfigText := ConfigText + 'output_directory = "' + EscapedDir + '"' + #13#10;

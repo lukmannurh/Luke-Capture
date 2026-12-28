@@ -870,11 +870,17 @@ pub struct StereoTimeStretch {
     output: std::collections::VecDeque<f32>,
     overlap: Vec<f32>,
     emitted_frames: u64,
-    /// RC10: frame keluaran awal yang dibuang untuk kompensasi
-    /// lookahead OLA (energi jendela pertama berpusat ~1920
-    /// frame sumber sesudah onset; dalam frame keluaran itu
-    /// 1920/speed = 80 ms @0,5x, 26,7 ms @1,5x, 20 ms @2x).
-    lag_skip_remaining: u64,
+    /// RC11 B08-N1: kompensasi keselarasan pusat jendela OLA.
+    /// Pusat jendela analisis ke-j jatuh di keluaran j*HOP+W/2,
+    /// padahal pemetaan idealnya (start_j+W/2)/speed =
+    /// j*HOP + W/(2*speed). Selisihnya W/2*(1-1/speed) frame:
+    /// di 0,5x onset tiba ~21 ms TERLALU AWAL sehingga keluaran
+    /// wajib DITUNDA (pad sunyi), bukan dibuang — kompensasi
+    /// RC10 yang membuang 1920/speed frame justru menggeser
+    /// onset 80-110 ms lebih awal lagi. Di >1x onset terlambat
+    /// W/2*(1-1/speed) frame dan sejumlah itu dibuang.
+    pad_remaining: u64,
+    skip_remaining: u64,
     /// Kontinuasi alami segmen analisis terakhir (256 frame
     /// stereo) sebagai target pencarian WSOLA berikutnya.
     wsola_target: Vec<f32>,
@@ -890,11 +896,9 @@ impl StereoTimeStretch {
         } else {
             1.0
         };
-        let lag = if (speed - 1.0).abs() < f64::EPSILON {
-            0
-        } else {
-            (1920.0 / speed).round() as u64
-        };
+        let shift = Self::alignment_shift_frames(speed);
+        let pad = shift.max(0) as u64;
+        let skip = (-shift).max(0) as u64;
         Self {
             speed,
             input: std::collections::VecDeque::new(),
@@ -904,18 +908,25 @@ impl StereoTimeStretch {
             output: std::collections::VecDeque::new(),
             overlap: vec![0.0; Self::WINDOW * 2],
             emitted_frames: 0,
-            lag_skip_remaining: lag,
+            pad_remaining: pad,
+            skip_remaining: skip,
             wsola_target: Vec::new(),
         }
     }
 
-    /// Frame keluaran kompensasi lookahead untuk kecepatan ini.
-    pub fn lag_frames(&self) -> u64 {
-        if (self.speed - 1.0).abs() < f64::EPSILON {
-            0
-        } else {
-            (1920.0 / self.speed).round() as u64
+    /// Pergeseran keselarasan keluaran (frame): positif berarti
+    /// keluaran ditunda dengan sunyi (speed < 1), negatif berarti
+    /// frame awal dibuang (speed > 1). Lihat `pad_remaining`.
+    pub fn alignment_shift_frames(speed: f64) -> i64 {
+        if !speed.is_finite() || speed <= 0.0 || (speed - 1.0).abs() < f64::EPSILON {
+            return 0;
         }
+        ((Self::WINDOW as f64 / 2.0) * (1.0 / speed - 1.0)).round() as i64
+    }
+
+    /// Kompensasi keselarasan untuk kecepatan instance ini.
+    pub fn lag_frames(&self) -> i64 {
+        Self::alignment_shift_frames(self.speed)
     }
 
     /// RC10: reset penuh per segmen split (flush state lama
@@ -929,7 +940,9 @@ impl StereoTimeStretch {
         self.output.clear();
         self.overlap.iter_mut().for_each(|value| *value = 0.0);
         self.emitted_frames = 0;
-        self.lag_skip_remaining = self.lag_frames();
+        let shift = self.lag_frames();
+        self.pad_remaining = shift.max(0) as u64;
+        self.skip_remaining = (-shift).max(0) as u64;
         self.wsola_target.clear();
     }
 
@@ -958,8 +971,21 @@ impl StereoTimeStretch {
             self.render(true);
             // Sisa overlap sesudah hop terakhir tetap bagian
             // dari ekor suara; keluarkan sampai target durasi.
+            // Total terkirim = pad + (emitted - skip) harus sama
+            // dengan received/speed agar durasi segmen persis.
+            let shift = self.lag_frames();
             let target =
-                (self.received_frames as f64 / self.speed).round() as u64 + self.lag_frames();
+                ((self.received_frames as f64 / self.speed).round() as i64 - shift).max(0) as u64;
+            // Flush render dapat melewati target (smear jendela
+            // sesudah akhir segmen); pangkas ekor antrean agar
+            // durasi terkirim persis received/speed. Kelebihan
+            // hanya lahir di flush ini, belum terkirim pemanggil.
+            if self.emitted_frames > target {
+                let excess = ((self.emitted_frames - target) as usize).min(self.output.len() / 2);
+                let keep = self.output.len() - excess * 2;
+                self.output.truncate(keep);
+                self.emitted_frames -= excess as u64;
+            }
             while self.emitted_frames < target {
                 let take = ((target - self.emitted_frames) as usize).min(Self::HOP);
                 for frame in 0..take {
@@ -975,14 +1001,21 @@ impl StereoTimeStretch {
     }
 
     pub fn take_output(&mut self) -> Vec<f32> {
-        // RC10 kompensasi lag: buang frame keluaran paling awal
-        // sejumlah lag_frames() agar onset audio sejajar video.
-        if self.lag_skip_remaining > 0 {
-            let skip = (self.lag_skip_remaining as usize).min(self.output.len() / 2);
+        // RC11 B08-N1: terapkan kompensasi keselarasan pusat
+        // jendela — pad sunyi di speed < 1 (onset OLA tiba awal),
+        // buang frame awal di speed > 1 (onset tiba terlambat).
+        if self.skip_remaining > 0 {
+            let skip = (self.skip_remaining as usize).min(self.output.len() / 2);
             self.output.drain(..skip * 2);
-            self.lag_skip_remaining -= skip as u64;
+            self.skip_remaining -= skip as u64;
         }
-        self.output.drain(..).collect()
+        let mut out = Vec::new();
+        if self.pad_remaining > 0 {
+            out.resize(self.pad_remaining as usize * 2, 0.0);
+            self.pad_remaining = 0;
+        }
+        out.extend(self.output.drain(..));
+        out
     }
 
     pub fn queued_output_frames(&self) -> usize {
@@ -1088,7 +1121,11 @@ impl StereoTimeStretch {
             self.overlap.drain(..Self::HOP * 2);
             self.overlap.resize(Self::WINDOW * 2, 0.0);
             self.emitted_frames += Self::HOP as u64;
-            self.analysis_pos = start as f64 + Self::HOP as f64 * self.speed;
+            // RC11: posisi nominal maju tepat HOP*speed dari
+            // nominal, BUKAN dari start terpilih pencarian WSOLA;
+            // offset fase terpilih tidak boleh terakumulasi
+            // menjadi drift sinkronisasi antar-segmen.
+            self.analysis_pos = nominal as f64 + Self::HOP as f64 * self.speed;
             // Buang input yang sudah dilewati posisi analisis.
             let keep_from = (self.analysis_pos.floor() as u64).min(available_end);
             if keep_from > self.input_start {
@@ -1574,11 +1611,47 @@ mod rc10_tests {
 
     #[test]
     fn wsola_lag_kompensasi_sesuai_spesifikasi() {
-        assert_eq!(StereoTimeStretch::new(0.5).lag_frames(), 3_840); // 80 ms
-        assert_eq!(StereoTimeStretch::new(1.5).lag_frames(), 1_280); // 26,7 ms
-        assert_eq!(StereoTimeStretch::new(2.0).lag_frames(), 960); // 20 ms
+        // B08-N1: 0,5x DITUNDA +1024 frame (pad), bukan dibuang
+        // 3840 frame seperti RC10 (onset 80-110 ms lebih awal).
+        assert_eq!(StereoTimeStretch::new(0.5).lag_frames(), 1_024);
+        assert_eq!(StereoTimeStretch::new(1.5).lag_frames(), -341);
+        assert_eq!(StereoTimeStretch::new(2.0).lag_frames(), -512);
         assert_eq!(StereoTimeStretch::new(1.0).lag_frames(), 0);
     }
+
+    #[test]
+    fn wsola_onset_nyata_selaras_video_di_semua_kecepatan() {
+        // B08-N1 (RC11): onset nyata sesudah sunyi harus tiba di
+        // frame keluaran onset/speed, bukan 80-90 ms lebih awal
+        // di 0,5x. Ambang gerbang QA: |geser| < 20 ms (960 frame).
+        const ONSET_FRAME: usize = 24_000; // 0,5 detik sunyi
+        for speed in [0.5, 1.5, 2.0] {
+            let mut input = vec![0.0f32; ONSET_FRAME * 2];
+            input.extend(sine_stereo(48_000, 440.0, 0.5));
+            let mut stretch = StereoTimeStretch::new(speed);
+            for chunk in input.chunks(4_800) {
+                stretch.push(chunk);
+            }
+            stretch.finish();
+            let output = stretch.take_output();
+            let detected = output
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .position(|frame| frame[0].abs() > 0.05)
+                .unwrap_or(usize::MAX);
+            let expected = (ONSET_FRAME as f64 / speed).round() as usize;
+            let shift_ms = (detected as f64 - expected as f64) * 1_000.0 / 48_000.0;
+            println!(
+                "wsola onset speed={speed} detected={detected} expected={expected} shift={shift_ms:.2}ms"
+            );
+            assert!(
+                shift_ms.abs() < 20.0,
+                "speed {speed}: onset geser {shift_ms:.2} ms (detected {detected}, expected {expected})"
+            );
+        }
+    }
+    // (assert per kecepatan di atas; println memberi angka nyata)
 
     #[test]
     fn wsola_reset_per_segmen_tidak_bocor() {
@@ -1660,6 +1733,27 @@ mod rc10_tests {
             "total {total_frames} frame, perlu ~4800"
         );
         // Sesudah flush state bersih: flush kedua kosong.
+        assert!(resampler.flush().is_empty());
+    }
+
+    #[test]
+    fn resampler_flush_setelah_paket_kecil_total_persis() {
+        // B08-N2: jalur Stop (stop_and_flush -> flush) sesudah
+        // paket-paket kecil WASAPI: total frame keluar persis
+        // round(masuk * 48000/44100), ekor tidak hilang dan
+        // tidak berlebih.
+        let mut resampler = StatefulResampler::new(AudioFormat::new(44_100, 2));
+        let mut total = 0usize;
+        let mut remaining = 44_100usize;
+        while remaining > 0 {
+            let frames = remaining.min(441);
+            let packet = sine_stereo(frames, 440.0, 0.5);
+            total += resampler.process(&packet).len() / 2;
+            remaining -= frames;
+        }
+        let tail = resampler.flush();
+        total += tail.len() / 2;
+        assert_eq!(total, 48_000, "total {total} frame sesudah flush");
         assert!(resampler.flush().is_empty());
     }
 

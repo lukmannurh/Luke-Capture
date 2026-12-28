@@ -908,16 +908,33 @@ pub fn export_gif_native(
 /// volume 50% + kecepatan 1,5x. Durasi hasil ~1,13 dtk.
 /// CI memverifikasi berkas hasil dengan ffprobe.
 pub fn run_export_test(output: &Path) -> Result<NativeExportReport, String> {
-    run_export_test_sized(output, false)
+    run_export_test_sized(output, false, super::PlaybackSpeed::OneAndHalf)
 }
 
 /// RC10: varian sumber 1366x768 (crop 1166x568) untuk uji
 /// stride/diagonal export native di CI.
 pub fn run_export_test_1366(output: &Path) -> Result<NativeExportReport, String> {
-    run_export_test_sized(output, true)
+    run_export_test_sized(output, true, super::PlaybackSpeed::OneAndHalf)
 }
 
-fn run_export_test_sized(output: &Path, wide: bool) -> Result<NativeExportReport, String> {
+/// RC11: varian kecepatan `--export-test-speed <0.5|1.5|2.0>`:
+/// edit yang sama persis dengan --export-test (trim 0,5-2,5,
+/// potong 1,2-1,5, crop 480x270, volume 50%), hanya kecepatan
+/// diganti. Durasi sumber yang dipertahankan 1,7 dtk, jadi
+/// hasil diharapkan 1,7/kecepatan (3,4 / 1,1333 / 0,85 dtk);
+/// CI menegaskan durasi stream video ffprobe +-2% dari itu.
+pub fn run_export_test_speed(
+    output: &Path,
+    speed: super::PlaybackSpeed,
+) -> Result<NativeExportReport, String> {
+    run_export_test_sized(output, false, speed)
+}
+
+fn run_export_test_sized(
+    output: &Path,
+    wide: bool,
+    speed: super::PlaybackSpeed,
+) -> Result<NativeExportReport, String> {
     let stem = output
         .file_stem()
         .unwrap_or_default()
@@ -949,7 +966,7 @@ fn run_export_test_sized(output: &Path, wide: bool) -> Result<NativeExportReport
     }))
     .map_err(|error| error.to_string())?;
     edit.set_volume(0.5).map_err(|error| error.to_string())?;
-    edit.speed = super::PlaybackSpeed::OneAndHalf;
+    edit.speed = speed;
     let cancel = AtomicBool::new(false);
     let report = export_mp4_native(&source, output, &edit, &cancel, &mut |_| {})?;
     let (want_w, want_h) = if wide { (1166, 568) } else { (480, 270) };
@@ -967,9 +984,14 @@ fn run_export_test_sized(output: &Path, wide: bool) -> Result<NativeExportReport
         .to_string());
     }
     let seconds = report.duration.as_secs_f64();
-    if !(0.85..=1.45).contains(&seconds) {
+    // Sumber yang dipertahankan sesudah trim+potong = 1,7 dtk.
+    // Toleransi internal +-10% (durasi kontainer memuat priming
+    // AAC); gerbang ketat +-2% pada stream video ada di CI.
+    let expected = 1.7 / speed.factor();
+    if seconds < expected * 0.9 || seconds > expected * 1.1 {
         return Err(format!(
-            "export-test: result duration {seconds:.2}s, need about 1.13s (trim+cut+1.5x)"
+            "export-test: result duration {seconds:.2}s, need about {expected:.2}s (trim+cut+{})",
+            speed.label()
         ));
     }
     Ok(report)

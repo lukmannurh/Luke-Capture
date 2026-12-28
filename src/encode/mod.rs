@@ -1131,22 +1131,43 @@ pub fn estimate_bitrate_bps(width: u32, height: u32, fps: u32, base_720p30: f64)
     (base_720p30 * pixel_factor * fps_factor).round() as u32
 }
 
-/// Bitrate video wajar RC9: 0 berarti estimasi anti-burik
-/// (kurva sama dengan preset rekam: 720p30 ~5 Mbps); nilai
-/// eksplisit dijepit ke 300 kbit/s..=20 Mbit/s agar
-/// `MF_MT_AVG_BITRATE` tidak pernah nol/absurd.
+/// Lantai bitrate desktop-teks RC11 (uji fisik: rekaman
+/// 1366x768 hanya ~1,5 Mbps dan burik): untuk frame >= ~1 Mpx
+/// target rata-rata tidak boleh di bawah kurva 720p30 =
+/// 5,6 Mbps (1366x768/30 = ~6,0 Mbps, 1080p30 = ~8,8 Mbps,
+/// di dalam rentang 6-12 Mbps), dibatasi 12 Mbps agar laptop
+/// i3 Gen 2 tidak dibebani bitrate raksasa. Bitrate lebih
+/// tinggi tidak menambah beban CPU per frame secara berarti;
+/// yang menentukan beban adalah resolusi/fps/preset encoder.
+/// Frame kecil (<1 Mpx, mis. preset Hemat 720p) tetap
+/// menghormati permintaan eksplisit pemanggil.
+pub fn desktop_text_floor_bps(dimensions: EncoderDimensions, fps: u32) -> u32 {
+    let pixels = dimensions.width as u64 * dimensions.height as u64;
+    if pixels < 1_000_000 {
+        return 0;
+    }
+    estimate_bitrate_bps(dimensions.width, dimensions.height, fps, 5_600_000.0).min(12_000_000)
+}
+
+/// Bitrate video wajar: 0 berarti estimasi anti-burik
+/// (720p30 ~5,6 Mbps); nilai eksplisit dijepit ke
+/// 300 kbit/s..=20 Mbit/s dan diangkat ke lantai
+/// desktop-teks untuk frame besar agar `MF_MT_AVG_BITRATE`
+/// tidak pernah terlalu rendah untuk teks layar.
 pub fn normalize_video_bitrate_bps(
     requested_bps: u32,
     dimensions: EncoderDimensions,
     fps: u32,
 ) -> u32 {
-    let estimate = estimate_bitrate_bps(dimensions.width, dimensions.height, fps, 5_000_000.0);
+    let estimate = estimate_bitrate_bps(dimensions.width, dimensions.height, fps, 5_600_000.0);
     let chosen = if requested_bps == 0 {
         estimate
     } else {
         requested_bps
     };
-    chosen.clamp(300_000, 20_000_000)
+    chosen
+        .max(desktop_text_floor_bps(dimensions, fps))
+        .clamp(300_000, 20_000_000)
 }
 
 /// Bitrate AAC yang benar-benar diterima encoder AAC Microsoft untuk
@@ -1165,6 +1186,52 @@ pub fn normalize_aac_bitrate_bps(requested_bps: Option<u32>) -> Option<u32> {
 /// Format HRESULT sebagai `0x80004005` untuk pesan error/dialog UI.
 pub fn format_hresult(code: i32) -> String {
     format!("0x{:08X}", code as u32)
+}
+
+/// Buang semua token heksadesimal `0x...` (beserta pembungkus
+/// `(HRESULT ...)` / `(...)` kosong yang tertinggal) dari teks
+/// detail galat. `windows::core::Error` Display sudah menyertakan
+/// `(0x...)`, jadi menempelkan HRESULT lagi mencetaknya ganda
+/// (S140: 2-3x dalam satu pesan).
+pub fn strip_hresult_tokens(detail: &str) -> String {
+    let mut out = String::with_capacity(detail.len());
+    let bytes = detail.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'0'
+            && index + 2 < bytes.len()
+            && (bytes[index + 1] == b'x' || bytes[index + 1] == b'X')
+            && bytes[index + 2].is_ascii_hexdigit()
+        {
+            index += 2;
+            while index < bytes.len() && bytes[index].is_ascii_hexdigit() {
+                index += 1;
+            }
+            continue;
+        }
+        // Salin satu char UTF-8 utuh.
+        let rest = &detail[index..];
+        let ch_len = rest.chars().next().map_or(1, char::len_utf8);
+        out.push_str(&rest[..ch_len]);
+        index += ch_len;
+    }
+    // Rapikan sisa pembungkus: "(HRESULT )", "()", spasi ganda.
+    let cleaned = out
+        .replace("(HRESULT )", "")
+        .replace("(HRESULT)", "")
+        .replace("()", "");
+    cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Pesan galat bertahap dengan HRESULT tercetak TEPAT SEKALI
+/// (S140), berapa pun token `0x...` yang sudah ada di detail.
+pub fn format_stage_hresult_error(stage: &str, detail: &str, code: i32) -> String {
+    let detail = strip_hresult_tokens(detail);
+    if detail.is_empty() {
+        format!("{stage} (HRESULT {})", format_hresult(code))
+    } else {
+        format!("{stage}: {detail} (HRESULT {})", format_hresult(code))
+    }
 }
 
 /// Slot frame untuk timestamp: pembulatan ke slot fps terdekat.
@@ -1658,7 +1725,9 @@ impl Mp4ValidationError {
     pub fn with_hresult(stage: &'static str, message: impl Into<String>, hresult: i32) -> Self {
         Self {
             stage,
-            message: message.into(),
+            // S140: detail dari windows::core::Error sudah memuat
+            // "(0x...)"; buang agar Display mencetak tepat sekali.
+            message: strip_hresult_tokens(&message.into()),
             hresult: Some(hresult),
         }
     }
@@ -2038,13 +2107,33 @@ mod nv12_tests {
         assert_eq!(normalize_record_fps(0), 24);
 
         let dims = normalize_encoder_dimensions(1280, 720).unwrap();
-        assert_eq!(normalize_video_bitrate_bps(0, dims, 30), 5_000_000);
+        assert_eq!(normalize_video_bitrate_bps(0, dims, 30), 5_600_000);
         assert_eq!(normalize_video_bitrate_bps(10, dims, 30), 300_000);
         assert_eq!(
             normalize_video_bitrate_bps(99_000_000, dims, 30),
             20_000_000
         );
         assert_eq!(normalize_video_bitrate_bps(1_500_000, dims, 30), 1_500_000);
+        // RC11 lantai desktop-teks: 1366x768/1080p30 target
+        // 6-12 Mbps walau pemanggil meminta ~1,5 Mbps.
+        let laptop = normalize_encoder_dimensions(1366, 768).unwrap();
+        let laptop_bps = normalize_video_bitrate_bps(1_500_000, laptop, 30);
+        assert!(
+            (6_000_000..=12_000_000).contains(&laptop_bps),
+            "1366x768 {laptop_bps} bps"
+        );
+        assert_eq!(normalize_video_bitrate_bps(0, laptop, 30), laptop_bps);
+        let full_hd = normalize_encoder_dimensions(1920, 1080).unwrap();
+        let full_hd_bps = normalize_video_bitrate_bps(1_500_000, full_hd, 30);
+        assert!(
+            (6_000_000..=12_000_000).contains(&full_hd_bps),
+            "1080p {full_hd_bps} bps"
+        );
+        // Permintaan eksplisit di atas lantai tetap dihormati.
+        assert_eq!(
+            normalize_video_bitrate_bps(10_000_000, laptop, 30),
+            10_000_000
+        );
 
         assert_eq!(normalize_aac_bitrate_bps(None), None);
         assert_eq!(normalize_aac_bitrate_bps(Some(0)), None);
@@ -2311,6 +2400,29 @@ mod nv12_tests {
             0xC00D_36B3u32 as i32,
         );
         assert!(error.to_string().contains("0xC00D36B3"));
+    }
+
+    #[test]
+    fn hresult_tercetak_tepat_sekali_per_pesan() {
+        // S140: detail windows::core::Error sudah memuat
+        // "(0x...)"; pesan akhir wajib tepat satu kemunculan 0x,
+        // menolak >= 2 (dulu mf_error/validation_error mencetak
+        // 2-3x, termasuk jalur --encode-test).
+        let detail = "The parameter is incorrect. (0x80070057) (HRESULT 0x80070057)";
+        let message =
+            format_stage_hresult_error("SetInputMediaType", detail, 0x8007_0057u32 as i32);
+        assert_eq!(message.matches("0x").count(), 1, "{message}");
+        assert!(message.contains("0x80070057"), "{message}");
+        assert!(message.contains("parameter is incorrect"), "{message}");
+
+        let validation =
+            Mp4ValidationError::with_hresult("validasi MP4", detail, 0x8007_0057u32 as i32);
+        let shown = validation.to_string();
+        assert_eq!(shown.matches("0x").count(), 1, "{shown}");
+
+        // Detail kosong / hanya token: tetap satu HRESULT.
+        let bare = format_stage_hresult_error("MFStartup", "(0x80004005)", 0x8000_4005u32 as i32);
+        assert_eq!(bare.matches("0x").count(), 1, "{bare}");
     }
     #[test]
     fn scale_sharp_area_average_tidak_membuang_piksel() {

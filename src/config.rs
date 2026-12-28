@@ -350,9 +350,10 @@ pub fn unknown_keys_warning(text: &str) -> Option<String> {
     if unknown.is_empty() {
         None
     } else {
-        Some(format!(
+        Some(tr_format(
             "Peringatan: kunci config asing tidak dikenal Luke Capture dan akan diabaikan/dihapus saat pengaturan disimpan: {}",
-            unknown.join(", ")
+            "Warning: unknown config keys are not recognised by Luke Capture and will be ignored/removed when settings are saved: {}",
+            &[&unknown.join(", ")],
         ))
     }
 }
@@ -393,21 +394,30 @@ impl ConfigLoad {
                 path,
                 backup_path,
                 error,
-            } => Some(format!(
+            } => Some(tr_format(
                 // RC9 M3: sebut eksplisit berkas cadangan .bak dan
                 // path lengkapnya dalam satu-satunya dialog ini.
-                "Berkas konfigurasi tidak dapat dibaca:\n{}\n\nError TOML:\n{error}\n\nSalinan cadangan (.bak) sudah dibuat di:\n{}\n\nPengaturan Anda BELUM diubah atau ditimpa. Perbaiki berkas itu secara manual, atau pilih Reset ke Default untuk menulis ulang konfigurasi bawaan (berkas .bak tetap disimpan).",
-                path.display(),
-                backup_path
-                    .as_ref()
-                    .map(|path| path.display().to_string())
-                    .unwrap_or_else(|| {
-                        format!("{} (gagal dibuat)", config_backup_path(path).display())
-                    })
+                "Berkas konfigurasi tidak dapat dibaca:\n{}\n\nError TOML:\n{}\n\nSalinan cadangan (.bak) sudah dibuat di:\n{}\n\nPengaturan Anda BELUM diubah atau ditimpa. Perbaiki berkas itu secara manual, atau pilih Reset ke Default untuk menulis ulang konfigurasi bawaan (berkas .bak tetap disimpan).",
+                "The configuration file could not be read:\n{}\n\nTOML error:\n{}\n\nA backup copy (.bak) was created at:\n{}\n\nYour settings have NOT been changed or overwritten. Fix the file manually, or choose Reset to Default to rewrite the default configuration (the .bak file is kept).",
+                &[
+                    &path.display().to_string(),
+                    &error.to_string(),
+                    &backup_path
+                        .as_ref()
+                        .map(|path| path.display().to_string())
+                        .unwrap_or_else(|| {
+                            tr_format(
+                                "{} (gagal dibuat)",
+                                "{} (could not be created)",
+                                &[&config_backup_path(path).display().to_string()],
+                            )
+                        }),
+                ],
             )),
-            Self::IoError { path, error } => Some(format!(
-                "Berkas konfigurasi tidak dapat diakses:\n{}\n\n{error}\n\nPengaturan Anda belum diubah.",
-                path.display()
+            Self::IoError { path, error } => Some(tr_format(
+                "Berkas konfigurasi tidak dapat diakses:\n{}\n\n{}\n\nPengaturan Anda belum diubah.",
+                "The configuration file could not be accessed:\n{}\n\n{}\n\nYour settings have not been changed.",
+                &[&path.display().to_string(), &error.to_string()],
             )),
             Self::Loaded(_) | Self::Missing(_) => None,
         }
@@ -445,8 +455,10 @@ fn backup_config_file(path: &Path) -> Option<PathBuf> {
     fs::copy(path, &backup).ok().map(|_| backup)
 }
 
-/// RC10: deduplikasi peringatan config yang sama per proses.
-fn log_warning_once(message: &str) {
+/// RC10/B14-N1: deduplikasi peringatan config yang sama per
+/// proses. Mengembalikan true hanya pada kemunculan pertama
+/// (yang benar-benar ditulis ke log).
+fn log_warning_once(message: &str) -> bool {
     use std::collections::HashSet;
     use std::sync::Mutex;
     static SEEN: Mutex<Option<HashSet<String>>> = Mutex::new(None);
@@ -454,6 +466,9 @@ fn log_warning_once(message: &str) {
     let seen = guard.get_or_insert_with(HashSet::new);
     if seen.insert(message.to_string()) {
         crate::logging::log(message);
+        true
+    } else {
+        false
     }
 }
 
@@ -489,7 +504,8 @@ fn sanitize_negative_numbers(text: &str) -> String {
                 && let Some(number) = value.as_integer()
                 && number < 0
             {
-                crate::logging::log(&format!(
+                // B14-N1: sekali per proses, bukan tiap load.
+                log_warning_once(&format!(
                     "config: recording.{field}={number} negatif, di-clamp ke 0"
                 ));
                 *value = toml::Value::Integer(0);
@@ -574,10 +590,16 @@ impl Config {
         // RC10: nilai negatif untuk field u32 di-clamp ke 0 dengan
         // peringatan, bukan menggagalkan seluruh config.
         let sanitized = sanitize_negative_numbers(text);
-        let mut config: Self = toml::from_str(&sanitized)?;
+        // B14-N1: error parse juga sekali per proses; parse()
+        // dipanggil berulang (Hub/record/save) dan dulu log
+        // clamp/error yang sama muncul sampai 6x per start.
+        let mut config: Self = toml::from_str(&sanitized).map_err(|error| {
+            log_warning_once(&format!("config: parse TOML gagal: {error}"));
+            ConfigError::Parse(error)
+        })?;
         let clamped = clamp_fps(config.recording.fps);
         if clamped != config.recording.fps {
-            crate::logging::log(&format!(
+            log_warning_once(&format!(
                 "config: recording.fps={} di luar nilai terizinkan 24/30/60/90/120, di-clamp ke {clamped}",
                 config.recording.fps
             ));
@@ -599,7 +621,7 @@ impl Config {
         ] {
             let clamped = (*value).min(max_percent);
             if clamped != *value {
-                crate::logging::log(&format!(
+                log_warning_once(&format!(
                     "config: {field}={} di luar rentang 0-{max_percent}%, di-clamp ke {clamped}",
                     *value
                 ));
@@ -609,7 +631,7 @@ impl Config {
         // RC10: countdown seragam Hub/record: snap ke 0/3/5.
         let countdown = normalize_countdown(config.recording.countdown_seconds);
         if countdown != config.recording.countdown_seconds {
-            crate::logging::log(&format!(
+            log_warning_once(&format!(
                 "config: recording.countdown_seconds={} di-snap ke {countdown} (pilihan 0/3/5)",
                 config.recording.countdown_seconds
             ));
@@ -763,9 +785,10 @@ fn default_pictures_directory() -> PathBuf {
 fn known_folder_pictures() -> Option<PathBuf> {
     use windows::Win32::System::Com::CoTaskMemFree;
     use windows::Win32::UI::Shell::{FOLDERID_Pictures, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
-    // SAFETY: SHGetKnownFolderPath mengembalikan PWSTR null-terminated
-    // milik pemanggil; disalin ke PathBuf lalu dibebaskan CoTaskMemFree.
-    unsafe {
+    // SAFETY: SHGetKnownFolderPath mengembalikan PWSTR
+    // null-terminated milik pemanggil; disalin ke String lalu
+    // dibebaskan CoTaskMemFree di blok unsafe yang sama.
+    let text = unsafe {
         let raw = SHGetKnownFolderPath(&FOLDERID_Pictures, KF_FLAG_DEFAULT, None).ok()?;
         if raw.is_null() {
             return None;
@@ -776,11 +799,12 @@ fn known_folder_pictures() -> Option<PathBuf> {
         }
         let text = String::from_utf16_lossy(std::slice::from_raw_parts(raw.0, len));
         CoTaskMemFree(Some(raw.0 as *const core::ffi::c_void));
-        if text.trim().is_empty() {
-            None
-        } else {
-            Some(PathBuf::from(text))
-        }
+        text
+    };
+    if text.trim().is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(text))
     }
 }
 
@@ -789,15 +813,35 @@ fn known_folder_pictures() -> Option<PathBuf> {
     None
 }
 
+/// B09-N4: hasil probe writability di-cache per proses
+/// (OnceLock + peta per direktori). `default_config_path()`
+/// dipanggil dari banyak jalur dan dulu tiap panggilan menulis
+/// lalu menghapus `.luke-capture-write-test` (27x per start).
+/// Direktori yang sama tidak di-probe ulang dalam satu proses;
+/// proses mode baru mem-probe ulang, jadi perubahan izin antar
+/// start tetap terlihat.
 fn directory_is_writable(dir: &Path) -> bool {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, bool>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(writable) = guard.get(dir)
+    {
+        return *writable;
+    }
     let probe = dir.join(".luke-capture-write-test");
-    match fs::write(&probe, b"") {
+    let writable = match fs::write(&probe, b"") {
         Ok(()) => {
             let _ = fs::remove_file(probe);
             true
         }
         Err(_) => false,
+    };
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(dir.to_path_buf(), writable);
     }
+    writable
 }
 
 #[derive(Debug)]
@@ -903,6 +947,61 @@ impl Language {
 /// sebagai string ("id"/"en", mis. UiPrefs). Nilai asing = ID.
 pub fn pick(language: &str, id: &'static str, en: &'static str) -> &'static str {
     Language::parse(language).unwrap_or_default().pick(id, en)
+}
+
+/// Bahasa antarmuka proses ini dari `config.language` di
+/// config.toml, di-cache sekali per proses (OnceLock). Dipakai
+/// modul backend murni (mis. `image_buffer`) yang tidak dapat
+/// memakai `tr()` lapisan Windows, agar pesan galatnya tidak
+/// bocor Indonesia di mode EN (S182). Proses mode baru membaca
+/// ulang, jadi ganti bahasa berlaku pada mode berikutnya.
+pub fn process_language() -> Language {
+    static LANGUAGE: std::sync::OnceLock<Language> = std::sync::OnceLock::new();
+    *LANGUAGE.get_or_init(|| {
+        // Baca kunci `language` langsung dari teks config, BUKAN
+        // lewat Config::parse: parse sendiri dapat memanggil
+        // tr() (peringatan kunci asing) dan OnceLock yang
+        // re-entrant akan deadlock.
+        let Ok(text) = fs::read_to_string(default_config_path()) else {
+            return Language::default();
+        };
+        for line in text.lines() {
+            let line = line.trim();
+            if line.starts_with('[') {
+                break;
+            }
+            if let Some((name, value)) = line.split_once('=')
+                && name.trim() == "language"
+            {
+                let value = value
+                    .split('#')
+                    .next()
+                    .unwrap_or(value)
+                    .trim()
+                    .trim_matches('"');
+                return Language::parse(value).unwrap_or_default();
+            }
+        }
+        Language::default()
+    })
+}
+
+/// Pintasan dwibahasa backend: pilih teks ID/EN mengikuti
+/// [`process_language`], setara `tr()` di lapisan Windows.
+pub fn tr(id: &'static str, en: &'static str) -> &'static str {
+    process_language().pick(id, en)
+}
+
+/// Templat dwibahasa dengan placeholder `{}` berurutan:
+/// `format!` Rust menuntut literal, jadi templatenya dipilih
+/// lewat [`tr`] lalu tiap `{}` diganti argumen berikutnya
+/// (argumen sudah diformat pemanggil bila perlu presisi/hex).
+pub fn tr_format(id: &'static str, en: &'static str, args: &[&str]) -> String {
+    let mut out = tr(id, en).to_string();
+    for arg in args {
+        out = out.replacen("{}", arg, 1);
+    }
+    out
 }
 
 /// Kunci teks layar utama. Tabel ID/EN di `translate` bersifat
@@ -1951,5 +2050,32 @@ mod rc10_config_tests {
     #[test]
     fn tipe_salah_tetap_error() {
         assert!(Config::parse("[recording]\nfps = \"cepat\"\n").is_err());
+    }
+    #[test]
+    fn log_warning_once_hanya_pertama_yang_ditulis() {
+        // B14-N1: pesan clamp/parse yang sama tidak berulang 6x.
+        let message = format!("config: uji log_warning_once rc11 {}", std::process::id());
+        assert!(log_warning_once(&message));
+        assert!(!log_warning_once(&message));
+        assert!(!log_warning_once(&message));
+    }
+    #[test]
+    fn directory_is_writable_di_cache_per_proses() {
+        // B09-N4: panggilan kedua memakai cache, bukan probe
+        // tulis-hapus lagi — terbukti dari direktori yang sudah
+        // dihapus tetap dilaporkan sesuai hasil probe pertama.
+        let dir = std::env::temp_dir().join(format!(
+            "luke-capture-writable-cache-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        assert!(directory_is_writable(&dir));
+        assert!(!dir.join(".luke-capture-write-test").exists());
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(
+            directory_is_writable(&dir),
+            "hasil cache harus dipakai, bukan probe ulang"
+        );
     }
 }

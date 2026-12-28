@@ -1,6 +1,6 @@
 # Luke Capture — Architecture Decision Record (M0)
 
-Status: initial decision document (M0) + implementation status; the module structure below follows the actual RC6 code tree.
+Status: initial decision document (M0) + implementation status; the module structure below follows the actual RC11 code tree.
 Audit date: 23 December 2026.
 The name "Luke Capture" is still provisional.
 
@@ -152,6 +152,7 @@ src/
   handoff.rs
   image_buffer.rs
   telemetry.rs
+  device_profile.rs  (adaptive device profile: recommends, never hard-locks)
   app/
     mod.rs           (shared hotkey/zoom marker definitions)
     windows.rs       (Hub, tray, overlay, Settings, native dialogs)
@@ -171,6 +172,8 @@ src/
   editor_video/
     mod.rs           (trim/operation model)
     windows_reader.rs (Media Foundation Source Reader preview)
+    windows_export.rs (native Media Foundation MP4 export, no FFmpeg)
+    gif.rs           (GIF export via optional FFmpeg)
     windows_ui.rs    (egui video-editor UI)
 build.rs             (generates .rc VERSIONINFO + manifest from Cargo version)
 packaging/           (LukeCapture.iss Inno Setup, LukeCapture.wxs WiX/MSI)
@@ -333,8 +336,8 @@ The targets below are a budget, not a claim:
 
 | Metric | Target |
 |---|---:|
-| Core binary | 10–25 MB |
-| Tray idle RAM | 15–40 MB |
+| Core binary | 10–25 MiB |
+| Tray idle RAM | 15–40 MiB |
 | Tray startup | <1 second on a modern device |
 | Eco recording | 720p 24/30 FPS, UI stays responsive |
 
@@ -500,3 +503,11 @@ Status: AWAITING PHYSICAL TEST on Windows 10 LTSC / Core i3 Gen 2; not final, no
 - Save clipped at 1024x768: compact top bar needed 992 px of 972 px available in the copied state; slimmed to 970 px.
 - Image editor: stamps, duplicate/layer/free rotation, text styles, HSV+HEX color picker with recent colors, worker-thread Save/Copy/Pin, zoom-to-cursor + 100% button, selection restored by undo/redo. Video editor: contextual inspector, timeline zoom/ruler/waveform, even interactive crop, Space/J/K/L, post-export actions. Recording: real FPS snap 24/30/60/90/120, unified bitrate estimator, frozen pause timer from one `paused_total` source, human Review summary + Detail, partial recovery offered at Hub open, stale pin/sidecar sweeps, single-instance Hub mutex, hotkey suspend while overlay is open.
 - Installer/MSI/updater: MSI version scheme field3 = patch*100+rc (final patch*100+99; rc10 = 2.0.10.0), `AllowSameVersionUpgrades`, ISCC 0-warning gate, empty Captures folder removed on non-upgrade uninstall, updater asset-name sanitising + x64 setup filter + helper SHA-256 re-verification + download-folder path validation. Config tolerates UTF-8 BOM, clamps negatives, snaps countdown 0/3/5, never overwrites an existing `.bak`. CLI `--help` and arity validation for every mode.
+
+## 22. v2.0.0-rc11 implementation status
+
+Status: IN PROGRESS — awaiting green CI and physical test on Windows 10 LTSC / Core i3 Gen 2; not final, not code-signed. Figures are recorded in `BENCHMARK-REPORT.md` only after the release binary exists.
+
+- Packaging fixes carried in from PR #1: a failed native export no longer leaves a `*.partial.mp4` behind; the Inno wizard keeps `{app}\Captures` after a successful install where the user chose it (`MediaFolderKept`), while a cancelled wizard still removes the empty folder; the WiX build receives `-d ProductVersion=$numeric` so the MSI version derives from the Cargo version (rc11 = 2.0.11.0, final 2.0.0 = 2.0.99.0) with no hardcoded version in `packaging/LukeCapture.wxs`.
+- CI QA gates added for RC11 (`.github/workflows/windows.yml`): ffprobe asserts on the 640x360 and 1366x768 encode tests (video `bit_rate` floor, `avg_frame_rate` = 30, `nb_frames`, `|audio - video| < 40 ms`); native export duration asserted within ±2% at the speed the CLI test path covers; ISCC 0-warning assert; an interactive-wizard clean install asserting `{app}\Captures` still exists after the wizard finishes; MSI `ProductVersion` numeric derivation simulated for 2.0.0 -> 2.0.99.0; seven new mandatory UI screenshots (Hub Edit Video (File), editor Select + Hapus Objek, transparent inline text, HSV + #HEX color picker, Video Editor split segment selected, Review with exactly one `Tersimpan:` line, recording toolbar without clipped text). Screenshot state triggers use `LUKE_CAPTURE_CI_*` environment variables read by the app; a missing or undersized screenshot fails CI.
+- Honest limits: the synthetic encode-test content is highly compressible (moving gradient at 640x360, static split pattern at 1366x768), so its measured `bit_rate` legitimately sits far below the 6–12 Mbps desktop-text target under PeakConstrainedVBR; the CI floor catches a collapsed/broken rate control, it does not prove desktop bitrate. Desktop bitrate, Video Editor audio preview, and toolbar text at 100%/125%/150% DPI remain physical-test items (`TESTING-CHECKLIST.md`).
