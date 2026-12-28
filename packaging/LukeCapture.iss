@@ -221,7 +221,7 @@ begin
     'Install folder\Captures (recommended when the install folder is writable)'));
   MediaPage.Add(PickText('Pictures\Luke Capture (folder Pictures Windows)',
     'Pictures\Luke Capture (the Windows Pictures folder)'));
-  MediaPage.SelectedValueIndex := 1;
+  MediaPage.Values[1] := True;
 end;
 
 function ShouldSkipPage(PageID: Integer): Boolean;
@@ -265,8 +265,12 @@ begin
   if (MediaPage = nil) or (CurPageID <> MediaPage.ID) then
     Exit;
   { Tampilkan path Captures yang sebenarnya sesuai folder
-    instalasi yang baru dipilih pengguna. }
-  MediaPage.CheckListBox.Items[0] :=
+    instalasi yang baru dipilih pengguna. RC11: pakai
+    ItemCaption, BUKAN CheckListBox.Items[0] -- mutasi langsung
+    Items merusak sinkronisasi daftar internal halaman opsi dan
+    memicu "List index out of bounds (1)" saat halaman tampil
+    (terbukti di CI wizard interaktif, opsi kedua hilang). }
+  MediaPage.CheckListBox.ItemCaption[0] :=
     AddBackslash(WizardDirValue) + 'Captures' +
     PickText(' (folder instalasi)', ' (install folder)');
   if MediaAutoDir = WizardDirValue then
@@ -274,9 +278,9 @@ begin
   MediaAutoDir := WizardDirValue;
   if (not IsProgramFilesPath(WizardDirValue)) and
      InstallDirWritable(WizardDirValue) then
-    MediaPage.SelectedValueIndex := 0
+    MediaPage.Values[0] := True
   else
-    MediaPage.SelectedValueIndex := 1;
+    MediaPage.Values[1] := True;
   Log('LukeCapture media default: dir=' + WizardDirValue +
     ' selected=' + IntToStr(MediaPage.SelectedValueIndex));
 end;
