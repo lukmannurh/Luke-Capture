@@ -3522,7 +3522,8 @@ fn paint_toolbar(hwnd: HWND) {
             let _ = GetTextExtentPoint32W(hdc, &wide, &mut extent);
             // Label Mic/Suara digeser kanan agar titik status di
             // kiri tidak menimpa huruf pertama (screenshot CI RC11).
-            let text_x = rect.left + (rect.right - rect.left - extent.cx) / 2
+            let text_x = rect.left
+                + (rect.right - rect.left - extent.cx) / 2
                 + if active.is_some() { s(6) } else { 0 };
             let text_y = rect.bottom - s(17);
             let _ = TextOutW(hdc, text_x, text_y, &wide);
