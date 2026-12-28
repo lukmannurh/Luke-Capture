@@ -2859,7 +2859,7 @@ static DROP_BADGE: Mutex<Option<(Instant, u64, bool)>> = Mutex::new(None);
 /// di DPI 100/125/150% maupun bahasa EN.
 const TOOLBAR_HEIGHT: i32 = 48;
 /// Area kiri tetap: drag handle + titik REC + timer.
-const TOOLBAR_TIMER_WIDTH: i32 = 118;
+const TOOLBAR_TIMER_WIDTH: i32 = 140;
 
 #[derive(Clone, Copy, PartialEq)]
 enum ToolbarButton {
@@ -3520,7 +3520,10 @@ fn paint_toolbar(hwnd: HWND) {
             let wide: Vec<u16> = label.encode_utf16().collect();
             let mut extent = SIZE::default();
             let _ = GetTextExtentPoint32W(hdc, &wide, &mut extent);
-            let text_x = rect.left + (rect.right - rect.left - extent.cx) / 2;
+            // Label Mic/Suara digeser kanan agar titik status di
+            // kiri tidak menimpa huruf pertama (screenshot CI RC11).
+            let text_x = rect.left + (rect.right - rect.left - extent.cx) / 2
+                + if active.is_some() { s(6) } else { 0 };
             let text_y = rect.bottom - s(17);
             let _ = TextOutW(hdc, text_x, text_y, &wide);
             // Titik status hijau (aktif) / merah (mati) Mic/Suara.
