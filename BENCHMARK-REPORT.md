@@ -98,15 +98,14 @@ Status: AWAITING PHYSICAL TEST on Windows 10 LTSC / Core i3 Gen 2. Final figures
 
 ## v2.0.0-rc11
 
-Status: AWAITING RELEASE BINARY — no rc11 figures exist yet. Every value below is filled in from the official rc11 `windows-latest` CI run and release assets after the tag is built; nothing here is estimated or carried over from rc10. Comparison baseline: rc10 exe 5,420,544 bytes = 5.169 MiB.
+Status: AWAITING PHYSICAL TEST on Windows 10 LTSC / Core i3 Gen 2. Final figures from the official rc11 CI run 52252610836 (green, 28 Dec 2026, commit f1f78a8b6e91bd669985dd054b309f7c40cc73a9, merged via PR #1 as edcb9caac78f8317e01aff0e452dc60c73ffc9a6): https://github.com/lukmannurh/Luke-Capture/actions/runs/52252610836 — release workflow 52256001012 green.
 
-- CI run: AWAITING (link + commit SHA).
-- Exe: AWAITING bytes = AWAITING MiB (delta vs rc10 5.169 MiB: AWAITING).
-- Exe SHA-256 (CI artifact): AWAITING (final release hash will be in the release assets' SHA256SUMS-v2.0.0-rc11.txt).
-- Windows unit tests: AWAITING passed / failed / ignored; clippy -D warnings: AWAITING; check-i18n: AWAITING.
-- Encode ffprobe 640x360 (video-only and video+audio): bit_rate / avg_frame_rate / nb_frames / duration / A/V delta AWAITING. Encode ffprobe 1366x768: AWAITING. Note: synthetic content is highly compressible, so bit_rate is expected far below the 6–12 Mbps desktop-text target; the CI floor only catches a collapsed rate control.
-- Native export duration vs ±2% tolerance: AWAITING per speed covered by the CLI test path.
-- Shutdown with close_to_tray=false: AWAITING s. Tray Working Set / Private Bytes: AWAITING MiB.
-- ISCC warnings: AWAITING (gate: 0). Interactive-wizard clean install `{app}\Captures` present after wizard: AWAITING. In-place upgrade rc10 -> rc11 (Inno and MSI): AWAITING; MSI ProductVersion expected 2.0.11.0, final-version simulation 2.0.0 -> 2.0.99.0: AWAITING.
-- CI screenshots: 27 mandatory shots expected (20 existing + 7 new RC11), visually inspected: AWAITING.
+- Exe: 5,511,680 bytes = 5.256 MiB (+91,136 bytes / +0.087 MiB from rc10's 5.169 MiB).
+- Exe SHA-256 (release asset): b672027888aa33c6c1d9047165738d65c3a86442a486e7a14364dcd998538f74 (matches SHA256SUMS-v2.0.0-rc11.txt).
+- Windows unit tests: 220 passed, 0 failed (+2 bin tests); clippy -D warnings clean; check-i18n OK including --self-test probe P4.
+- Encode ffprobe: 640x360 video-only bit_rate=115349 avg_frame_rate=30/1 nb_frames=90 duration=3.000000; 640x360 video+audio same video stream, AAC 48000 Hz 2ch duration=3.008000 (A/V delta 0.008 s); 1366x768 video+audio bit_rate=22888 avg_frame_rate=30/1 nb_frames=90, A/V delta 0.008 s. Synthetic content is highly compressible, so these bit_rates are far below the 6-12 Mbps desktop-text target; the CI floor only catches a collapsed rate control. Real desktop bitrate must be measured in the physical test (log line `mp4-writer readback`).
+- Native export speeds (trim+cut+crop, expected 1.7 s source): 0.5x video duration=3.366667 (expected 3.4), 1.5x 1.133300 (expected 1.133333), 2.0x 0.866633 (expected 0.85) — all within +-2%; audio within -40/+50 ms of video.
+- Shutdown with close_to_tray=false: 0 processes left after 0.12 s. Tray Working Set 16.75 MiB, Private Bytes 4.71 MiB.
+- ISCC 0 warnings. Interactive-wizard clean install: `{app}\Captures` present after wizard finished (7 Enter), config points at Captures, Captures survives uninstall, no uninstall entry left. In-place upgrade rc10 -> rc11 (Inno and MSI): config intact, 1 uninstall entry; MSI ProductVersion 2.0.11.0; final-version simulation 2.0.0 -> 2.0.99.0 verified in CI.
+- 27 CI screenshots captured and visually inspected (20 existing + Hub Edit Video (File), Editor Select+Hapus Objek, inline text transparent, color picker HSV+#HEX, Video Editor Split segment selected, Review single Tersimpan line, record toolbar without clipped text). Two visual defects found and fixed pre-release: installer media page "List index out of bounds (1)" (CheckListBox.Items mutation) and toolbar timer/status-dot overlap.
 - Physical test on Windows 10 LTSC / Core i3 Gen 2: PENDING (see TESTING-CHECKLIST.md RC11 regression).
