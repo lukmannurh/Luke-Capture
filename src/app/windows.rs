@@ -26,7 +26,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
-use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree};
+use windows::Win32::System::Com::{
+    COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
+};
 use windows::Win32::System::DataExchange::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::*;
@@ -7662,10 +7664,40 @@ const BIF_RETURNONLYFSDIRS: u32 = 0x0001;
 const BIF_EDITBOX: u32 = 0x0010;
 const BIF_NEWDIALOGSTYLE: u32 = 0x0040;
 
+/// `B10-N5`: `CoInitializeEx` yang berhasil wajib dipasangkan dengan
+/// `CoUninitialize`. Dulu panggilan itu diabaikan, sehingga setiap
+/// dialog folder menambah hitungan COM yang tidak pernah turun.
+struct ComApartment {
+    must_uninitialize: bool,
+}
+
+impl ComApartment {
+    fn init() -> Self {
+        // SAFETY: panggilan Win32 tanpa pointer keluar; nilai balik
+        // HRESULT dibaca langsung.
+        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        // SUCCEEDED mencakup S_OK (baru) dan S_FALSE (sudah aktif di
+        // thread ini). Keduanya menambah satu referensi yang harus
+        // dilepas. RPC_E_CHANGED_MODE tidak boleh dilepas.
+        Self {
+            must_uninitialize: hr.0 >= 0,
+        }
+    }
+}
+
+impl Drop for ComApartment {
+    fn drop(&mut self) {
+        if self.must_uninitialize {
+            // SAFETY: hanya dilepas bila init di atas berhasil.
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
 pub fn pick_folder_dialog(initial_dir: &Path) -> Option<PathBuf> {
     // SAFETY: COM/Media Foundation di thread ini; interface dimiliki lokal dan dilepas (Drop/Release) pada jalur yang sama, pointer buffer valid selama pemanggilan sinkron.
+    let _com = ComApartment::init();
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let mut display_name = vec![0u16; 260];
         let title = wide_null(tr(
             "Pilih folder hasil Luke Capture",
