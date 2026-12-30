@@ -1593,21 +1593,38 @@ impl VideoEditorApp {
                 );
             }
         }
-        // RC14: titik split digambar sebagai CELAH, bukan satu garis
-        // di atas gambar. Celah gelap 6 px + dua tepi amber membuat
-        // dua segmen terlihat terpisah (keluhan pengguna rc13: "tidak
-        // ada jarak atau efek terpisah").
+        // RC14.1: titik split digambar sebagai CELAH lebar, bukan garis.
+        // Celah 16 px selebar rel, diisi warna latar rel, dengan satu
+        // garis gelap di dalam tiap tepi. Hasilnya dua klip terlihat
+        // terpisah, bukan satu garis tipis di atas gambar. Keluhan
+        // pengguna rc13: "kenapa saat split gk ada jarak atau efek
+        // terpisah". Celah 6 px sebelumnya terlalu sempit dan warnanya
+        // hampir sama dengan pita gelap, jadi tidak terbaca.
+        const GAP_HALF: f32 = 8.0;
         for point in &self.split_points {
             let x = self.time_to_x(rect, *point);
             if x < rect.left() || x > rect.right() {
                 continue;
             }
             let gap = egui::Rect::from_min_max(
-                egui::pos2(x - 3.0, rect.top() + 18.0),
-                egui::pos2(x + 3.0, rect.bottom() - 26.0),
+                egui::pos2(x - GAP_HALF, rect.top() + 20.0),
+                egui::pos2(x + GAP_HALF, rect.bottom() - 26.0),
             );
-            painter.rect_filled(gap, 0.0, egui::Color32::from_rgb(0x0A, 0x0F, 0x16));
-            for edge in [x - 3.0, x + 3.0] {
+            painter.rect_filled(gap, 2.0, egui::Color32::from_rgb(0x1F, 0x29, 0x37));
+            for (edge, inner) in [
+                (x - GAP_HALF, x - GAP_HALF + 1.5),
+                (x + GAP_HALF - 1.5, x + GAP_HALF),
+            ] {
+                painter.rect_filled(
+                    egui::Rect::from_min_max(
+                        egui::pos2(inner.min(edge), gap.top()),
+                        egui::pos2(inner.max(edge), gap.bottom()),
+                    ),
+                    0.0,
+                    egui::Color32::from_rgb(0x0B, 0x11, 0x18),
+                );
+            }
+            for edge in [x - GAP_HALF, x + GAP_HALF] {
                 painter.line_segment(
                     [egui::pos2(edge, gap.top()), egui::pos2(edge, gap.bottom())],
                     egui::Stroke::new(1.5, egui::Color32::from_rgb(0xF5, 0x9E, 0x0B)),
