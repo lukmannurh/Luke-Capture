@@ -9,6 +9,7 @@
     <img src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-333?style=flat-square" alt="Platform: Windows 10 and 11">
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-333?style=flat-square" alt="License: MIT"></a>
     <img src="https://img.shields.io/badge/built%20with-Rust-dea584?style=flat-square" alt="Built with Rust">
+    <a href="https://github.com/lukmannurh/Luke-Capture/actions/workflows/windows.yml"><img src="https://img.shields.io/github/actions/workflow/status/lukmannurh/Luke-Capture/windows.yml?style=flat-square" alt="Windows build"></a>
   </p>
 
   <p>
@@ -33,6 +34,12 @@ older hardware, including Windows 10 LTSC laptops in the Intel Core i3 Gen 2 /
 8 GB RAM class. Everything runs locally and offline. FFmpeg is never
 downloaded automatically, and by default nothing keeps running in the
 background after you close the app.
+
+## Screenshots
+
+![Luke Capture Control Hub](assets/screenshot-hub.png)
+
+Control Hub, `v2.0.0-rc11` build. Closing this window ends the process; the app does not sit in the tray unless you enable it.
 
 ## Features
 
