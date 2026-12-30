@@ -693,11 +693,10 @@ impl Mp4Writer {
         state.inner = None; // Release writer lama sebelum file dihapus.
         let _ = std::fs::remove_file(&self.path);
         state.inner = Some(
-            create_inner(&self.path, self.config, EncoderMode::Software).map_err(|error| {
+            create_inner(&self.path, self.config, EncoderMode::Software).inspect_err(|_| {
                 // RC12 B06-N1: retry software gagal tidak boleh
                 // meninggalkan berkas parsial.
                 let _ = std::fs::remove_file(&self.path);
-                error
             })?,
         );
         state.mode = EncoderMode::Software;

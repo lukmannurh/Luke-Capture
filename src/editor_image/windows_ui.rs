@@ -493,6 +493,8 @@ pub struct ImageEditorApp {
     io_rx: Option<std::sync::mpsc::Receiver<IoOutcome>>,
     /// RC10 M-2: TextEdit sub-bar benar-benar fokus.
     subbar_text_focused: bool,
+    /// RC12: satu snapshot undo per rentetan dorongan panah.
+    nudge_burst: bool,
     color_before_custom: Option<EditorColor>,
     show_text_style: bool,
     rotated_rx: Option<std::sync::mpsc::Receiver<(u64, Option<ImageBuffer>)>>,
@@ -589,6 +591,7 @@ impl ImageEditorApp {
             last_title: String::new(),
             io_rx: None,
             subbar_text_focused: false,
+            nudge_burst: false,
             color_before_custom: None,
             show_text_style: false,
             rotated_rx: None,
@@ -1639,6 +1642,43 @@ impl ImageEditorApp {
         {
             self.mark_objects_dirty(ctx);
             return;
+        }
+        // RC12: dorongan panah = 1 px, Shift = 2 px. Satu snapshot undo
+        // untuk satu rentetan, bukan satu per tekan.
+        let nudge = ctx.input(|input| {
+            let step = if input.modifiers.shift { 2.0 } else { 1.0 };
+            let mut delta = (0.0_f32, 0.0_f32);
+            if input.key_pressed(egui::Key::ArrowLeft) {
+                delta.0 -= step;
+            }
+            if input.key_pressed(egui::Key::ArrowRight) {
+                delta.0 += step;
+            }
+            if input.key_pressed(egui::Key::ArrowUp) {
+                delta.1 -= step;
+            }
+            if input.key_pressed(egui::Key::ArrowDown) {
+                delta.1 += step;
+            }
+            let held = input.key_down(egui::Key::ArrowLeft)
+                || input.key_down(egui::Key::ArrowRight)
+                || input.key_down(egui::Key::ArrowUp)
+                || input.key_down(egui::Key::ArrowDown);
+            (delta, held)
+        });
+        if nudge.0 != (0.0, 0.0) {
+            let (dx_nudge, dy_nudge) = nudge.0;
+            if !self.nudge_burst {
+                self.document.record_history_snapshot();
+                self.nudge_burst = true;
+            }
+            if self.document.nudge_selected_live(dx_nudge, dy_nudge) {
+                self.mark_objects_dirty(ctx);
+            }
+            return;
+        }
+        if !nudge.1 {
+            self.nudge_burst = false;
         }
         if self.crop.is_some() {
             if ctx.input(|input| input.key_pressed(egui::Key::Enter)) {

@@ -1157,6 +1157,27 @@ impl EditorDocument {
         self.record_history();
     }
 
+    /// Menggeser objek terpilih tanpa mencatat history. Pemanggil mencatat
+    /// satu snapshot di awal rentetan dorongan panah, lalu memanggil ini
+    /// untuk setiap langkah. Satu langkah undo mengembalikan seluruh rentetan.
+    pub fn nudge_selected_live(&mut self, dx: f32, dy: f32) -> bool {
+        if !dx.is_finite() || !dy.is_finite() || (dx == 0.0 && dy == 0.0) {
+            return false;
+        }
+        let Some(id) = self.selection else {
+            return false;
+        };
+        let Some(object) = self.state.objects.iter_mut().find(|o| o.id == id) else {
+            return false;
+        };
+        object.shape = object.shape.map_points(&|point| Point {
+            x: point.x + dx,
+            y: point.y + dy,
+        });
+        self.mark_dirty();
+        true
+    }
+
     /// Moves the selected object without recording history (see above).
     /// RC10: ganti bentuk objek terpilih (resize dari salinan awal
     /// gestur) tanpa mencatat history.
@@ -4985,5 +5006,70 @@ mod rc12_annotation_transform_tests {
         doc.add_object(line_object(), Color::RED, 2.0);
         doc.set_crop(None); // sudah tanpa crop
         assert!(!doc.can_undo(), "tidak ada langkah undo untuk no-op");
+    }
+}
+
+#[cfg(test)]
+mod rc12_nudge_tests {
+    use super::*;
+
+    fn line() -> Shape {
+        Shape::Line {
+            from: Point::new(10.0, 12.0),
+            to: Point::new(30.0, 32.0),
+        }
+    }
+
+    fn endpoints(shape: &Shape) -> (Point, Point) {
+        match shape {
+            Shape::Line { from, to } => (*from, *to),
+            other => panic!("bukan garis: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn dorongan_menggeser_objek_terpilih() {
+        let mut doc = EditorDocument::new(200, 200);
+        doc.add_object(line(), Color::RED, 2.0);
+        assert!(doc.nudge_selected_live(1.0, -2.0));
+        let (from, to) = endpoints(&doc.objects()[0].shape);
+        assert_eq!((from.x, from.y), (11.0, 10.0));
+        assert_eq!((to.x, to.y), (31.0, 30.0));
+    }
+
+    #[test]
+    fn dorongan_tanpa_seleksi_tidak_mengubah_apa_pun() {
+        let mut doc = EditorDocument::new(200, 200);
+        doc.add_object(line(), Color::RED, 2.0);
+        doc.select(None);
+        let before = doc.revision();
+        assert!(!doc.nudge_selected_live(1.0, 1.0));
+        assert_eq!(doc.revision(), before);
+    }
+
+    #[test]
+    fn dorongan_nol_tidak_mengotori_dokumen() {
+        let mut doc = EditorDocument::new(200, 200);
+        doc.add_object(line(), Color::RED, 2.0);
+        let before = doc.revision();
+        assert!(!doc.nudge_selected_live(0.0, 0.0));
+        assert!(!doc.nudge_selected_live(f32::NAN, 1.0));
+        assert_eq!(doc.revision(), before);
+    }
+
+    #[test]
+    fn satu_snapshot_mengembalikan_seluruh_rentetan() {
+        let mut doc = EditorDocument::new(200, 200);
+        doc.add_object(line(), Color::RED, 2.0);
+        // Pemanggil mencatat satu snapshot di awal rentetan.
+        doc.record_history_snapshot();
+        for _ in 0..10 {
+            assert!(doc.nudge_selected_live(1.0, 0.0));
+        }
+        let (from, _) = endpoints(&doc.objects()[0].shape);
+        assert_eq!(from.x, 20.0);
+        assert!(doc.undo());
+        let (from, _) = endpoints(&doc.objects()[0].shape);
+        assert_eq!(from.x, 10.0, "undo harus membatalkan sepuluh langkah");
     }
 }
