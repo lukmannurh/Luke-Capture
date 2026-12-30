@@ -41,7 +41,7 @@
   one undo step, not thirty.
 - **`--delay <seconds>`** waits before a capture mode starts. There is no
   countdown window, because that window would be captured by `--fullscreen`.
-- The top-bar buttons are measured from their own text, so **"Simpan Sebagai..."
+- The top-bar buttons are measured from their own text, so **"Save As..."
   is no longer cut off**.
 - The installer uninstaller removes only the output folder the wizard created,
   only when it is empty and setup never finished.
@@ -120,7 +120,7 @@ Control Hub on Windows, `v2.0.0-rc13` build. Closing this window ends the proces
 
 **Video editor**
 
-- Open an existing MP4 straight from the Control Hub with **Edit Video (File)**, next to Edit Gambar (File).
+- Open an existing MP4 straight from the Control Hub with **Edit Video (File)**, next to Edit Image (File).
 - Thumbnail timeline with playhead, zoom, time ruler, and audio waveform: big play/pause, Space/J/K/L, scrub, trim, split and delete segments, interactive even crop in the preview, mute/volume, and 0.5x-2x speed with loudness-correct WSOLA. A contextual inspector shows source/trim/output/crop/audio details on wide windows.
 - **Native MP4 export** through Windows Media Foundation: trim, middle cuts, crop, volume, and speed work without FFmpeg. FFmpeg stays optional for lossless trim, WebM, and remuxing fragmented MP4/MKV, and the source file is never overwritten.
 
@@ -138,7 +138,7 @@ Settings, or set it in `config.toml`:
 
 ```toml
 language = "en"   # English
-language = "id"   # Bahasa Indonesia
+language = "id"   # Indonesian
 ```
 
 Every user-facing string in the Control Hub, the capture overlay, the image editor,
@@ -167,10 +167,10 @@ All formats: [release v2.0.0-rc13](https://github.com/lukmannurh/Luke-Capture/re
 
 ## Installation
 
-1. Download the installer above and open it. The wizard asks for a language first (Bahasa Indonesia / English), then the install location and output folder.
+1. Download the installer above and open it. The wizard asks for a language first (Indonesian / English), then the install location and output folder.
 2. If the blue SmartScreen screen appears, click **More info -> Run anyway** (see the code-signing note below).
 3. Open Luke Capture from the Start Menu or the tray icon.
-4. Click **Capture Area** ("Ambil Area" in the Indonesian UI), drag over a screen area, and the editor opens.
+4. Click **Capture Area**, drag over a screen area, and the editor opens. The Indonesian interface shows the same control with its translated label.
 
 The installer upgrades in place in the same folder with one Apps & features
 entry and no UAC. `config.toml` and your captures/recordings are never
