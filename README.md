@@ -37,9 +37,9 @@ background after you close the app.
 
 ## Screenshots
 
-![Luke Capture Control Hub](assets/screenshot-hub.png)
+![Luke Capture Control Hub](assets/screenshot-hub.jpg)
 
-Control Hub, `v2.0.0-rc11` build. Closing this window ends the process; the app does not sit in the tray unless you enable it.
+Control Hub on Windows, `v2.0.0-rc11` build. Closing this window ends the process; the app does not sit in the tray unless you enable it.
 
 ## Features
 
