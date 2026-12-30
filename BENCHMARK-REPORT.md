@@ -110,6 +110,31 @@ Status: AWAITING PHYSICAL TEST on Windows 10 LTSC / Core i3 Gen 2. Final figures
 - 27 CI screenshots captured and visually inspected (20 existing + Hub Edit Video (File), Editor Select+Delete Object, inline text transparent, color picker HSV+#HEX, Video Editor Split segment selected, Review single Saved line, record toolbar without clipped text). Two visual defects found and fixed pre-release: installer media page "List index out of bounds (1)" (CheckListBox.Items mutation) and toolbar timer/status-dot overlap.
 - Physical test on Windows 10 LTSC / Core i3 Gen 2: PENDING (see TESTING-CHECKLIST.md RC11 regression).
 
+## v2.0.0-rc14
+
+- CI `windows-latest` run `52756331401` on `e27cd64`: format check, i18n wrapper
+  check, `cargo check`, `clippy -D warnings`, 263 unit tests and 4 integration
+  tests (all passed), Inno installer, MSI, in-place upgrade, and 27 mandatory UI
+  screenshots.
+- Exe: 5,537,280 bytes / 5.28 MiB. Tray process after 60 s idle: Working Set
+  16.74 MiB, Private Bytes 4.71 MiB.
+- ISCC 0 warnings. MSI `ProductVersion` 2.0.14.0. In-place upgrade RC10
+  (2.0.0.10) to rc14: config intact, one Apps and features entry, user files
+  intact, no Startup entry, no Scheduled Task, no Service.
+- UI changes in rc14: crop cuts the preview outside crop mode; transport buttons
+  are 46 px circles; toolbar buttons are pills; the slider handle is a circle on
+  a 5 px rail; the Review window is player-style with a single `Saved:` line;
+  preview decode is sequential with a 33 ms gate and a 1280 px downscale; split
+  points are drawn as a 16 px slot with two amber edges; removed ranges are
+  drawn as a dark hatched hole.
+- Pixel check of the CI split-segment screenshot: the slot at the split spans 16
+  columns of track background between two amber edges. The two clips read as
+  separate clips.
+- Not verified: preview smoothness on Intel HD 3000, the crop frame while crop
+  mode is active, and toolbar text at 125% scaling. These stay in
+  `TESTING-CHECKLIST.md` for the physical test.
+- Builds are not code-signed.
+
 ## v2.0.0-rc13
 
 - CI `windows-latest` run `52739250896` on `235f0da`: format check, i18n string
