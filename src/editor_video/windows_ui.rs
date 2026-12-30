@@ -159,6 +159,11 @@ impl VideoEditorApp {
                 return;
             };
             let mut thumb_index = 0usize;
+            // RC14: posisi frame terakhir yang di-decode. Dipakai
+            // untuk memilih antara decode berurutan (murah) dan seek
+            // (mahal). rc13 selalu seek per frame -> pratinjau
+            // tersendat dan patah-patah.
+            let mut decoder_pos: Option<Duration> = None;
             loop {
                 // Permintaan frame terbaru menang; yang lama dibuang.
                 let mut latest: Option<(u64, Duration)> = None;
@@ -171,7 +176,44 @@ impl VideoEditorApp {
                     latest = Some(request);
                 }
                 if let Some((id, time)) = latest {
-                    let frame = reader.frame_at(time);
+                    let contiguous = decoder_pos.is_some_and(|pos| {
+                        time >= pos.saturating_sub(Duration::from_millis(20))
+                            && time <= pos + Duration::from_millis(700)
+                    });
+                    let mut decoded: Option<Result<ImageBuffer, String>> = None;
+                    if contiguous {
+                        for _ in 0..8 {
+                            match reader.next_sample() {
+                                Ok(Some((timestamp, frame))) => {
+                                    let at = Duration::from_nanos(timestamp.max(0) as u64 * 100);
+                                    decoder_pos = Some(at);
+                                    if at + Duration::from_millis(15) >= time {
+                                        decoded = Some(Ok(frame));
+                                        break;
+                                    }
+                                }
+                                Ok(None) => {
+                                    decoder_pos = None;
+                                    break;
+                                }
+                                Err(error) => {
+                                    decoded = Some(Err(error));
+                                    decoder_pos = None;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let frame = match decoded {
+                        Some(result) => result,
+                        None => {
+                            let result = reader.frame_at(time);
+                            if result.is_ok() {
+                                decoder_pos = Some(time);
+                            }
+                            result
+                        }
+                    };
                     if preview_tx.send(PreviewMsg::Frame(id, frame)).is_err() {
                         break;
                     }
@@ -187,6 +229,7 @@ impl VideoEditorApp {
                     continue;
                 }
                 if thumb_index < THUMB_COUNT {
+                    decoder_pos = None;
                     let time = duration.mul_f64((thumb_index as f64 + 0.5) / THUMB_COUNT as f64);
                     if let Ok(frame) = reader.frame_at(time) {
                         let thumb = frame.downscale_max_width(160);
@@ -973,19 +1016,38 @@ impl VideoEditorApp {
         );
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 8.0, egui::Color32::from_rgb(0x11, 0x18, 0x27));
-        let aspect = self.source_width as f32 / self.source_height.max(1) as f32;
+        // RC14: pratinjau menampilkan bagian hasil crop. Dulu hanya
+        // bingkai crop yang digambar dan gambar tetap utuh, jadi
+        // crop terasa tidak bekerja. Di dalam mode crop, gambar utuh
+        // tetap dipakai supaya bingkai bisa digeser.
+        let full_uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+        let (aspect, uv) = match (self.edit.crop, self.crop_mode) {
+            (Some(crop), false) if crop.width > 0 && crop.height > 0 => {
+                let source_w = self.source_width.max(1) as f32;
+                let source_h = self.source_height.max(1) as f32;
+                let left = (crop.x as f32 / source_w).clamp(0.0, 1.0);
+                let top = (crop.y as f32 / source_h).clamp(0.0, 1.0);
+                let right = ((crop.x as f32 + crop.width as f32) / source_w).clamp(left, 1.0);
+                let bottom = ((crop.y as f32 + crop.height as f32) / source_h).clamp(top, 1.0);
+                let cropped_w = (right - left) * source_w;
+                let cropped_h = ((bottom - top) * source_h).max(1.0);
+                (
+                    (cropped_w / cropped_h).max(0.05),
+                    egui::Rect::from_min_max(egui::pos2(left, top), egui::pos2(right, bottom)),
+                )
+            }
+            _ => (
+                self.source_width as f32 / self.source_height.max(1) as f32,
+                full_uv,
+            ),
+        };
         let mut video_size = egui::vec2(rect.height() * aspect, rect.height());
         if video_size.x > rect.width() {
             video_size = egui::vec2(rect.width(), rect.width() / aspect);
         }
         let video_rect = egui::Rect::from_center_size(rect.center(), video_size);
         if let Some(texture) = &self.texture {
-            painter.image(
-                texture.id(),
-                video_rect,
-                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                egui::Color32::WHITE,
-            );
+            painter.image(texture.id(), video_rect, uv, egui::Color32::WHITE);
         } else if let Some(error) = &self.frame_error {
             painter.text(
                 rect.center(),
@@ -1013,11 +1075,10 @@ impl VideoEditorApp {
         // volume/mute hasil export.
         ui.horizontal(|ui| {
             let play_label = if self.playing { "❚❚" } else { "▶" };
-            if ui
-                .add(
-                    egui::Button::new(egui::RichText::new(play_label).size(22.0))
-                        .min_size(egui::vec2(64.0, 44.0)),
-                )
+            // RC14: tombol putar bulat, seperti pemutar video.
+            // `Button` bawaan egui selalu persegi, itu yang membuat
+            // baris transport terasa kaku.
+            if round_transport_button(ui, play_label, 46.0)
                 .on_hover_text(if self.playing {
                     self.t("Jeda", "Pause")
                 } else {
@@ -1382,17 +1443,65 @@ impl VideoEditorApp {
             0.0,
             dim,
         );
+        // RC14: bagian terhapus digambar sebagai LUBANG, bukan blok
+        // merah yang menutupi gambar. Latar gelap + arsir miring +
+        // label membuat arti "sudah dibuang dari hasil" terbaca
+        // tanpa menekan tombol apa pun.
         for range in &self.edit.removed_ranges {
-            let left = self.time_to_x(rect, range.start);
-            let right = self.time_to_x(rect, range.end);
-            painter.rect_filled(
-                egui::Rect::from_min_max(
-                    egui::pos2(left, rect.top()),
-                    egui::pos2(right, rect.bottom()),
-                ),
-                0.0,
-                egui::Color32::from_rgba_unmultiplied(0xDC, 0x26, 0x26, 120),
+            let left = self
+                .time_to_x(rect, range.start)
+                .clamp(rect.left(), rect.right());
+            let right = self
+                .time_to_x(rect, range.end)
+                .clamp(rect.left(), rect.right());
+            if right - left < 1.0 {
+                continue;
+            }
+            let hole = egui::Rect::from_min_max(
+                egui::pos2(left, rect.top() + 18.0),
+                egui::pos2(right, rect.bottom() - 26.0),
             );
+            painter.rect_filled(hole, 4.0, egui::Color32::from_rgb(0x0A, 0x0F, 0x16));
+            let hatch = painter.with_clip_rect(hole);
+            let mut x = hole.left() - hole.height();
+            while x < hole.right() {
+                hatch.line_segment(
+                    [
+                        egui::pos2(x, hole.bottom()),
+                        egui::pos2(x + hole.height(), hole.top()),
+                    ],
+                    egui::Stroke::new(
+                        1.0,
+                        egui::Color32::from_rgba_unmultiplied(0xEF, 0x44, 0x44, 90),
+                    ),
+                );
+                x += 9.0;
+            }
+            painter.rect_stroke(
+                hole,
+                4.0,
+                egui::Stroke::new(
+                    1.5,
+                    egui::Color32::from_rgba_unmultiplied(0xEF, 0x44, 0x44, 205),
+                ),
+                egui::StrokeKind::Inside,
+            );
+            let label = if hole.width() > 74.0 {
+                self.t("dibuang", "removed").to_string()
+            } else if hole.width() > 26.0 {
+                "\u{2716}".to_string()
+            } else {
+                String::new()
+            };
+            if !label.is_empty() {
+                painter.text(
+                    hole.center(),
+                    egui::Align2::CENTER_CENTER,
+                    label,
+                    egui::FontId::proportional(11.0),
+                    egui::Color32::from_rgb(0xF8, 0x71, 0x71),
+                );
+            }
         }
         // RC11: segmen terpilih (di antara titik split yang
         // memuat playhead) di-highlight jelas di strip agar
@@ -1484,27 +1593,26 @@ impl VideoEditorApp {
                 );
             }
         }
-        // Titik split: garis vertikal tegas amber + inti putih
-        // + penanda di atas, terlihat di atas thumbnail.
+        // RC14: titik split digambar sebagai CELAH, bukan satu garis
+        // di atas gambar. Celah gelap 6 px + dua tepi amber membuat
+        // dua segmen terlihat terpisah (keluhan pengguna rc13: "tidak
+        // ada jarak atau efek terpisah").
         for point in &self.split_points {
             let x = self.time_to_x(rect, *point);
             if x < rect.left() || x > rect.right() {
                 continue;
             }
-            painter.line_segment(
-                [
-                    egui::pos2(x, rect.top() + 2.0),
-                    egui::pos2(x, rect.bottom() - 2.0),
-                ],
-                egui::Stroke::new(3.5, egui::Color32::from_rgb(0xF5, 0x9E, 0x0B)),
+            let gap = egui::Rect::from_min_max(
+                egui::pos2(x - 3.0, rect.top() + 18.0),
+                egui::pos2(x + 3.0, rect.bottom() - 26.0),
             );
-            painter.line_segment(
-                [
-                    egui::pos2(x, rect.top() + 2.0),
-                    egui::pos2(x, rect.bottom() - 2.0),
-                ],
-                egui::Stroke::new(1.2, egui::Color32::WHITE),
-            );
+            painter.rect_filled(gap, 0.0, egui::Color32::from_rgb(0x0A, 0x0F, 0x16));
+            for edge in [x - 3.0, x + 3.0] {
+                painter.line_segment(
+                    [egui::pos2(edge, gap.top()), egui::pos2(edge, gap.bottom())],
+                    egui::Stroke::new(1.5, egui::Color32::from_rgb(0xF5, 0x9E, 0x0B)),
+                );
+            }
             painter.circle_filled(
                 egui::pos2(x, rect.top() + 8.0),
                 5.0,
@@ -1606,29 +1714,71 @@ impl VideoEditorApp {
         active: bool,
         tooltip: &'static str,
     ) -> bool {
-        let mut button = egui::Button::new(label).min_size(egui::vec2(0.0, 36.0));
-        if active {
-            button = button
-                .fill(egui::Color32::from_rgb(0x0F, 0x76, 0x6E))
-                .stroke(egui::Stroke::new(
-                    1.5,
+        // RC14: bentuk pil (radius setengah tinggi), bukan kotak
+        // bersudut 6 px. Hover mengubah isi tombol; versi lama hanya
+        // menambah garis luar sehingga terasa kaku.
+        let height = 32.0;
+        let radius = height / 2.0;
+        let font = egui::FontId::proportional(13.0);
+        let measured =
+            ui.painter()
+                .layout_no_wrap(label.clone(), font.clone(), egui::Color32::WHITE);
+        let width = measured.size().x + 28.0;
+        let sense = if enabled {
+            egui::Sense::click()
+        } else {
+            egui::Sense::hover()
+        };
+        let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), sense);
+        let pointer_down = response.is_pointer_button_down_on();
+        let hovered = enabled && response.hovered();
+        let (fill, text_color) = if !enabled {
+            (
+                egui::Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 10),
+                egui::Color32::from_gray(96),
+            )
+        } else if active {
+            (
+                egui::Color32::from_rgb(0x0F, 0x76, 0x6E),
+                egui::Color32::WHITE,
+            )
+        } else if pointer_down {
+            (
+                egui::Color32::from_rgba_unmultiplied(0x2D, 0xD4, 0xBF, 90),
+                egui::Color32::WHITE,
+            )
+        } else if hovered {
+            (
+                egui::Color32::from_rgba_unmultiplied(0x2D, 0xD4, 0xBF, 48),
+                egui::Color32::WHITE,
+            )
+        } else {
+            (
+                egui::Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 14),
+                egui::Color32::from_gray(220),
+            )
+        };
+        let painter = ui.painter();
+        painter.rect_filled(rect, radius, fill);
+        if hovered {
+            painter.rect_stroke(
+                rect,
+                radius,
+                egui::Stroke::new(
+                    if pointer_down { 2.0 } else { 1.0 },
                     egui::Color32::from_rgb(0x2D, 0xD4, 0xBF),
-                ));
-        }
-        let response = ui.add_enabled(enabled, button);
-        if enabled && (response.hovered() || response.is_pointer_button_down_on()) {
-            let width = if response.is_pointer_button_down_on() {
-                2.5
-            } else {
-                1.5
-            };
-            ui.painter().rect_stroke(
-                response.rect,
-                6.0,
-                egui::Stroke::new(width, egui::Color32::from_rgb(0x14, 0xB8, 0xA6)),
-                egui::StrokeKind::Outside,
+                ),
+                egui::StrokeKind::Inside,
             );
         }
+        let text_rect = rect.shrink2(egui::vec2(10.0, 0.0));
+        painter.text(
+            text_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            &label,
+            font,
+            text_color,
+        );
         response
             .on_hover_text(tooltip)
             .on_disabled_hover_text(tooltip)
@@ -2095,4 +2245,40 @@ impl Drop for VideoEditorApp {
             let _ = child.wait();
         }
     }
+}
+
+/// Tombol transport bulat (rc14). `egui::Button` selalu persegi;
+/// tombol putar pemutar video harus bulat, dengan reaksi hover dan
+/// tekan yang jelas.
+fn round_transport_button(ui: &mut egui::Ui, glyph: &str, diameter: f32) -> egui::Response {
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(diameter, diameter), egui::Sense::click());
+    let radius = diameter / 2.0;
+    let accent = egui::Color32::from_rgb(0x2D, 0xD4, 0xBF);
+    let pointer_down = response.is_pointer_button_down_on();
+    let hovered = response.hovered();
+    let fill = if pointer_down {
+        accent.gamma_multiply(0.72)
+    } else if hovered {
+        accent.gamma_multiply(1.1)
+    } else {
+        accent
+    };
+    let painter = ui.painter();
+    painter.circle_filled(rect.center(), radius, fill);
+    if hovered {
+        painter.circle_stroke(
+            rect.center(),
+            radius - 1.0,
+            egui::Stroke::new(2.0, egui::Color32::WHITE),
+        );
+    }
+    painter.text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        glyph,
+        egui::FontId::proportional(diameter * 0.4),
+        egui::Color32::from_rgb(0x05, 0x14, 0x12),
+    );
+    response
 }

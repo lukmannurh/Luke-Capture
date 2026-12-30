@@ -899,8 +899,11 @@ pub(crate) fn apply_design(ctx: &eframe::egui::Context, dark: bool) {
         &mut visuals.widgets.active,
         &mut visuals.widgets.open,
     ] {
-        widget.corner_radius = CornerRadius::same(7);
+        widget.corner_radius = CornerRadius::same(10);
     }
+    // RC14: gagang slider bulat. Bawaan egui memakai kotak
+    // (HandleShape::Rect), itulah sebabnya slider terlihat kaku.
+    visuals.handle_shape = eframe::egui::style::HandleShape::Circle;
     ctx.set_visuals(visuals);
     ctx.all_styles_mut(|style| {
         style.text_styles.insert(
@@ -925,6 +928,9 @@ pub(crate) fn apply_design(ctx: &eframe::egui::Context, dark: bool) {
         style.spacing.item_spacing = eframe::egui::vec2(8.0, 8.0);
         style.spacing.button_padding = eframe::egui::vec2(14.0, 8.0);
         style.spacing.interact_size = eframe::egui::vec2(40.0, 36.0);
+        // RC14: rel slider tipis. `slider_width` adalah LEBAR
+        // slider (bukan tebal rel), jadi jangan disentuh.
+        style.spacing.slider_rail_height = 5.0;
     });
 }
 
@@ -5201,9 +5207,18 @@ pub fn toast_blocking(title: &str, message: &str) {
         data.szInfoTitle[..title_wide.len()].copy_from_slice(&title_wide);
         let message_wide: Vec<u16> = message.encode_utf16().take(255).collect();
         data.szInfo[..message_wide.len()].copy_from_slice(&message_wide);
-        let _ = Shell_NotifyIconW(NIM_ADD, &data);
-        let _ = Shell_NotifyIconW(NIM_MODIFY, &data);
-        std::thread::sleep(std::time::Duration::from_millis(900));
+        // RC13: satu panggilan saja. NIM_ADD sudah menampilkan
+        // balloon; NIM_MODIFY sesudahnya menampilkan balloon KEDUA
+        // (pengguna melihat dua notifikasi "Rekaman tersimpan"
+        // berdampingan pada screenshot fisik). MODIFY hanya dipakai
+        // bila ikon belum terdaftar.
+        // `||` memendek: NIM_MODIFY hanya dijalankan bila NIM_ADD
+        // gagal, jadi tetap satu balloon.
+        if Shell_NotifyIconW(NIM_ADD, &data).as_bool()
+            || Shell_NotifyIconW(NIM_MODIFY, &data).as_bool()
+        {
+            std::thread::sleep(std::time::Duration::from_millis(900));
+        }
         let _ = Shell_NotifyIconW(NIM_DELETE, &data);
         let _ = DestroyWindow(hwnd);
     }

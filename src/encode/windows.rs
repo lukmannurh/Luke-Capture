@@ -723,6 +723,20 @@ impl Mp4Writer {
         // supaya `*.mp4` rusak tidak tampak seperti rekaman sah.
         let path = self.path.clone();
         let result = self.finalize_inner();
+        // RC14: bitrate rata-rata hasil rekaman dicatat di log.
+        // Pertanyaan "kenapa berkas kecil / kenapa burik" jadi bisa
+        // dijawab dari log sendiri, tanpa hitung manual.
+        if let Ok(report) = &result {
+            let seconds = report.validation.duration_seconds();
+            if seconds > 0.1 {
+                let mbps = report.validation.file_bytes as f64 * 8.0 / seconds / 1_000_000.0;
+                crate::logging::log(&format!(
+                    "mp4-writer hasil path={} durasi={seconds:.2} dtk ukuran={:.2} MB rata-rata={mbps:.2} Mbps",
+                    path.display(),
+                    report.validation.file_bytes as f64 / 1_000_000.0
+                ));
+            }
+        }
         if let Err(error) = &result {
             if std::fs::remove_file(&path).is_ok() {
                 crate::logging::log(&format!(
@@ -1101,7 +1115,11 @@ fn create_inner(
 /// dibuang diam-diam, akar bitrate ~1,5 Mbps tak terlihat).
 fn encoder_parameters(config: WriterConfig, full: bool) -> Option<IMFAttributes> {
     let mean_bitrate = config.video_bitrate_bps;
-    let max_bitrate = mean_bitrate.saturating_mul(3) / 2;
+    // RC14: puncak 2x rata-rata, bukan 1,5x. Adegan bergerak
+    // (geser jendela, scroll) boleh memakai bitrate jauh lebih
+    // tinggi; bitrate tidak menambah beban CPU per frame, yang
+    // menentukan beban adalah resolusi, fps, dan preset encoder.
+    let max_bitrate = mean_bitrate.saturating_mul(2);
     // SAFETY: atribut COM dibuat lokal dan dikembalikan.
     let attributes = unsafe {
         let mut attributes = None;
@@ -1145,7 +1163,19 @@ fn encoder_parameters(config: WriterConfig, full: bool) -> Option<IMFAttributes>
         max_bitrate,
     );
     if full {
-        set_checked("AVEncMPVGOPSize", &CODECAPI_AVEncMPVGOPSize, config.fps * 2);
+        // RC14: GOP 1 detik (dulu 2 detik). Pencarian di pemutar
+        // dan pratinjau lebih cepat, dan kesalahan prediksi tidak
+        // menumpuk selama 2 detik.
+        set_checked("AVEncMPVGOPSize", &CODECAPI_AVEncMPVGOPSize, config.fps);
+        // RC14: batas QP maksimum. PeakConstrainedVBR boleh
+        // memakai bit lebih sedikit pada layar statis, tetapi tanpa
+        // batas QP encoder software di i3 Gen 2 memilih QP tinggi
+        // dan teks menjadi blok ("burik"). QP 30 masih di bawah
+        // ambang blok untuk teks 768p.
+        set_checked("AVEncVideoMaxQP", &CODECAPI_AVEncVideoMaxQP, 30);
+        // RC14: petunjuk kualitas 0-100. Best-effort; kalau
+        // ditolak, baris log di atas menyebut nama parameternya.
+        set_checked("AVEncCommonQuality", &CODECAPI_AVEncCommonQuality, 70);
     }
     Some(attributes)
 }
@@ -1165,6 +1195,8 @@ fn log_encoder_readback(
     let mut mean_bitrate: Option<u32> = None;
     let mut max_bitrate: Option<u32> = None;
     let mut rate_control: Option<u32> = None;
+    let mut max_qp: Option<u32> = None;
+    let mut quality: Option<u32> = None;
     // S148: unsafe per pemanggilan COM, bukan satu blok raksasa.
     // SAFETY: antarmuka COM dimiliki writer lokal; pemanggilan
     // sinkron di thread encoder ini.
@@ -1203,12 +1235,14 @@ fn log_encoder_readback(
             mean_bitrate = read_u32(&CODECAPI_AVEncCommonMeanBitRate);
             max_bitrate = read_u32(&CODECAPI_AVEncCommonMaxBitRate);
             rate_control = read_u32(&CODECAPI_AVEncCommonRateControlMode);
+            max_qp = read_u32(&CODECAPI_AVEncVideoMaxQP);
+            quality = read_u32(&CODECAPI_AVEncCommonQuality);
         }
     }
     crate::logging::log(&format!(
-        "mp4-writer readback params={params_applied} target_mean={} target_max={} aktual: MF_MT_AVG_BITRATE={avg_bitrate:?} AVEncCommonMeanBitRate={mean_bitrate:?} AVEncCommonMaxBitRate={max_bitrate:?} AVEncCommonRateControlMode={rate_control:?} (1=PeakConstrainedVBR)",
+        "mp4-writer readback params={params_applied} target_mean={} target_max={} aktual: MF_MT_AVG_BITRATE={avg_bitrate:?} AVEncCommonMeanBitRate={mean_bitrate:?} AVEncCommonMaxBitRate={max_bitrate:?} AVEncCommonRateControlMode={rate_control:?} AVEncVideoMaxQP={max_qp:?} AVEncCommonQuality={quality:?} (1=PeakConstrainedVBR)",
         config.video_bitrate_bps,
-        config.video_bitrate_bps.saturating_mul(3) / 2,
+        config.video_bitrate_bps.saturating_mul(2),
     ));
     // Peringatan terang bila encoder jelas tidak menahan target:
     // mean aktual di bawah separuh target = jalur burik lama.

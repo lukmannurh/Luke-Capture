@@ -71,24 +71,28 @@ Target: Windows 10 LTSC, Intel Core i3 Gen 2, 8 GB RAM. Record results and take 
 - [ ] Force an export failure (read-only output folder): no `*.partial.mp4` is left behind.
 - [ ] MSI built from the final `v2.0.0` tag reports `ProductVersion` 2.0.99.0 without editing `packaging/LukeCapture.wxs`.
 - [ ] Video Editor audio preview: open a recording with sound, press Play — audio is audible in sync with the playhead; Pause/Resume, seek, J/K/L and the volume slider all move the sound with the picture (no silent preview, no drift).
-- [ ] Split / Hapus Bagian: Split shows a clear cut line and highlights the selected segment, Hapus Bagian removes exactly that segment with visible feedback (toast/status + deleted-range count), Undo restores it; Hapus Bagian is disabled or clearly explained before any valid segment exists.
-- [ ] Review inline: after recording, Play plays video + audio inside the Review window (no external window/tab); "Buka di Pemutar Luar" is the secondary button. Exactly one `Tersimpan: <path>` line is shown, never duplicated.
+- [ ] Split / Delete Segment: Split shows a clear cut line and highlights the selected segment. Delete Segment removes exactly that segment and shows visible feedback (toast/status plus a deleted-range count). Undo restores it. Delete Segment is disabled or clearly explained before any valid segment exists.
+- [ ] Review inline: after recording, Play plays video + audio inside the Review window (no external window/tab); "Open in External Player" is the secondary button. Exactly one `Saved: <path>` line is shown, never duplicated.
 - [ ] Save dialog foreground: Save / Save As from the image editor, video editor and Review opens in front of the app window every time (never hidden behind it, no taskbar click needed).
-- [ ] Recording toolbar DPI: at 100%, 125% and 150% scaling the floating toolbar shows Mic ON/OFF, Suara ON/OFF, Jeda, Stop and Buang with no clipped letters; timer freezes while paused.
+- [ ] Recording toolbar DPI: at 100%, 125% and 150% scaling the floating toolbar shows Mic ON/OFF, Sound ON/OFF, Pause, Stop, and Discard with no clipped letters. The timer freezes while paused.
 - [ ] Recording bitrate: record the full 1366x768 desktop with dense text for ~30 seconds; the file size / duration works out near the 6–12 Mbps target (not ~1.5 Mbps), text stays sharp and playback is not choppy.
 - [ ] Rotated text font: type text in the image editor, rotate it to an arbitrary angle, export — glyphs are smooth anti-aliased vector text (not blocky bitmap), identical to the preview, and crop cuts the text cleanly.
 - [ ] Space+Drag pan: hold Space and drag in the image editor — the canvas pans; releasing Space returns to the active tool. Middle-mouse drag still pans too.
-- [ ] Hub Edit Video (File): the Control Hub shows "Edit Video (File)" next to "Edit Gambar (File)"; picking an old .mp4 opens it directly in the Video Editor.
-- [ ] Inline text transparency: with Latar (text background) OFF, typing inline shows no white box behind the text; with Latar ON the rounded background appears.
+- [ ] Hub Edit Video (File): the Control Hub shows "Edit Video (File)" next to "Edit Image (File)"; picking an old .mp4 opens it directly in the Video Editor.
+- [ ] Inline text transparency: with Background (text background) OFF, typing inline shows no white box behind the text. With Background ON the rounded background appears.
 - [ ] Color picker: HSV area + hue strip + #HEX input are reachable in the main picker popup; typing a HEX value applies that exact color.
-- [ ] Screenshot sharpness: Ambil Area and Layar Penuh captures of desktop text are pixel-sharp at 100% zoom in the editor (no blurry preview).
+- [ ] Screenshot sharpness: Capture Area and Fullscreen captures of desktop text are pixel-sharp at 100% zoom in the editor (no blurry preview).
 - [ ] Upgrade rc10 -> rc11 (setup and MSI): config/captures intact, one Apps & features entry, media survives uninstall.
+
+## Language of the interface
+
+The app interface ships in English and Indonesian. Switch it in Settings, or set `language = "en"` / `"id"` in `config.toml`. This checklist uses the English labels. On the Indonesian interface the same controls carry translated labels, so check both languages when a label changes.
 
 ## RC13 regression
 - [ ] Before installing, create `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\LukeCapture` pointing at `notepad.exe`. Uninstall, then confirm the value is **still there**. (rc12 deleted it.)
 - [ ] Start the app, then run the installer again: the wizard asks you to close the app and does not overwrite files.
 - [ ] Interactive install with a custom output folder, then uninstall with files in that folder: the folder and its files stay.
-- [ ] Editor at 1024x768 and at 125% scaling: every top-bar label is complete, including "Simpan Sebagai...". (rc12 cut it to "Simpan Sebaga...".)
+- [ ] Editor at 1024x768 and at 125% scaling: every top-bar label is complete, including "Save As...". (rc12 cut it to "Save Seba...".)
 - [ ] Hold `Ctrl` while dragging a line, an arrow, a rectangle, and an ellipse: line and arrow snap to 45-degree steps, rect and ellipse become square, pen stays free.
 - [ ] Hover a slider and turn the wheel: the value moves in small steps, and one wheel burst is one `Ctrl+Z`.
 - [ ] CLI `LukeCapture.exe --delay 5 --fullscreen`: the capture starts about five seconds later and the screenshot holds no countdown window.
