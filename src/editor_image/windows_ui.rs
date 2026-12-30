@@ -21,8 +21,8 @@ use crate::config::{Config, ImageFormat, ThemeMode, default_config_path};
 use crate::editor_image::{
     Color as EditorColor, CropHandle, CropPreset, CropSession, EditorDocument, EditorTool,
     EditorTopBarLayout, FontFamily, Padding, Point, RectF, SaveDecision, Shape, StampKind,
-    TextAlign, TextMask, TextRasterRequest, ToolSettings, canvas_press_is_pan, decide_save,
-    format_bytes_id, hsv_to_rgb, parse_hex_color, preview_uses_nearest, rgb_to_hsv,
+    TextAlign, TextMask, TextRasterRequest, ToolSettings, TopBarLabelWidths, canvas_press_is_pan,
+    decide_save, format_bytes_id, hsv_to_rgb, parse_hex_color, preview_uses_nearest, rgb_to_hsv,
     screenshot_filename_wib, slider_fill_color,
 };
 use crate::image_buffer::ImageBuffer;
@@ -2211,7 +2211,32 @@ impl ImageEditorApp {
                 // terakhir bila jendela di-restore di bawah
                 // kebutuhan layout kompak, bukan solusi utama.
                 let available = (ui.ctx().content_rect().width() - 20.0).max(0.0);
-                let layout = EditorTopBarLayout::for_available_width(available);
+                let mut layout = EditorTopBarLayout::for_available_width(available);
+                // RC12 B18-N5: anggaran lebar tombol dulu angka tetap, jadi
+                // label yang lebih lebar dari anggaran tergambar keluar kotak
+                // pada jendela 992 px. Ukur galley aktual frame ini, lalu
+                // naikkan anggaran. Tombol hanya boleh membesar.
+                let copy_label = crate::app::text(&self.language, "copy");
+                let copied_label =
+                    self.copied
+                        .label_lang(self.frame_now_ms, copy_label, &self.language);
+                let measure = |text: &str, size: f32| -> f32 {
+                    ui.painter()
+                        .layout_no_wrap(
+                            text.to_owned(),
+                            egui::FontId::new(size, egui::FontFamily::Proportional),
+                            egui::Color32::WHITE,
+                        )
+                        .size()
+                        .x
+                };
+                layout.widen_to_fit(TopBarLabelWidths {
+                    menu: measure(crate::app::text(&self.language, "main_menu"), 14.5),
+                    save: measure(crate::app::text(&self.language, "save"), 15.0),
+                    save_as: measure(crate::app::text(&self.language, "save_as"), 14.5),
+                    copy: measure(copy_label, 14.5),
+                    copied: measure(copied_label, 15.0),
+                });
                 if available < layout.required_content_width(true) {
                     egui::ScrollArea::horizontal()
                         .auto_shrink([false, true])

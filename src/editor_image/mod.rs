@@ -3369,7 +3369,40 @@ pub struct EditorTopBarLayout {
     pub save_width: f32,
 }
 
+/// Lebar teks terukur untuk tombol aksi bar atas, dalam piksel.
+/// Diisi dari galley egui pada frame berjalan; nol berarti belum
+/// diukur dan lebar anggaran dipakai apa adanya.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct TopBarLabelWidths {
+    pub menu: f32,
+    pub save: f32,
+    pub save_as: f32,
+    pub copy: f32,
+    pub copied: f32,
+}
+
+/// Padding horizontal tombol aksi bar atas: 11 px per sisi.
+pub const TOP_BAR_BUTTON_PADDING: f32 = 22.0;
+
 impl EditorTopBarLayout {
+    /// Naikkan anggaran lebar tombol aksi agar label terukur muat.
+    /// Tombol hanya boleh membesar. Sebelum RC12 anggaran tetap
+    /// `save_as_width = 134`, sehingga label yang lebih lebar
+    /// tergambar keluar kotak pada jendela 992 px (`B18-N5`).
+    pub fn widen_to_fit(&mut self, labels: TopBarLabelWidths) {
+        let fit = |budget: f32, text: f32| -> f32 {
+            if text <= 0.0 {
+                budget
+            } else {
+                budget.max(text + TOP_BAR_BUTTON_PADDING)
+            }
+        };
+        self.menu_width = fit(self.menu_width, labels.menu);
+        self.save_width = fit(self.save_width, labels.save);
+        self.save_as_width = fit(self.save_as_width, labels.save_as);
+        self.copy_width = fit(self.copy_width, labels.copy);
+        self.copy_copied_width = fit(self.copy_copied_width, labels.copied);
+    }
     /// Lebar isi yang dibutuhkan layout ini (di luar margin
     /// panel 10 px kiri/kanan). Susunan: Menu Utama, pemisah,
     /// 11 alat (Crop + 10 ikon), pemisah, Undo/Redo/Pin, lalu
@@ -4408,6 +4441,57 @@ mod tests {
         // Layout normal memang tidak muat di 1024 (akar overlap
         // screenshot CI), jadi ambang kompak tidak boleh naik.
         assert!(at_1366.required_content_width(false) > 1004.0);
+    }
+}
+
+#[cfg(test)]
+mod rc12_top_bar_tests {
+    use super::*;
+
+    #[test]
+    fn tombol_aksi_membesar_saat_label_lebih_lebar() {
+        let mut layout = EditorTopBarLayout::for_available_width(972.0);
+        let before = layout.save_as_width;
+        // Label 140 px lebih lebar dari anggaran kompak 134 px:
+        // inilah bentuk B18-N5, label tergambar keluar kotak.
+        layout.widen_to_fit(TopBarLabelWidths {
+            save_as: 140.0,
+            ..Default::default()
+        });
+        assert!(layout.save_as_width > before);
+        assert!(layout.save_as_width >= 140.0 + TOP_BAR_BUTTON_PADDING);
+        // Tombol lain tidak diukur (0) tetap pada anggaran semula.
+        assert_eq!(layout.save_width, 84.0);
+        assert_eq!(layout.menu_width, 100.0);
+    }
+
+    #[test]
+    fn tombol_aksi_tidak_pernah_mengecil() {
+        let mut layout = EditorTopBarLayout::for_available_width(1346.0);
+        let before = layout;
+        layout.widen_to_fit(TopBarLabelWidths {
+            menu: 10.0,
+            save: 10.0,
+            save_as: 10.0,
+            copy: 10.0,
+            copied: 10.0,
+        });
+        assert_eq!(layout, before);
+    }
+
+    #[test]
+    fn label_terlalu_lebar_memicu_scroll_bukan_potong() {
+        // Jendela 992 px (isi 972). Label Simpan Sebagai 200 px
+        // tidak mungkin dipotong; anggaran naik dan pemanggil
+        // melihat kebutuhan > tersedia, jadi ScrollArea dipakai.
+        let mut layout = EditorTopBarLayout::for_available_width(972.0);
+        assert!(layout.required_content_width(true) <= 972.0);
+        layout.widen_to_fit(TopBarLabelWidths {
+            save_as: 200.0,
+            ..Default::default()
+        });
+        assert!(layout.required_content_width(true) > 972.0);
+        assert!(layout.save_as_width >= 200.0 + TOP_BAR_BUTTON_PADDING);
     }
 }
 
