@@ -4114,6 +4114,10 @@ fn run_hub(initial_view: HubView) -> Result<(), String> {
         match CreateMutexW(None, false, w!("Local\\LukeCapture.Hub.SingleInstance")) {
             Ok(handle) => {
                 if GetLastError() == ERROR_ALREADY_EXISTS {
+                    // RC12 B15-N1: instans kedua dicatat, tidak hilang diam.
+                    crate::logging::log(
+                        "Hub: instans kedua ditolak; sinyal dikirim ke Hub yang aktif",
+                    );
                     let _ = CloseHandle(handle);
                     signal_existing_hub();
                     return Ok(());
@@ -4219,6 +4223,15 @@ fn run_hub(initial_view: HubView) -> Result<(), String> {
             "startup: hapus {} parsial review basi",
             stale.len()
         ));
+    }
+    // RC12 B06-N7: sisa `.partial.gif` dan `.luke-backup` lebih tua dari
+    // 7 hari adalah artefak crash, bukan milik pengguna.
+    let orphans = crate::encode::remove_stale_orphans(
+        &crate::paths::review_temp_dir(),
+        std::time::Duration::from_secs(7 * 24 * 3600),
+    );
+    if !orphans.is_empty() {
+        crate::logging::log(&format!("startup: hapus {} artefak sisa", orphans.len()));
     }
     // RC10: sapu pin temp >24 jam + sidecar yatim lama, lalu
     // tawarkan pemulihan parsial saat Hub dibuka.

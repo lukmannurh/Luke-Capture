@@ -1955,6 +1955,40 @@ pub fn remove_stale_review_partials(
     removed
 }
 
+/// `B06-N7`: sapu sisa `.partial.gif` dan `.luke-backup` yatim.
+///
+/// Keduanya hanya artefak antara: GIF yang gagal ditulis dan cadangan
+/// video sebelum edit. Yang lebih tua dari `max_age` adalah sisa crash.
+/// Fungsi ini TIDAK menyentuh berkas lain: akhiran harus tepat.
+pub fn remove_stale_orphans(directory: &Path, max_age: std::time::Duration) -> Vec<PathBuf> {
+    let mut removed = Vec::new();
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return removed;
+    };
+    for entry in entries.filter_map(Result::ok) {
+        let path = entry.path();
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        if !(name.ends_with(".partial.gif") || name.ends_with(".luke-backup")) {
+            continue;
+        }
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        let Ok(modified) = metadata.modified() else {
+            continue;
+        };
+        let too_old = modified.elapsed().map(|age| age > max_age).unwrap_or(false);
+        if too_old && std::fs::remove_file(&path).is_ok() {
+            removed.push(path);
+        }
+    }
+    removed.sort();
+    removed
+}
+
 /// Bersihkan folder temp Review (RC7 Tahap 2): hanya berkas
 /// `*.partial.mp4`/`*.mp4` berukuran tepat 0 byte. Rekaman review
 /// berisi (menunggu Simpan/Buang pengguna) tidak pernah disentuh.
@@ -2514,5 +2548,52 @@ mod rc12_partial_sweep_tests {
         assert!(removed.is_empty());
         assert!(partial.exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod rc12_orphan_sweep_tests {
+    use super::*;
+
+    fn touch(dir: &Path, name: &str, age_secs: u64) -> PathBuf {
+        let path = dir.join(name);
+        std::fs::write(&path, b"x").unwrap();
+        let stamp = std::time::SystemTime::now() - std::time::Duration::from_secs(age_secs);
+        let _ = std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .and_then(|file| file.set_modified(stamp));
+        path
+    }
+
+    #[test]
+    fn hanya_artefak_lama_yang_dihapus() {
+        let dir = std::env::temp_dir().join(format!(
+            "lc-orphan-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let old_gif = touch(&dir, "a.partial.gif", 10 * 24 * 3600);
+        let old_backup = touch(&dir, "b.luke-backup", 10 * 24 * 3600);
+        let young_gif = touch(&dir, "c.partial.gif", 60);
+        let keep_mp4 = touch(&dir, "d.mp4", 10 * 24 * 3600);
+
+        let removed = remove_stale_orphans(&dir, std::time::Duration::from_secs(24 * 3600));
+        assert!(removed.contains(&old_gif), "gif lama harus dihapus");
+        assert!(removed.contains(&old_backup), "backup lama harus dihapus");
+        assert!(!old_gif.exists() && !old_backup.exists());
+        assert!(young_gif.exists(), "artefak baru tidak boleh dihapus");
+        assert!(keep_mp4.exists(), "video pengguna tidak boleh dihapus");
+        assert_eq!(removed.len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn direktori_tidak_ada_tidak_panic() {
+        let missing = Path::new("Z:/tidak-ada/lc-orphan");
+        assert!(remove_stale_orphans(missing, std::time::Duration::ZERO).is_empty());
     }
 }
