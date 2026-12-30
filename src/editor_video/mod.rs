@@ -649,33 +649,19 @@ pub enum RawFrameFormat {
     Yuy2,
 }
 
-/// Matriks warna fallback NV12/YUY2 (RC10 S080): BT.709 untuk
-/// tinggi >= 720 (konten HD layar, sama dengan encoder rekam),
-/// BT.601 di bawahnya. Hardcode BT.601 membuat warna 1366x768
-/// bergeser (merah jadi oranye kusam).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum YuvMatrix {
-    Bt601,
-    Bt709,
-}
-
-pub fn yuv_matrix_for_height(height: u32) -> YuvMatrix {
-    if height >= 720 {
-        YuvMatrix::Bt709
-    } else {
-        YuvMatrix::Bt601
-    }
-}
-
-fn yuv_to_rgba_matrix(y: f32, u: f32, v: f32, matrix: YuvMatrix) -> [u8; 4] {
-    // Limited range; koefisien per matriks.
+/// Konversi NV12/YUY2 ke RGBA memakai BT.709 limited-range.
+///
+/// `B06-N3`: dulu preview memilih BT.601 bila tinggi < 720, sedangkan
+/// encoder selalu menulis BT.709. Berkas dan preview karena itu berbeda
+/// warna untuk rekaman jendela kecil. Sekarang preview memakai matriks
+/// yang sama dengan encoder. Tinggi piksel bukan bukti ruang warna;
+/// sumber yang benar-benar BT.601 butuh metadata, bukan tebakan.
+fn yuv_to_rgba(y: f32, u: f32, v: f32) -> [u8; 4] {
+    // Limited range; koefisien BT.709.
     let y = (y - 16.0) * 1.164;
     let u = u - 128.0;
     let v = v - 128.0;
-    let (r, g, b) = match matrix {
-        YuvMatrix::Bt601 => (y + 1.596 * v, y - 0.813 * v - 0.391 * u, y + 2.018 * u),
-        YuvMatrix::Bt709 => (y + 1.793 * v, y - 0.533 * v - 0.213 * u, y + 2.115 * u),
-    };
+    let (r, g, b) = (y + 1.793 * v, y - 0.533 * v - 0.213 * u, y + 2.115 * u);
     [
         r.clamp(0.0, 255.0).round() as u8,
         g.clamp(0.0, 255.0).round() as u8,
@@ -694,7 +680,6 @@ pub fn nv12_to_rgba(bytes: &[u8], width: u32, height: u32, stride: usize) -> Opt
     if !width.is_multiple_of(2) || !height.is_multiple_of(2) {
         return None;
     }
-    let matrix = yuv_matrix_for_height(height);
     let width = width as usize;
     let height = height as usize;
     if width == 0 || height == 0 || stride < width {
@@ -712,7 +697,7 @@ pub fn nv12_to_rgba(bytes: &[u8], width: u32, height: u32, stride: usize) -> Opt
             let uv_index = uv_offset + (row / 2) * stride + (column / 2) * 2;
             let u = bytes[uv_index] as f32;
             let v = bytes[uv_index + 1] as f32;
-            rgba.extend_from_slice(&yuv_to_rgba_matrix(y, u, v, matrix));
+            rgba.extend_from_slice(&yuv_to_rgba(y, u, v));
         }
     }
     Some(rgba)
@@ -724,7 +709,6 @@ pub fn yuy2_to_rgba(bytes: &[u8], width: u32, height: u32, stride: usize) -> Opt
     if !width.is_multiple_of(2) {
         return None;
     }
-    let matrix = yuv_matrix_for_height(height);
     let width = width as usize;
     let height = height as usize;
     if width == 0 || height == 0 || stride < width * 2 {
@@ -740,7 +724,7 @@ pub fn yuy2_to_rgba(bytes: &[u8], width: u32, height: u32, stride: usize) -> Opt
             let y = bytes[pair + (column % 2) * 2] as f32;
             let u = bytes[pair + 1] as f32;
             let v = bytes[pair + 3] as f32;
-            rgba.extend_from_slice(&yuv_to_rgba_matrix(y, u, v, matrix));
+            rgba.extend_from_slice(&yuv_to_rgba(y, u, v));
         }
     }
     Some(rgba)
@@ -1054,8 +1038,8 @@ mod tests {
         assert_eq!(rgba.len(), 16);
         assert!(rgba.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
         assert!((rgba[0] as i32 - 130).abs() <= 2, "{rgba:?}");
-        // YUY2 merah BT.601: Y=81,U=90,V=240 -> R tinggi, G/B rendah.
-        let yuy2 = [81u8, 90, 81, 240];
+        // YUY2 merah BT.709: Y=63,U=102,V=240 -> R tinggi, G/B rendah.
+        let yuy2 = [63u8, 102, 63, 240];
         let rgba = yuy2_to_rgba(&yuy2, 2, 1, 4).unwrap();
         assert!(rgba[0] > 200 && rgba[1] < 60 && rgba[2] < 60, "{rgba:?}");
         // Buffer kurang / stride salah -> None, bukan panic.
@@ -1184,11 +1168,21 @@ mod rc10_tests {
     }
 
     #[test]
-    fn matriks_bt709_untuk_hd() {
-        assert_eq!(yuv_matrix_for_height(720), YuvMatrix::Bt709);
-        assert_eq!(yuv_matrix_for_height(768), YuvMatrix::Bt709);
-        assert_eq!(yuv_matrix_for_height(719), YuvMatrix::Bt601);
-        assert_eq!(yuv_matrix_for_height(360), YuvMatrix::Bt601);
+    fn preview_dan_encoder_memakai_matriks_yang_sama() {
+        // Y=235, U=V=128 (putih penuh terbatas) harus putih di semua tinggi.
+        for height in [360u32, 480, 720, 768, 1080] {
+            let width = 2usize;
+            let mut frame = vec![235u8; width * height as usize];
+            frame.extend(std::iter::repeat_n(128u8, width * height as usize / 2));
+            let rgba = nv12_to_rgba(&frame, width as u32, height, width).unwrap();
+            for pixel in rgba.chunks_exact(4) {
+                assert_eq!(
+                    &pixel[..3],
+                    &[255, 255, 255],
+                    "tinggi {height} bukan putih netral"
+                );
+            }
+        }
     }
 
     #[test]
