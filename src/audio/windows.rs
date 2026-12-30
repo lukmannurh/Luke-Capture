@@ -382,12 +382,20 @@ impl WasapiCapture {
                 )
             })?;
             let block_align = base.nBlockAlign;
-            if (block_align as usize) < format.channels as usize * sample_format.bytes_per_sample()
-            {
+            // RC12 B08-N2: aturan sama dengan `audio::frames_to_f32`.
+            // Dulu di sini hanya `<` sehingga frame berpadding diterima
+            // lalu dibaca dengan offset yang salah. Layout frame yang
+            // tidak persis channels * bytes_per_sample tidak dipercaya.
+            let expected_align = format.channels as usize * sample_format.bytes_per_sample();
+            if block_align as usize != expected_align {
                 return Err(tr_format(
-                    "Block align audio tidak valid: {} byte untuk {} channel",
-                    "Invalid audio block align: {} bytes for {} channels",
-                    &[&block_align.to_string(), &format.channels.to_string()],
+                    "Block align audio tidak valid: {} byte, harus {} byte untuk {} channel",
+                    "Invalid audio block align: {} bytes, expected {} for {} channels",
+                    &[
+                        &block_align.to_string(),
+                        &expected_align.to_string(),
+                        &format.channels.to_string(),
+                    ],
                 ));
             }
             // Buffer 200 ms. Bila device menuntut ukuran selaras, ulangi
