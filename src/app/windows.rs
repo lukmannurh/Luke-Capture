@@ -1738,12 +1738,34 @@ fn peak_of(samples: &[f32]) -> f32 {
         .clamp(0.0, 1.0)
 }
 
-fn badge(ui: &mut eframe::egui::Ui, dark: bool, active: bool, language: &str) {
+/// RC12 B04-N5: the badge must not claim ON when the device failed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum MicBadgeState {
+    Off,
+    Live,
+    Failed,
+}
+
+impl MicBadgeState {
+    fn from_status(enabled: bool, open_error: Option<&str>) -> Self {
+        if !enabled {
+            Self::Off
+        } else if open_error.is_some_and(|error| !error.trim().is_empty()) {
+            Self::Failed
+        } else {
+            Self::Live
+        }
+    }
+}
+
+const AMBER: eframe::egui::Color32 = eframe::egui::Color32::from_rgb(0xF5, 0x9E, 0x0B);
+
+fn badge(ui: &mut eframe::egui::Ui, dark: bool, state: MicBadgeState, language: &str) {
     let colors = palette(dark);
-    let (label, color) = if active {
-        (pick(language, "AKTIF", "ON"), colors.green)
-    } else {
-        (pick(language, "MATI", "OFF"), colors.red)
+    let (label, color) = match state {
+        MicBadgeState::Live => (pick(language, "AKTIF", "ON"), colors.green),
+        MicBadgeState::Failed => (pick(language, "GAGAL", "FAILED"), AMBER),
+        MicBadgeState::Off => (pick(language, "MATI", "OFF"), colors.red),
     };
     eframe::egui::Frame::group(ui.style())
         .fill(colors.card)
@@ -3046,13 +3068,23 @@ impl HubApp {
                     .strong()
                     .color(colors.text),
             );
+            // Baca status mic sekali, lalu pakai untuk badge dan peringatan.
+            let mic_error = self
+                .mic_open_error
+                .lock()
+                .ok()
+                .and_then(|slot| slot.clone());
+            let mic_badge = MicBadgeState::from_status(
+                self.config.recording.microphone,
+                mic_error.as_deref(),
+            );
             ui.horizontal(|ui| {
                 ui.checkbox(
                     &mut self.config.recording.microphone,
                     ui_text(&lang, "microphone"),
                 )
                 .on_hover_cursor(eframe::egui::CursorIcon::PointingHand);
-                badge(ui, dark, self.config.recording.microphone, &lang);
+                badge(ui, dark, mic_badge, &lang);
             });
             let mic_devices = self.mic_devices.clone();
             if audio_device_dropdown(
@@ -3066,11 +3098,8 @@ impl HubApp {
                 self.start_level_meter();
             }
             // Peringatan mikrofon kosong/akses ditolak (RC8 1.2).
-            let mic_error = self
-                .mic_open_error
-                .lock()
-                .ok()
-                .and_then(|slot| slot.clone());
+            // `mic_error` sudah dibaca di atas agar badge dan peringatan
+            // memakai nilai yang sama.
             if self.config.recording.microphone {
                 if let Some(error) = mic_error {
                     wrapped_warning_label(
@@ -4165,6 +4194,18 @@ fn run_hub(initial_view: HubView) -> Result<(), String> {
     // RC7 Tahap 2: folder temp Review juga disapu 0 byte saat
     // startup; rekaman review berisi tidak disentuh.
     let _ = crate::encode::remove_empty_review_files(&crate::paths::review_temp_dir());
+    // RC12 B06-N1: parsial review yang lebih tua dari 6 jam adalah sisa
+    // crash. Rekaman yang masih berjalan selalu lebih muda.
+    let stale = crate::encode::remove_stale_review_partials(
+        &crate::paths::review_temp_dir(),
+        std::time::Duration::from_secs(6 * 60 * 60),
+    );
+    if !stale.is_empty() {
+        crate::logging::log(&format!(
+            "startup: hapus {} parsial review basi",
+            stale.len()
+        ));
+    }
     // RC10: sapu pin temp >24 jam + sidecar yatim lama, lalu
     // tawarkan pemulihan parsial saat Hub dibuka.
     sweep_stale_pin_files();
@@ -8684,5 +8725,30 @@ mod tests {
         assert_eq!(handles[4], (110, 80));
         assert_eq!(handles[1], (60, 20));
         assert_eq!(handles.len(), 8);
+    }
+}
+
+#[cfg(test)]
+mod rc12_mic_badge_tests {
+    use super::*;
+
+    #[test]
+    fn badge_mic_tidak_pernah_aktif_saat_gagal() {
+        assert_eq!(MicBadgeState::from_status(false, None), MicBadgeState::Off);
+        assert_eq!(MicBadgeState::from_status(true, None), MicBadgeState::Live);
+        assert_eq!(
+            MicBadgeState::from_status(true, Some("akses ditolak")),
+            MicBadgeState::Failed
+        );
+        assert_eq!(
+            MicBadgeState::from_status(true, Some("   ")),
+            MicBadgeState::Live,
+            "pesan kosong bukan kegagalan"
+        );
+        assert_eq!(
+            MicBadgeState::from_status(false, Some("akses ditolak")),
+            MicBadgeState::Off,
+            "mic mati oleh pengguna tetap MATI"
+        );
     }
 }

@@ -33,10 +33,9 @@ use windows::core::{Interface, factory};
 /// Error jalur Windows selalu memuat tahap + HRESULT (hardening rc6),
 /// bukan hanya pesan generik dari `error.to_string()`.
 fn win_error(stage: &str, error: windows::core::Error) -> String {
-    format!(
-        "{stage}: {error} (HRESULT {})",
-        crate::encode::format_hresult(error.code().0)
-    )
+    // S140/L-2: `Error` Display sudah memuat `(0x...)`; pakai formatter
+    // bersama agar HRESULT tercetak tepat sekali.
+    crate::encode::format_stage_hresult_error(stage, &error.to_string(), error.code().0)
 }
 
 pub fn windows_build_number() -> u32 {
@@ -1324,7 +1323,7 @@ impl VideoCaptureSession {
                                     "WGC TryGetNextFrame failed (HRESULT {}): {}",
                                     &[
                                         &crate::encode::format_hresult(error.code().0),
-                                        &error.to_string(),
+                                        &crate::encode::strip_hresult_tokens(&error.to_string()),
                                     ],
                                 ));
                             }
@@ -1391,7 +1390,7 @@ impl VideoCaptureSession {
                                 "Desktop Duplication failed (HRESULT {}): {}",
                                 &[
                                     &crate::encode::format_hresult(error.code().0),
-                                    &error.to_string(),
+                                    &crate::encode::strip_hresult_tokens(&error.to_string()),
                                 ],
                             ));
                         }

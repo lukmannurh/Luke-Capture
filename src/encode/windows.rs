@@ -692,11 +692,14 @@ impl Mp4Writer {
     fn recreate_software(&self, state: &mut WriterState) -> Result<(), String> {
         state.inner = None; // Release writer lama sebelum file dihapus.
         let _ = std::fs::remove_file(&self.path);
-        state.inner = Some(create_inner(
-            &self.path,
-            self.config,
-            EncoderMode::Software,
-        )?);
+        state.inner = Some(
+            create_inner(&self.path, self.config, EncoderMode::Software).map_err(|error| {
+                // RC12 B06-N1: retry software gagal tidak boleh
+                // meninggalkan berkas parsial.
+                let _ = std::fs::remove_file(&self.path);
+                error
+            })?,
+        );
         state.mode = EncoderMode::Software;
         // Audio tertahan tetap di antrean dan dialirkan mengikuti video.
         Ok(())
@@ -717,6 +720,27 @@ impl Mp4Writer {
     /// bila tersedia. Sesudah `Finalize`, file dibuka ulang lewat Source
     /// Reader; kegagalan validasi adalah error, bukan sukses diam-diam.
     pub fn finalize_validated(self) -> Result<Mp4FinalizeReport, Mp4ValidationError> {
+        // RC12 B06-N1: setiap cabang gagal membuang berkas setengah jadi,
+        // supaya `*.mp4` rusak tidak tampak seperti rekaman sah.
+        let path = self.path.clone();
+        let result = self.finalize_inner();
+        if let Err(error) = &result {
+            if std::fs::remove_file(&path).is_ok() {
+                crate::logging::log(&format!(
+                    "mp4-writer: berkas gagal finalisasi dihapus: {} ({error})",
+                    path.display()
+                ));
+            } else {
+                crate::logging::log(&format!(
+                    "mp4-writer: gagal hapus berkas finalisasi {} ({error})",
+                    path.display()
+                ));
+            }
+        }
+        result
+    }
+
+    fn finalize_inner(self) -> Result<Mp4FinalizeReport, Mp4ValidationError> {
         let mut state = self.state.borrow_mut();
         if state.video_frames_written == 0 {
             return Err(Mp4ValidationError::new(

@@ -1920,6 +1920,41 @@ pub fn remove_empty_partial_files(directory: &Path) -> Vec<PathBuf> {
     removed
 }
 
+/// RC12 B06-N1: hapus `*.partial.mp4` lama di folder review sementara.
+/// Rekaman yang masih berjalan selalu lebih muda dari `max_age`, sehingga
+/// berkas aktif tidak ikut terhapus. Sisa crash sebelumnya dibersihkan.
+pub fn remove_stale_review_partials(
+    directory: &Path,
+    max_age: std::time::Duration,
+) -> Vec<PathBuf> {
+    let mut removed = Vec::new();
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return removed;
+    };
+    for entry in entries.filter_map(Result::ok) {
+        let path = entry.path();
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        if !name.ends_with(".partial.mp4") {
+            continue;
+        }
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        let Ok(modified) = metadata.modified() else {
+            continue;
+        };
+        let too_old = modified.elapsed().map(|age| age > max_age).unwrap_or(false);
+        if too_old && std::fs::remove_file(&path).is_ok() {
+            removed.push(path);
+        }
+    }
+    removed.sort();
+    removed
+}
+
 /// Bersihkan folder temp Review (RC7 Tahap 2): hanya berkas
 /// `*.partial.mp4`/`*.mp4` berukuran tepat 0 byte. Rekaman review
 /// berisi (menunggu Simpan/Buang pengguna) tidak pernah disentuh.
@@ -2441,5 +2476,43 @@ mod nv12_tests {
         assert_eq!(out, source);
         // Buffer tidak valid gagal, bukan panic.
         assert!(!scale_bgra_sharp_into(&source, 4, 4, 1, 2, 1, &mut out));
+    }
+}
+
+#[cfg(test)]
+mod rc12_partial_sweep_tests {
+    use super::*;
+
+    #[test]
+    fn parsial_basi_dihapus_mp4_biasa_tidak() {
+        let dir = std::env::temp_dir().join("lc-rc12-partial-sweep");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let partial = dir.join("rekaman.partial.mp4");
+        let final_mp4 = dir.join("rekaman.mp4");
+        std::fs::write(&partial, b"isi parsial").unwrap();
+        std::fs::write(&final_mp4, b"isi final").unwrap();
+
+        // max_age nol: setiap berkas dianggap basi.
+        let removed = remove_stale_review_partials(&dir, std::time::Duration::ZERO);
+        assert_eq!(removed, vec![partial.clone()]);
+        assert!(!partial.exists());
+        assert!(final_mp4.exists(), "mp4 final tidak boleh disentuh");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parsial_baru_dipertahankan() {
+        let dir = std::env::temp_dir().join("lc-rc12-partial-fresh");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let partial = dir.join("aktif.partial.mp4");
+        std::fs::write(&partial, b"masih merekam").unwrap();
+
+        let removed = remove_stale_review_partials(&dir, std::time::Duration::from_secs(3600));
+        assert!(removed.is_empty());
+        assert!(partial.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
