@@ -2270,7 +2270,9 @@ impl eframe::App for ReviewApp {
                             .map(|thumb| thumb.width as f32 / thumb.height.max(1) as f32)
                             .unwrap_or(16.0 / 9.0);
                         let stage_width = ui.available_width();
-                        let screen_height = ctx.input(|input| input.screen_rect().height());
+                        // egui 0.38: `InputState` tidak punya
+                        // `screen_rect()`; namanya `viewport_rect`.
+                        let screen_height = ctx.input(|input| input.viewport_rect.height());
                         let stage_height =
                             (stage_width / aspect).min((screen_height * 0.52).max(200.0));
                         let (stage_rect, stage_response) = ui.allocate_exact_size(
@@ -3809,6 +3811,9 @@ fn paint_toolbar(hwnd: HWND) {
             // RC10: label tombol font kecil agar tidak terpotong
             // tepi bawah pill / tertimpa level bar (screenshot CI).
             SelectObject(hdc, small_font.into());
+            // RC14: `text_y` dipakai juga oleh titik status di bawah,
+            // jadi harus hidup di luar blok label.
+            let text_y = rect.top + s(17);
             if !label.is_empty() {
                 let mut wide: Vec<u16> = label.encode_utf16().collect();
                 // RC14: DrawTextW memotong teks di dalam kotak tombol
@@ -3816,7 +3821,6 @@ fn paint_toolbar(hwnd: HWND) {
                 // panjang menimpa tombol tetangga dan terlihat
                 // terpotong.
                 let inner_left = rect.left + if active.is_some() { s(14) } else { s(4) };
-                let text_y = rect.top + s(17);
                 let mut text_rect = RECT {
                     left: inner_left,
                     top: text_y,
