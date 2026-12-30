@@ -845,6 +845,9 @@ pub(crate) fn apply_design(ctx: &eframe::egui::Context, dark: bool) {
     // menggambar state yang sama persis (Button::fill bawaan egui
     // menimpa hover, jadi tidak dipakai untuk tombol utama).
     visuals.disabled_alpha = 0.38;
+    // RC12: isi bagian track yang sudah dilewati memakai warna teal,
+    // supaya posisi seek dan volume terbaca di tema terang maupun gelap.
+    visuals.slider_trailing_fill = true;
     visuals.widgets.hovered.bg_fill = colors.bg;
     visuals.widgets.hovered.weak_bg_fill = colors.bg;
     visuals.widgets.hovered.bg_stroke = Stroke::new(1.5, colors.teal);

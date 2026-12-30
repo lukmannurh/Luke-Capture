@@ -1885,11 +1885,11 @@ impl eframe::App for VideoEditorApp {
         if !self.style_applied {
             self.style_applied = true;
             let dark = crate::app::windows::load_ui_prefs().theme != "light";
-            ctx.set_visuals(if dark {
-                egui::Visuals::dark()
-            } else {
-                egui::Visuals::light()
-            });
+            // RC12: pakai token tema yang sama dengan Control Hub. Dulu tema
+            // terang memakai `Visuals::light()` bawaan egui, yang membuat
+            // track slider seek dan volume nyaris tidak terlihat di atas
+            // panel putih.
+            crate::app::windows::apply_design(ctx, dark);
             ctx.all_styles_mut(|style| {
                 style.spacing.button_padding = egui::vec2(14.0, 9.0);
                 style
