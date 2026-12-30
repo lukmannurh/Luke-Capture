@@ -316,9 +316,11 @@ impl SourceReader {
         Ok(frame)
     }
 
-    pub fn frame_at(&self, time: Duration) -> Result<ImageBuffer, String> {
-        // SAFETY: reader dimiliki self; buffer sample dikunci,
-        // disalin penuh, lalu dibuka kuncinya sebelum dipakai.
+    /// Seek eksplisit ke posisi waktu, dipakai `frame_at` dan
+    /// pemutar Review (worker thread meminta seek hanya saat perlu).
+    pub fn seek(&self, time: Duration) -> Result<(), String> {
+        // SAFETY: reader dimiliki self; PROPVARIANT lokal diisi penuh
+        // sebelum dipakai dan tidak ada pointer yang keluar fungsi.
         unsafe {
             let mut position = PROPVARIANT::default();
             (*position.Anonymous.Anonymous).vt = VT_I8;
@@ -332,128 +334,165 @@ impl SourceReader {
                         error,
                     )
                 })?;
-            // Seek MF mendarat di keyframe sebelum target; sampel
-            // pertama bisa jauh lebih awal (mis. kepala hitam 0,5
-            // detik). Lewati sampel yang timestamp-nya < target-50ms.
-            let target_hns = (time.as_nanos() / 100) as i64;
-            for _ in 0..240 {
-                let mut stream_index = 0;
-                let mut flags = 0;
-                let mut timestamp = 0;
-                let mut sample = None;
-                self.reader
-                    .ReadSample(
-                        MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32,
-                        0,
-                        Some(&mut stream_index),
-                        Some(&mut flags),
-                        Some(&mut timestamp),
-                        Some(&mut sample),
-                    )
-                    .map_err(|error| {
-                        open_error(
-                            &self.path,
-                            crate::app::windows::tr(
-                                "Frame video gagal dibaca",
-                                "Failed to read video frame",
-                            ),
-                            error,
-                        )
-                    })?;
-                if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
-                    break;
-                }
-                let Some(sample) = sample else { continue };
-                if timestamp < target_hns - 500_000 {
-                    continue;
-                }
-                let buffer = sample.ConvertToContiguousBuffer().map_err(|error| {
+        }
+    }
+
+    /// Satu sampel video berikutnya dari posisi sekarang, TANPA
+    /// seek. `Ok(None)` berarti akhir stream. Timestamp dalam 100 ns
+    /// (satuan Media Foundation).
+    pub fn next_sample(&self) -> Result<Option<(i64, ImageBuffer)>, String> {
+        // SAFETY: reader dimiliki self; buffer sample dikunci,
+        // disalin penuh, lalu dibuka kuncinya sebelum dipakai.
+        unsafe {
+            let mut stream_index = 0;
+            let mut flags = 0;
+            let mut timestamp = 0;
+            let mut sample = None;
+            self.reader
+                .ReadSample(
+                    MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32,
+                    0,
+                    Some(&mut stream_index),
+                    Some(&mut flags),
+                    Some(&mut timestamp),
+                    Some(&mut sample),
+                )
+                .map_err(|error| {
                     open_error(
                         &self.path,
                         crate::app::windows::tr(
-                            "Buffer frame video gagal dibuat",
-                            "Failed to create video frame buffer",
+                            "Frame video gagal dibaca",
+                            "Failed to read video frame",
                         ),
                         error,
                     )
                 })?;
-                let mut pointer = std::ptr::null_mut();
-                let mut max_length = 0;
-                let mut current_length = 0;
-                buffer
-                    .Lock(
-                        &mut pointer,
-                        Some(&mut max_length),
-                        Some(&mut current_length),
-                    )
-                    .map_err(|error| {
-                        open_error(
-                            &self.path,
-                            crate::app::windows::tr(
-                                "Buffer frame video gagal dikunci",
-                                "Failed to lock video frame buffer",
-                            ),
-                            error,
-                        )
-                    })?;
-                if pointer.is_null() {
-                    let _ = buffer.Unlock();
-                    return Err(format!(
-                        "{}: {}\n{}",
-                        crate::app::windows::tr("Video tidak dapat dibuka", "Could not open video"),
-                        self.path.display(),
+            if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
+                return Ok(None);
+            }
+            let Some(sample) = sample else {
+                return Ok(None);
+            };
+            let buffer = sample.ConvertToContiguousBuffer().map_err(|error| {
+                open_error(
+                    &self.path,
+                    crate::app::windows::tr(
+                        "Buffer frame video gagal dibuat",
+                        "Failed to create video frame buffer",
+                    ),
+                    error,
+                )
+            })?;
+            let mut pointer = std::ptr::null_mut();
+            let mut max_length = 0;
+            let mut current_length = 0;
+            buffer
+                .Lock(
+                    &mut pointer,
+                    Some(&mut max_length),
+                    Some(&mut current_length),
+                )
+                .map_err(|error| {
+                    open_error(
+                        &self.path,
                         crate::app::windows::tr(
-                            "Buffer frame video kosong dari Media Foundation",
-                            "Media Foundation returned an empty video frame buffer",
-                        )
-                    ));
-                }
-                let bytes = std::slice::from_raw_parts(pointer, current_length as usize).to_vec();
+                            "Buffer frame video gagal dikunci",
+                            "Failed to lock video frame buffer",
+                        ),
+                        error,
+                    )
+                })?;
+            if pointer.is_null() {
                 let _ = buffer.Unlock();
-                let width = self.info.width;
-                let height = self.info.height;
-                // RC10 akar diagonal: pitch sebenarnya diturunkan
-                // dari panjang buffer bila stride terdeklarasi
-                // mengasumsikan rapat (1366 -> pitch 1376).
-                let stride = effective_stride(self.stride, bytes.len(), width, height, self.format);
-                let pitch = stride.unsigned_abs() as usize;
-                let bottom_up = stride < 0;
-                let converted = match self.format {
-                    RawFrameFormat::Rgb32 => {
-                        let row_bytes = width as usize * 4;
-                        if pitch < row_bytes || bytes.len() < pitch * height as usize {
-                            Err(format!(
-                                "{} {} {}, {} {}x{}x4",
-                                crate::app::windows::tr("buffer RGB32", "RGB32 buffer"),
-                                bytes.len(),
-                                crate::app::windows::tr("byte", "bytes"),
-                                crate::app::windows::tr("perlu", "needs"),
-                                width,
-                                height
-                            ))
-                        } else {
-                            let mut tight = vec![0u8; row_bytes * height as usize];
-                            for row in 0..height as usize {
-                                let source_row = if bottom_up {
-                                    height as usize - 1 - row
-                                } else {
-                                    row
-                                };
-                                tight[row * row_bytes..(row + 1) * row_bytes].copy_from_slice(
-                                    &bytes[source_row * pitch..source_row * pitch + row_bytes],
-                                );
-                            }
-                            ImageBuffer::from_bgra_top_down(width, height, &tight)
-                                .map_err(|error| error.to_string())
+                return Err(format!(
+                    "{}: {}\n{}",
+                    crate::app::windows::tr("Video tidak dapat dibuka", "Could not open video"),
+                    self.path.display(),
+                    crate::app::windows::tr(
+                        "Buffer frame video kosong dari Media Foundation",
+                        "Media Foundation returned an empty video frame buffer",
+                    )
+                ));
+            }
+            let bytes = std::slice::from_raw_parts(pointer, current_length as usize).to_vec();
+            let _ = buffer.Unlock();
+            let width = self.info.width;
+            let height = self.info.height;
+            // RC10 akar diagonal: pitch sebenarnya diturunkan
+            // dari panjang buffer bila stride terdeklarasi
+            // mengasumsikan rapat (1366 -> pitch 1376).
+            let stride = effective_stride(self.stride, bytes.len(), width, height, self.format);
+            let pitch = stride.unsigned_abs() as usize;
+            let bottom_up = stride < 0;
+            let converted = match self.format {
+                RawFrameFormat::Rgb32 => {
+                    let row_bytes = width as usize * 4;
+                    if pitch < row_bytes || bytes.len() < pitch * height as usize {
+                        Err(format!(
+                            "{} {} {}, {} {}x{}x4",
+                            crate::app::windows::tr("buffer RGB32", "RGB32 buffer"),
+                            bytes.len(),
+                            crate::app::windows::tr("byte", "bytes"),
+                            crate::app::windows::tr("perlu", "needs"),
+                            width,
+                            height
+                        ))
+                    } else {
+                        let mut tight = vec![0u8; row_bytes * height as usize];
+                        for row in 0..height as usize {
+                            let source_row = if bottom_up {
+                                height as usize - 1 - row
+                            } else {
+                                row
+                            };
+                            tight[row * row_bytes..(row + 1) * row_bytes].copy_from_slice(
+                                &bytes[source_row * pitch..source_row * pitch + row_bytes],
+                            );
                         }
+                        ImageBuffer::from_bgra_top_down(width, height, &tight)
+                            .map_err(|error| error.to_string())
                     }
-                    RawFrameFormat::Nv12 => normalize_nv12(&bytes, width, height, stride)
-                        .and_then(|tight| nv12_to_rgba(&tight, width, height, width as usize))
+                }
+                RawFrameFormat::Nv12 => normalize_nv12(&bytes, width, height, stride)
+                    .and_then(|tight| nv12_to_rgba(&tight, width, height, width as usize))
+                    .and_then(|rgba| ImageBuffer::new(width, height, rgba).ok())
+                    .ok_or_else(|| {
+                        format!(
+                            "{} {} {} stride {} {} {}x{}",
+                            crate::app::windows::tr("buffer NV12", "NV12 buffer"),
+                            bytes.len(),
+                            crate::app::windows::tr("byte", "bytes"),
+                            stride,
+                            crate::app::windows::tr("tidak cukup untuk", "is too small for"),
+                            width,
+                            height
+                        )
+                    }),
+                RawFrameFormat::Yuy2 => {
+                    let row_bytes = width as usize * 2;
+                    let tight = if pitch >= row_bytes && bytes.len() >= pitch * height as usize {
+                        let mut tight = vec![0u8; row_bytes * height as usize];
+                        for row in 0..height as usize {
+                            let source_row = if bottom_up {
+                                height as usize - 1 - row
+                            } else {
+                                row
+                            };
+                            tight[row * row_bytes..(row + 1) * row_bytes].copy_from_slice(
+                                &bytes[source_row * pitch..source_row * pitch + row_bytes],
+                            );
+                        }
+                        Some(tight)
+                    } else {
+                        None
+                    };
+                    tight
+                        .and_then(|tight| yuy2_to_rgba(&tight, width, height, row_bytes))
                         .and_then(|rgba| ImageBuffer::new(width, height, rgba).ok())
                         .ok_or_else(|| {
                             format!(
                                 "{} {} {} stride {} {} {}x{}",
-                                crate::app::windows::tr("buffer NV12", "NV12 buffer"),
+                                crate::app::windows::tr("buffer YUY2", "YUY2 buffer"),
                                 bytes.len(),
                                 crate::app::windows::tr("byte", "bytes"),
                                 stride,
@@ -461,58 +500,44 @@ impl SourceReader {
                                 width,
                                 height
                             )
-                        }),
-                    RawFrameFormat::Yuy2 => {
-                        let row_bytes = width as usize * 2;
-                        let tight = if pitch >= row_bytes && bytes.len() >= pitch * height as usize
-                        {
-                            let mut tight = vec![0u8; row_bytes * height as usize];
-                            for row in 0..height as usize {
-                                let source_row = if bottom_up {
-                                    height as usize - 1 - row
-                                } else {
-                                    row
-                                };
-                                tight[row * row_bytes..(row + 1) * row_bytes].copy_from_slice(
-                                    &bytes[source_row * pitch..source_row * pitch + row_bytes],
-                                );
-                            }
-                            Some(tight)
-                        } else {
-                            None
-                        };
-                        tight
-                            .and_then(|tight| yuy2_to_rgba(&tight, width, height, row_bytes))
-                            .and_then(|rgba| ImageBuffer::new(width, height, rgba).ok())
-                            .ok_or_else(|| {
-                                format!(
-                                    "{} {} {} stride {} {} {}x{}",
-                                    crate::app::windows::tr("buffer YUY2", "YUY2 buffer"),
-                                    bytes.len(),
-                                    crate::app::windows::tr("byte", "bytes"),
-                                    stride,
-                                    crate::app::windows::tr(
-                                        "tidak cukup untuk",
-                                        "is too small for"
-                                    ),
-                                    width,
-                                    height
-                                )
-                            })
-                    }
-                };
-                return converted.map_err(|error| {
-                    format!(
-                        "{}: {}\n{}: {error}",
-                        crate::app::windows::tr("Video tidak dapat dibuka", "Could not open video"),
-                        self.path.display(),
-                        crate::app::windows::tr(
-                            "Frame preview tidak valid",
-                            "Invalid preview frame"
-                        )
-                    )
-                });
+                        })
+                }
+            };
+            let frame = converted.map_err(|error| {
+                format!(
+                    "{}: {}\n{}: {error}",
+                    crate::app::windows::tr("Video tidak dapat dibuka", "Could not open video"),
+                    self.path.display(),
+                    crate::app::windows::tr("Frame preview tidak valid", "Invalid preview frame")
+                )
+            })?;
+            Ok(Some((timestamp, frame)))
+        }
+    }
+
+    /// Frame berikutnya tanpa seek. Jalur ini dipakai pemutar
+    /// Review: decode berurutan jauh lebih murah daripada seek per
+    /// frame, dan itulah akar pratinjau yang tersendat.
+    pub fn next_frame(&self) -> Result<Option<ImageBuffer>, String> {
+        Ok(self.next_sample()?.map(|(_, frame)| frame))
+    }
+
+    /// Frame pada posisi waktu tertentu. Tetap dipakai thumbnail dan
+    /// pengambilan frame acak; seek + baca sampai timestamp cocok.
+    pub fn frame_at(&self, time: Duration) -> Result<ImageBuffer, String> {
+        self.seek(time)?;
+        let target_hns = (time.as_nanos() / 100) as i64;
+        // Seek MF mendarat di keyframe sebelum target; sampel pertama
+        // bisa jauh lebih awal (mis. kepala hitam 0,5 detik). Lewati
+        // sampel yang timestamp-nya < target-50ms.
+        for _ in 0..240 {
+            let Some((timestamp, frame)) = self.next_sample()? else {
+                break;
+            };
+            if timestamp < target_hns - 500_000 {
+                continue;
             }
+            return Ok(frame);
         }
         Err(format!(
             "{}: {}",

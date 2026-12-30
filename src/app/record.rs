@@ -1642,6 +1642,23 @@ fn review_recording(
         report.silence_frames_written,
     );
     let _ = show_frame_stats;
+    // RC14: bitrate rata-rata nyata (video+audio) ditampilkan.
+    // Keluhan "burik" hanya bisa dinilai dengan angka ini: rekaman
+    // 768p di bawah ~3 Mbps memang terlihat blok.
+    let bitrate_line = if validation.duration_seconds() > 0.1 {
+        let mbps = validation.file_bytes as f64 * 8.0 / validation.duration_seconds() / 1_000_000.0;
+        format!(
+            "{} ~{mbps:.1} Mbps",
+            tr("Bitrate rata-rata", "Average bitrate")
+        )
+    } else {
+        String::new()
+    };
+    let summary = if bitrate_line.is_empty() {
+        summary
+    } else {
+        format!("{summary}\n{bitrate_line}")
+    };
     // Thumbnail frame pertama dari Source Reader yang sama dengan
     // validasi; kegagalan thumbnail tidak menggagalkan Review.
     let thumbnail = crate::editor_video::windows_reader::SourceReader::open(&temp_path)
@@ -1666,6 +1683,10 @@ fn review_recording(
         show_detail: false,
         thumbnail,
         texture: None,
+        // Thumbnail pertama sudah ada di struct; unggah pada ui()
+        // pertama.
+        texture_dirty: true,
+        last_frame_time: None,
         saved_path: initial_saved,
         mic_warning: mic_warning.clone(),
         status: String::new(),
@@ -1727,6 +1748,11 @@ struct ReviewApp {
     show_detail: bool,
     thumbnail: Option<crate::image_buffer::ImageBuffer>,
     texture: Option<eframe::egui::TextureHandle>,
+    /// Ada frame baru yang belum diunggah ke GPU (rc14).
+    texture_dirty: bool,
+    /// Waktu frame terakhir yang sudah di-decode; dasar decode
+    /// berurutan tanpa seek.
+    last_frame_time: Option<Duration>,
     saved_path: Option<PathBuf>,
     mic_warning: Option<String>,
     status: String,
@@ -1774,10 +1800,11 @@ impl ReviewApp {
                 }
                 write_sidecar(&chosen, &self.telemetry);
                 self.saved_path = Some(chosen.clone());
-                // RC11: baris "Tersimpan: <path>" dirender sekali
-                // dari saved_path; status tidak mengulang path
-                // (akar duplikasi dua baris di screenshot fisik).
-                self.status = tr("✓ Rekaman tersimpan.", "✓ Recording saved.").to_string();
+                // RC13: tidak ada baris status "tersimpan" lagi.
+                // Baris "Tersimpan: <path>" sudah tampil dari
+                // saved_path, dan toast tray memberi konfirmasi.
+                // Tiga pesan sekaligus terlihat seperti duplikat.
+                self.status.clear();
                 toast(
                     tr("Rekaman tersimpan", "Recording saved"),
                     &chosen.display().to_string(),
@@ -2018,10 +2045,50 @@ impl ReviewApp {
             }
         }
         if let Some(reader) = &self.reader {
-            match reader.frame_at(position) {
+            // RC14: decode BERURUTAN bila target dekat dengan frame
+            // terakhir. rc13 memanggil seek untuk setiap frame; seek
+            // membayar priming decoder, jadi pratinjau tersendat dan
+            // patah-patah walau gerbang 100 ms sudah dilonggarkan.
+            let contiguous = self.last_frame_time.is_some_and(|last| {
+                position >= last.saturating_sub(Duration::from_millis(20))
+                    && position <= last + Duration::from_millis(700)
+            });
+            let mut decoded: Option<Result<crate::image_buffer::ImageBuffer, String>> = None;
+            if contiguous {
+                for _ in 0..8 {
+                    match reader.next_sample() {
+                        Ok(Some((timestamp, frame))) => {
+                            let at = Duration::from_nanos(timestamp.max(0) as u64 * 100);
+                            self.last_frame_time = Some(at);
+                            if at + Duration::from_millis(15) >= position {
+                                decoded = Some(Ok(frame));
+                                break;
+                            }
+                        }
+                        Ok(None) => break,
+                        Err(error) => {
+                            decoded = Some(Err(error));
+                            break;
+                        }
+                    }
+                }
+            }
+            let result = match decoded {
+                Some(result) => result,
+                None => {
+                    let result = reader.frame_at(position);
+                    if result.is_ok() {
+                        self.last_frame_time = Some(position);
+                    }
+                    result
+                }
+            };
+            match result {
                 Ok(frame) => {
-                    self.thumbnail = Some(frame.downscale_max_width(640));
-                    self.texture = None;
+                    // 1280 px: cukup tajam di layar 1366 tanpa
+                    // membanjiri GPU dengan unggahan 4 MB per frame.
+                    self.thumbnail = Some(frame.downscale_max_width(1280));
+                    self.texture_dirty = true;
                     self.last_frame_fetch = Some(Instant::now());
                 }
                 Err(error) => {
@@ -2054,9 +2121,11 @@ impl ReviewApp {
             return;
         }
         self.playhead = position;
+        // RC14: 33 ms (~30 fps). Decode berurutan sekarang murah,
+        // jadi pratinjau bisa mengikuti laju rekaman.
         let due = self
             .last_frame_fetch
-            .is_none_or(|at| at.elapsed() >= Duration::from_millis(100));
+            .is_none_or(|at| at.elapsed() >= Duration::from_millis(33));
         if due {
             self.fetch_frame(position);
         }
@@ -2106,6 +2175,21 @@ impl eframe::App for ReviewApp {
         }
         let dark = self.applied_dark.unwrap_or(false);
         self.poll_playback(&ctx);
+        // RC14: papan ketik gaya pemutar video. Fokus teks tidak
+        // dipakai di layar ini, jadi Spasi/panah aman.
+        if ctx.input(|input| input.key_pressed(eframe::egui::Key::Space)) {
+            self.toggle_play();
+        }
+        if ctx.input(|input| input.key_pressed(eframe::egui::Key::ArrowRight)) {
+            let target = (self.current_position() + Duration::from_secs(5)).min(self.duration);
+            self.seek_to(target);
+        }
+        if ctx.input(|input| input.key_pressed(eframe::egui::Key::ArrowLeft)) {
+            let target = self
+                .current_position()
+                .saturating_sub(Duration::from_secs(5));
+            self.seek_to(target);
+        }
         if ctx.input(|input| input.key_pressed(eframe::egui::Key::F11)) {
             let fullscreen = ctx.input(|input| input.viewport().fullscreen.unwrap_or(false));
             ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Fullscreen(!fullscreen));
@@ -2122,257 +2206,352 @@ impl eframe::App for ReviewApp {
             ));
         }
         eframe::egui::CentralPanel::default().show(root_ui, |ui| {
-            // Maximize/fullscreen: konten terpusat max-width,
-            // tombol tidak melar (master 3.1).
-            centered_column(ui, 760.0, |ui| {
-                ui.heading(tr("Review Rekaman", "Recording Review"));
-                ui.label(&self.summary);
-                if ui
-                    .small_button(if self.show_detail {
-                        tr("Sembunyikan Detail", "Hide Details")
-                    } else {
-                        tr("Detail", "Details")
-                    })
-                    .clicked()
-                {
-                    self.show_detail = !self.show_detail;
-                }
-                if self.show_detail {
-                    ui.small(&self.detail);
-                }
-                if let Some(warning) = &self.mic_warning {
-                    ui.colored_label(
-                        eframe::egui::Color32::from_rgb(0xB4, 0x53, 0x09),
-                        format!("⚠ {warning}"),
-                    );
-                }
-                ui.add_space(6.0);
-                if self.texture.is_none()
-                    && let Some(thumb) = &self.thumbnail
-                {
-                    let image = eframe::egui::ColorImage::from_rgba_unmultiplied(
-                        [thumb.width as usize, thumb.height as usize],
-                        &thumb.rgba,
-                    );
-                    self.texture = Some(ctx.load_texture(
-                        "luke-capture-review-thumbnail",
-                        image,
-                        eframe::egui::TextureOptions::LINEAR,
-                    ));
-                }
-                if let (Some(texture), Some(thumb)) = (&self.texture, &self.thumbnail) {
-                    // Thumbnail tidak melebihi lebar konten terpusat.
-                    let max_w = ui.available_width();
-                    let scale = (max_w / thumb.width.max(1) as f32).min(1.0);
-                    ui.image((
-                        texture.id(),
-                        eframe::egui::vec2(thumb.width as f32 * scale, thumb.height as f32 * scale),
-                    ));
-                } else {
-                    ui.label(tr(
-                        "Thumbnail frame pertama tidak tersedia.",
-                        "First-frame thumbnail unavailable.",
-                    ));
-                }
-                ui.add_space(6.0);
-                if let Some(saved) = &self.saved_path {
-                    ui.label(format!("{}: {}", tr("Tersimpan", "Saved"), saved.display()));
-                } else {
-                    ui.label(format!(
-                        "{}: {}",
-                        tr(
-                            "Belum disimpan permanen (temp Review)",
-                            "Not saved permanently yet (Review temp)",
-                        ),
-                        self.temp_path.display()
-                    ));
-                }
-                // Tepat satu baris "Tersimpan: <path>": status
-                // yang identik dengan baris itu tidak dirender lagi.
-                let saved_line = self
-                    .saved_path
-                    .as_ref()
-                    .map(|saved| format!("{}: {}", tr("Tersimpan", "Saved"), saved.display()));
-                if !self.status.is_empty() && Some(&self.status) != saved_line.as_ref() {
-                    ui.label(&self.status);
-                }
-                // Kontrol putar inline: seek + volume + pemutar luar.
-                ui.horizontal(|ui| {
-                    let total = self.duration.as_secs_f32().max(0.1);
-                    let mut position = self.current_position().as_secs_f32();
-                    let seek = ui.add(
-                        eframe::egui::Slider::new(&mut position, 0.0..=total).show_value(false),
-                    );
-                    if seek.changed() {
-                        self.seek_to(Duration::from_secs_f32(position.max(0.0)));
-                    }
-                    ui.label(format!(
-                        "{} / {}",
-                        format_play_time(self.current_position()),
-                        format_play_time(self.duration)
-                    ));
-                });
-                ui.horizontal(|ui| {
-                    ui.label(tr("Volume", "Volume"));
-                    let mut volume = self.volume_percent;
-                    if ui
-                        .add(eframe::egui::Slider::new(&mut volume, 0..=200).suffix("%"))
-                        .changed()
-                    {
-                        self.volume_percent = volume;
-                        if let Some(audio) = &mut self.audio {
-                            audio.set_volume(volume);
+            // RC14: seluruh isi Review dapat digulir. Di layar
+            // 1366x768 konten 760 px + panggung video dulu terpotong
+            // dan tombol bawah tidak terjangkau.
+            eframe::egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    // Maximize/fullscreen: konten terpusat max-width,
+                    // tombol tidak melar (master 3.1).
+                    centered_column(ui, 900.0, |ui| {
+                        ui.heading(tr("Review Rekaman", "Recording Review"));
+                        ui.label(&self.summary);
+                        if ui
+                            .small_button(if self.show_detail {
+                                tr("Sembunyikan Detail", "Hide Details")
+                            } else {
+                                tr("Detail", "Details")
+                            })
+                            .clicked()
+                        {
+                            self.show_detail = !self.show_detail;
                         }
-                    }
-                    if ui
-                        .small_button(tr("Buka di Pemutar Luar", "Open in External Player"))
-                        .clicked()
-                    {
-                        self.play_external();
-                    }
-                });
-                if let Some(error) = &self.play_error {
-                    ui.colored_label(eframe::egui::Color32::RED, error);
-                }
-                ui.add_space(8.0);
-                let saved = self.saved_path.is_some();
-                // Tombol 4-state yang sama dengan Hub (master 3.4);
-                // disabled redup tegas, Salin Path hijau saat
-                // tersalin (master 3.3).
-                ui.horizontal_wrapped(|ui| {
-                    let size = eframe::egui::vec2(168.0, 42.0);
-                    if hub_button_state(
-                        ui,
-                        dark,
-                        Some(HubIcon::Play),
-                        if self.playing {
-                            tr("Jeda", "Pause")
-                        } else {
-                            tr("Putar", "Play")
-                        },
-                        tr(
-                            "Putar rekaman di jendela ini",
-                            "Play the recording in this window",
-                        ),
-                        size,
-                        0,
-                        true,
-                    )
-                    .clicked()
-                    {
-                        self.toggle_play();
-                    }
-                    if hub_button_state(
-                        ui,
-                        dark,
-                        Some(HubIcon::Edit),
-                        "Edit / Trim Video",
-                        tr("Buka editor video", "Open the video editor"),
-                        size,
-                        0,
-                        true,
-                    )
-                    .clicked()
-                    {
-                        self.edit_trim();
-                    }
-                    if hub_button_state(
-                        ui,
-                        dark,
-                        Some(HubIcon::Check),
-                        tr("Simpan", "Save"),
-                        tr("Simpan rekaman permanen", "Save the recording permanently"),
-                        size,
-                        1,
-                        !saved,
-                    )
-                    .clicked()
-                    {
-                        self.save_primary();
-                    }
-                    if hub_button_state(
-                        ui,
-                        dark,
-                        Some(HubIcon::Folder),
-                        tr("Simpan Sebagai...", "Save As..."),
-                        tr("Pilih lokasi simpan", "Choose where to save"),
-                        size,
-                        0,
-                        true,
-                    )
-                    .clicked()
-                    {
-                        self.save_as();
-                    }
-                    let copied_active = self.copied.is_active(now_ms);
-                    if hub_button_state(
-                        ui,
-                        dark,
-                        Some(HubIcon::Copy),
-                        self.copied.label_lang(
-                            now_ms,
-                            tr("Salin Path", "Copy Path"),
-                            ui_language(),
-                        ),
-                        tr(
-                            "Salin path file ke clipboard",
-                            "Copy the file path to the clipboard",
-                        ),
-                        size,
-                        if copied_active { 3 } else { 0 },
-                        true,
-                    )
-                    .clicked()
-                    {
-                        let path = self.current_path().display().to_string();
-                        match copy_text_to_clipboard(&path) {
-                            Ok(()) => {
-                                self.copied.trigger(now_ms);
-                                self.status = tr(
-                                    "✓ Path tersalin ke clipboard.",
-                                    "✓ Path copied to clipboard.",
-                                )
-                                .to_string();
+                        if self.show_detail {
+                            ui.small(&self.detail);
+                        }
+                        if let Some(warning) = &self.mic_warning {
+                            ui.colored_label(
+                                eframe::egui::Color32::from_rgb(0xB4, 0x53, 0x09),
+                                format!("⚠ {warning}"),
+                            );
+                        }
+                        ui.add_space(6.0);
+                        // RC14: frame baru diunggah dengan `TextureHandle::set`
+                        // (penyangga dipakai ulang). rc13 membuang texture dan
+                        // membuat yang baru tiap frame: alokasi GPU per frame,
+                        // sumber tersendat kedua.
+                        if self.texture_dirty {
+                            self.texture_dirty = false;
+                            if let Some(thumb) = &self.thumbnail {
+                                let image = eframe::egui::ColorImage::from_rgba_unmultiplied(
+                                    [thumb.width as usize, thumb.height as usize],
+                                    &thumb.rgba,
+                                );
+                                match &mut self.texture {
+                                    Some(texture) => {
+                                        texture.set(image, eframe::egui::TextureOptions::LINEAR);
+                                    }
+                                    None => {
+                                        self.texture = Some(ctx.load_texture(
+                                            "luke-capture-review-frame",
+                                            image,
+                                            eframe::egui::TextureOptions::LINEAR,
+                                        ));
+                                    }
+                                }
                             }
-                            Err(error) => {
-                                self.copied.clear();
-                                self.status = format!(
-                                    "{}: {error}",
-                                    tr("Gagal menyalin path", "Failed to copy the path")
+                        }
+                        // Panggung 16:9 bergaya pemutar video: latar hitam,
+                        // gambar penuh, klik = putar/jeda.
+                        let aspect = self
+                            .thumbnail
+                            .as_ref()
+                            .map(|thumb| thumb.width as f32 / thumb.height.max(1) as f32)
+                            .unwrap_or(16.0 / 9.0);
+                        let stage_width = ui.available_width();
+                        let max_stage = (ctx.screen_rect().height() * 0.52).max(200.0);
+                        let stage_height = (stage_width / aspect).min(max_stage);
+                        let (stage_rect, stage_response) = ui.allocate_exact_size(
+                            eframe::egui::vec2(stage_width, stage_height),
+                            eframe::egui::Sense::click(),
+                        );
+                        {
+                            let painter = ui.painter_at(stage_rect);
+                            painter.rect_filled(stage_rect, 10.0, eframe::egui::Color32::BLACK);
+                            if let (Some(texture), Some(thumb)) = (&self.texture, &self.thumbnail) {
+                                let thumb_aspect = thumb.width as f32 / thumb.height.max(1) as f32;
+                                let mut video_size = eframe::egui::vec2(
+                                    stage_rect.width(),
+                                    stage_rect.width() / thumb_aspect,
+                                );
+                                if video_size.y > stage_rect.height() {
+                                    video_size = eframe::egui::vec2(
+                                        stage_rect.height() * thumb_aspect,
+                                        stage_rect.height(),
+                                    );
+                                }
+                                let video_rect = eframe::egui::Rect::from_center_size(
+                                    stage_rect.center(),
+                                    video_size,
+                                );
+                                painter.image(
+                                    texture.id(),
+                                    video_rect,
+                                    eframe::egui::Rect::from_min_max(
+                                        eframe::egui::pos2(0.0, 0.0),
+                                        eframe::egui::pos2(1.0, 1.0),
+                                    ),
+                                    eframe::egui::Color32::WHITE,
+                                );
+                            } else {
+                                painter.text(
+                                    stage_rect.center(),
+                                    eframe::egui::Align2::CENTER_CENTER,
+                                    tr("Memuat pratinjau...", "Loading preview..."),
+                                    eframe::egui::FontId::proportional(15.0),
+                                    eframe::egui::Color32::from_rgb(0x9C, 0xA3, 0xAF),
                                 );
                             }
                         }
-                    }
-                    if hub_button_state(
-                        ui,
-                        dark,
-                        Some(HubIcon::Quit),
-                        tr("Buang", "Discard"),
-                        tr("Buang rekaman temp", "Discard the temp recording"),
-                        size,
-                        2,
-                        !saved,
-                    )
-                    .clicked()
-                    {
-                        self.discard();
-                    }
-                    if hub_button_state(
-                        ui,
-                        dark,
-                        Some(HubIcon::Back),
-                        tr("Kembali ke Hub", "Back to Hub"),
-                        tr("Kembali ke Menu Utama", "Back to Main Menu"),
-                        size,
-                        0,
-                        true,
-                    )
-                    .clicked()
-                    {
-                        self.back_to_hub();
-                    }
+                        if stage_response.clicked() {
+                            self.toggle_play();
+                        }
+                        ui.add_space(6.0);
+                        if let Some(saved) = &self.saved_path {
+                            ui.label(format!("{}: {}", tr("Tersimpan", "Saved"), saved.display()));
+                        } else {
+                            ui.label(format!(
+                                "{}: {}",
+                                tr(
+                                    "Belum disimpan permanen (temp Review)",
+                                    "Not saved permanently yet (Review temp)",
+                                ),
+                                self.temp_path.display()
+                            ));
+                        }
+                        // Tepat satu baris "Tersimpan: <path>": status
+                        // yang identik dengan baris itu tidak dirender lagi.
+                        let saved_line = self.saved_path.as_ref().map(|saved| {
+                            format!("{}: {}", tr("Tersimpan", "Saved"), saved.display())
+                        });
+                        if !self.status.is_empty() && Some(&self.status) != saved_line.as_ref() {
+                            ui.label(&self.status);
+                        }
+                        // Bilah kontrol (rc14): tombol putar + waktu + satu
+                        // slider selebar panggung. Tombol Putar besar tetap
+                        // ada di baris aksi di bawah.
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            let label = if self.playing {
+                                "\u{275A}\u{275A}"
+                            } else {
+                                "\u{25B6}"
+                            };
+                            if ui
+                                .add(
+                                    eframe::egui::Button::new(
+                                        eframe::egui::RichText::new(label).size(20.0),
+                                    )
+                                    .min_size(eframe::egui::vec2(52.0, 38.0)),
+                                )
+                                .on_hover_text(tr("Putar / jeda (Spasi)", "Play / pause (Space)"))
+                                .clicked()
+                            {
+                                self.toggle_play();
+                            }
+                            ui.label(
+                                eframe::egui::RichText::new(format!(
+                                    "{} / {}",
+                                    format_play_time(self.current_position()),
+                                    format_play_time(self.duration)
+                                ))
+                                .monospace(),
+                            );
+                            ui.with_layout(
+                                eframe::egui::Layout::right_to_left(eframe::egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .small_button(tr("Pemutar Luar", "External Player"))
+                                        .on_hover_text(tr(
+                                            "Buka rekaman di pemutar video Windows",
+                                            "Open the recording in the Windows video player",
+                                        ))
+                                        .clicked()
+                                    {
+                                        self.play_external();
+                                    }
+                                    let mut volume = self.volume_percent;
+                                    if ui
+                                        .add_sized(
+                                            [96.0, 20.0],
+                                            eframe::egui::Slider::new(&mut volume, 0..=200)
+                                                .suffix("%"),
+                                        )
+                                        .changed()
+                                    {
+                                        self.volume_percent = volume;
+                                        if let Some(audio) = &mut self.audio {
+                                            audio.set_volume(volume);
+                                        }
+                                    }
+                                    ui.label(tr("Volume", "Volume"));
+                                },
+                            );
+                        });
+                        let total_seconds = self.duration.as_secs_f32().max(0.1);
+                        let mut slider_position = self.current_position().as_secs_f32();
+                        let seek = ui.add_sized(
+                            [ui.available_width(), 22.0],
+                            eframe::egui::Slider::new(&mut slider_position, 0.0..=total_seconds)
+                                .show_value(false),
+                        );
+                        if seek.changed() {
+                            self.seek_to(Duration::from_secs_f32(slider_position.max(0.0)));
+                        }
+                        if let Some(error) = &self.play_error {
+                            ui.colored_label(eframe::egui::Color32::RED, error);
+                        }
+                        ui.add_space(8.0);
+                        let saved = self.saved_path.is_some();
+                        // Tombol 4-state yang sama dengan Hub (master 3.4);
+                        // disabled redup tegas, Salin Path hijau saat
+                        // tersalin (master 3.3).
+                        ui.horizontal_wrapped(|ui| {
+                            let size = eframe::egui::vec2(168.0, 42.0);
+                            if hub_button_state(
+                                ui,
+                                dark,
+                                Some(HubIcon::Play),
+                                if self.playing {
+                                    tr("Jeda", "Pause")
+                                } else {
+                                    tr("Putar", "Play")
+                                },
+                                tr(
+                                    "Putar rekaman di jendela ini",
+                                    "Play the recording in this window",
+                                ),
+                                size,
+                                0,
+                                true,
+                            )
+                            .clicked()
+                            {
+                                self.toggle_play();
+                            }
+                            if hub_button_state(
+                                ui,
+                                dark,
+                                Some(HubIcon::Edit),
+                                "Edit / Trim Video",
+                                tr("Buka editor video", "Open the video editor"),
+                                size,
+                                0,
+                                true,
+                            )
+                            .clicked()
+                            {
+                                self.edit_trim();
+                            }
+                            if hub_button_state(
+                                ui,
+                                dark,
+                                Some(HubIcon::Check),
+                                tr("Simpan", "Save"),
+                                tr("Simpan rekaman permanen", "Save the recording permanently"),
+                                size,
+                                1,
+                                !saved,
+                            )
+                            .clicked()
+                            {
+                                self.save_primary();
+                            }
+                            if hub_button_state(
+                                ui,
+                                dark,
+                                Some(HubIcon::Folder),
+                                tr("Simpan Sebagai...", "Save As..."),
+                                tr("Pilih lokasi simpan", "Choose where to save"),
+                                size,
+                                0,
+                                true,
+                            )
+                            .clicked()
+                            {
+                                self.save_as();
+                            }
+                            let copied_active = self.copied.is_active(now_ms);
+                            if hub_button_state(
+                                ui,
+                                dark,
+                                Some(HubIcon::Copy),
+                                self.copied.label_lang(
+                                    now_ms,
+                                    tr("Salin Path", "Copy Path"),
+                                    ui_language(),
+                                ),
+                                tr(
+                                    "Salin path file ke clipboard",
+                                    "Copy the file path to the clipboard",
+                                ),
+                                size,
+                                if copied_active { 3 } else { 0 },
+                                true,
+                            )
+                            .clicked()
+                            {
+                                let path = self.current_path().display().to_string();
+                                match copy_text_to_clipboard(&path) {
+                                    Ok(()) => {
+                                        self.copied.trigger(now_ms);
+                                        self.status = tr(
+                                            "✓ Path tersalin ke clipboard.",
+                                            "✓ Path copied to clipboard.",
+                                        )
+                                        .to_string();
+                                    }
+                                    Err(error) => {
+                                        self.copied.clear();
+                                        self.status = format!(
+                                            "{}: {error}",
+                                            tr("Gagal menyalin path", "Failed to copy the path")
+                                        );
+                                    }
+                                }
+                            }
+                            if hub_button_state(
+                                ui,
+                                dark,
+                                Some(HubIcon::Quit),
+                                tr("Buang", "Discard"),
+                                tr("Buang rekaman temp", "Discard the temp recording"),
+                                size,
+                                2,
+                                !saved,
+                            )
+                            .clicked()
+                            {
+                                self.discard();
+                            }
+                            if hub_button_state(
+                                ui,
+                                dark,
+                                Some(HubIcon::Back),
+                                tr("Kembali ke Hub", "Back to Hub"),
+                                tr("Kembali ke Menu Utama", "Back to Main Menu"),
+                                size,
+                                0,
+                                true,
+                            )
+                            .clicked()
+                            {
+                                self.back_to_hub();
+                            }
+                        });
+                    });
                 });
-            });
         });
         if self.finished {
             ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Close);
@@ -2874,15 +3053,37 @@ enum ToolbarButton {
     Discard,
     Microphone,
     SystemAudio,
+    /// Lipat pill jadi hanya REC + timer; klik lagi untuk membuka.
+    Collapse,
 }
 
-const TOOLBAR_BUTTON_ORDER: [ToolbarButton; 5] = [
+const TOOLBAR_BUTTON_COUNT: usize = 6;
+
+/// Pill terlipat: hanya titik REC, timer, dan tombol buka.
+static TOOLBAR_COLLAPSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+const TOOLBAR_BUTTON_ORDER: [ToolbarButton; TOOLBAR_BUTTON_COUNT] = [
     ToolbarButton::Pause,
     ToolbarButton::Stop,
     ToolbarButton::Discard,
     ToolbarButton::Microphone,
     ToolbarButton::SystemAudio,
+    ToolbarButton::Collapse,
 ];
+
+/// Tombol Mic/Suara menggambar titik status di kiri label, jadi
+/// labelnya bergeser. Ruang itu WAJIB ikut dihitung saat mengukur
+/// lebar; kalau tidak, label masuk ke tombol tetangga dan tertimpa
+/// (teks terlihat terpotong pada 1366x768 DPI 96).
+fn toolbar_button_has_dot(button: ToolbarButton) -> bool {
+    matches!(
+        button,
+        ToolbarButton::Microphone | ToolbarButton::SystemAudio
+    )
+}
+
+/// Lebar tetap tombol lipat (ikon chevron, tanpa teks).
+const TOOLBAR_COLLAPSE_WIDTH: i32 = 34;
 
 /// Kandidat label terlebar per tombol (semua keadaan), agar lebar
 /// tidak berubah-ubah saat ON/OFF atau Jeda/Lanjut berganti.
@@ -2899,6 +3100,7 @@ fn toolbar_label_candidates(button: ToolbarButton) -> Vec<String> {
             format!("{} ON", tr("Suara", "Audio")),
             format!("{} OFF", tr("Suara", "Audio")),
         ],
+        ToolbarButton::Collapse => vec![String::new()],
     }
 }
 
@@ -2932,20 +3134,34 @@ fn toolbar_label(
             ),
             Some(system_on),
         ),
+        ToolbarButton::Collapse => (String::new(), None),
     }
 }
 
-/// Cache layout per skala DPI: (skala bit, lebar total, rect tombol).
-type ToolbarLayoutCache = Option<(u32, i32, [(i32, i32); 5])>;
+/// Cache layout per skala DPI dan keadaan lipat: (skala bit, lipat,
+/// lebar total, rect tombol).
+type ToolbarLayoutCache = Option<(u32, bool, i32, [(i32, i32); TOOLBAR_BUTTON_COUNT])>;
 static TOOLBAR_LAYOUT: Mutex<ToolbarLayoutCache> = Mutex::new(None);
 
 /// Layout tombol piksel fisik pada skala DPI tertentu. Lebar tiap
-/// tombol = teks terlebar terukur + padding, minimum 44 logis.
-fn toolbar_layout(scale: f32) -> (i32, [(i32, i32); 5]) {
+/// tombol = teks terlebar terukur + padding + ruang titik status,
+/// minimum 48 logis. Saat terlipat hanya tombol buka yang punya rect.
+fn toolbar_layout(scale: f32, collapsed: bool) -> (i32, [(i32, i32); TOOLBAR_BUTTON_COUNT]) {
     if let Ok(cache) = TOOLBAR_LAYOUT.lock()
-        && let Some((bits, total, rects)) = *cache
+        && let Some((bits, cached_collapsed, total, rects)) = *cache
         && bits == scale.to_bits()
+        && cached_collapsed == collapsed
     {
+        return (total, rects);
+    }
+    if collapsed {
+        let collapse_width = scaled(TOOLBAR_COLLAPSE_WIDTH, scale);
+        let mut rects = [(0, 0); TOOLBAR_BUTTON_COUNT];
+        rects[TOOLBAR_BUTTON_COUNT - 1] = (scaled(TOOLBAR_TIMER_WIDTH, scale), collapse_width);
+        let total = scaled(TOOLBAR_TIMER_WIDTH, scale) + collapse_width + scaled(8, scale);
+        if let Ok(mut cache) = TOOLBAR_LAYOUT.lock() {
+            *cache = Some((scale.to_bits(), collapsed, total, rects));
+        }
         return (total, rects);
     }
     let s = |value: i32| scaled(value, scale);
@@ -2968,14 +3184,24 @@ fn toolbar_layout(scale: f32) -> (i32, [(i32, i32); 5]) {
                     })
                     .max()
                     .unwrap_or(0);
-                (text_width + s(20)).max(s(48))
+                match button {
+                    ToolbarButton::Collapse => s(TOOLBAR_COLLAPSE_WIDTH),
+                    _ => {
+                        let dot_room = if toolbar_button_has_dot(*button) {
+                            s(24)
+                        } else {
+                            0
+                        };
+                        (text_width + s(12) + dot_room).max(s(48))
+                    }
+                }
             })
             .collect();
         SelectObject(hdc, old_font);
         let _ = ReleaseDC(None, hdc);
         widths
     };
-    let mut rects = [(0, 0); 5];
+    let mut rects = [(0, 0); TOOLBAR_BUTTON_COUNT];
     let mut x = s(TOOLBAR_TIMER_WIDTH);
     for (index, width) in widths.iter().enumerate() {
         rects[index] = (x, *width);
@@ -2983,7 +3209,7 @@ fn toolbar_layout(scale: f32) -> (i32, [(i32, i32); 5]) {
     }
     let total = x - s(4) + s(8);
     if let Ok(mut cache) = TOOLBAR_LAYOUT.lock() {
-        *cache = Some((scale.to_bits(), total, rects));
+        *cache = Some((scale.to_bits(), collapsed, total, rects));
     }
     (total, rects)
 }
@@ -3009,7 +3235,7 @@ fn run_toolbar(state: Arc<RecordState>) {
         };
         let _ = RegisterClassW(&class);
         let scale = dpi_scale();
-        let (width, _) = toolbar_layout(scale);
+        let (width, _) = toolbar_layout(scale, TOOLBAR_COLLAPSED.load(Ordering::Relaxed));
         let height = scaled(TOOLBAR_HEIGHT, scale);
         let monitors = list_monitors().unwrap_or_default();
         let work = monitors
@@ -3073,14 +3299,46 @@ fn toolbar_button_index_at(x: i32, y: i32, scale: f32) -> Option<usize> {
     if y < scaled(4, scale) || y > scaled(TOOLBAR_HEIGHT - 4, scale) {
         return None;
     }
-    let (_, rects) = toolbar_layout(scale);
+    let collapsed = TOOLBAR_COLLAPSED.load(Ordering::Relaxed);
+    let (_, rects) = toolbar_layout(scale, collapsed);
     rects
         .iter()
-        .position(|(button_x, button_width)| x >= *button_x && x < button_x + button_width)
+        .enumerate()
+        .position(|(index, (button_x, button_width))| {
+            let is_collapse = TOOLBAR_BUTTON_ORDER[index] == ToolbarButton::Collapse;
+            if collapsed && !is_collapse {
+                return false;
+            }
+            x >= *button_x && x < button_x + button_width
+        })
 }
 
 fn toolbar_button_at(x: i32, y: i32, scale: f32) -> Option<ToolbarButton> {
     toolbar_button_index_at(x, y, scale).map(|index| TOOLBAR_BUTTON_ORDER[index])
+}
+
+/// Ubah lebar pill saat lipat atau buka. Sudut kiri atas tetap,
+/// jadi tombol tidak melompat di bawah kursor.
+fn resize_toolbar(hwnd: HWND, scale: f32) {
+    // SAFETY: hwnd milik proses ini; region baru dipakai SetWindowRgn
+    // yang mengambil alih kepemilikannya.
+    unsafe {
+        let collapsed = TOOLBAR_COLLAPSED.load(Ordering::Relaxed);
+        let (width, _) = toolbar_layout(scale, collapsed);
+        let height = scaled(TOOLBAR_HEIGHT, scale);
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            width,
+            height,
+            SWP_NOMOVE | SWP_NOACTIVATE,
+        );
+        let region = CreateRoundRectRgn(0, 0, width + 1, height + 1, height, height);
+        let _ = SetWindowRgn(hwnd, Some(region), true);
+        let _ = InvalidateRect(Some(hwnd), None, true);
+    }
 }
 
 // SAFETY: window proc toolbar rekam; state bersama lewat
@@ -3174,6 +3432,13 @@ unsafe extern "system" fn toolbar_proc(
                             let value = !state.system_audio.load(Ordering::Relaxed);
                             state.system_audio.store(value, Ordering::Relaxed);
                         }
+                        ToolbarButton::Collapse => {
+                            let collapsed = !TOOLBAR_COLLAPSED.load(Ordering::Relaxed);
+                            TOOLBAR_COLLAPSED.store(collapsed, Ordering::Relaxed);
+                            TOOLBAR_HOVER.store(-1, Ordering::Relaxed);
+                            TOOLBAR_PRESSED.store(-1, Ordering::Relaxed);
+                            resize_toolbar(hwnd, scale);
+                        }
                     }
                     let _ = InvalidateRect(Some(hwnd), None, true);
                 }
@@ -3197,7 +3462,7 @@ unsafe extern "system" fn toolbar_proc(
                 if let Ok(mut cache) = TOOLBAR_LAYOUT.lock() {
                     *cache = None;
                 }
-                let (width, _) = toolbar_layout(scale);
+                let (width, _) = toolbar_layout(scale, TOOLBAR_COLLAPSED.load(Ordering::Relaxed));
                 let height = scaled(TOOLBAR_HEIGHT, scale);
                 let suggested = lparam.0 as *const RECT;
                 let (x, y) = if suggested.is_null() {
@@ -3369,9 +3634,14 @@ fn paint_toolbar(hwnd: HWND) {
         SelectObject(hdc, font.into());
         let hover = TOOLBAR_HOVER.load(Ordering::Relaxed);
         let pressed = TOOLBAR_PRESSED.load(Ordering::Relaxed);
-        let (_, button_rects) = toolbar_layout(scale);
+        let collapsed = TOOLBAR_COLLAPSED.load(Ordering::Relaxed);
+        let (_, button_rects) = toolbar_layout(scale, collapsed);
         for (index, button) in TOOLBAR_BUTTON_ORDER.iter().enumerate() {
             let button = *button;
+            // Terlipat: hanya tombol buka yang digambar.
+            if collapsed && button != ToolbarButton::Collapse {
+                continue;
+            }
             let (button_x, button_width) = button_rects[index];
             let rect = RECT {
                 left: button_x,
@@ -3486,6 +3756,18 @@ fn paint_toolbar(hwnd: HWND) {
                     let _ = MoveToEx(hdc, icon_cx, icon_cy + s(3), None);
                     let _ = LineTo(hdc, icon_cx, icon_cy + s(8));
                 }
+                ToolbarButton::Collapse => {
+                    // Terlipat: chevron kanan (buka). Terbuka:
+                    // chevron kiri (lipat).
+                    let direction = if collapsed { 1 } else { -1 };
+                    for offset in [0, s(4)] {
+                        let tip = icon_cx + direction * (s(2) - offset);
+                        let back = tip - direction * s(6);
+                        let _ = MoveToEx(hdc, back, icon_cy - s(6), None);
+                        let _ = LineTo(hdc, tip, icon_cy);
+                        let _ = LineTo(hdc, back, icon_cy + s(6));
+                    }
+                }
                 ToolbarButton::SystemAudio => {
                     let points = [
                         POINT {
@@ -3523,16 +3805,21 @@ fn paint_toolbar(hwnd: HWND) {
             // RC10: label tombol font kecil agar tidak terpotong
             // tepi bawah pill / tertimpa level bar (screenshot CI).
             SelectObject(hdc, small_font.into());
-            let wide: Vec<u16> = label.encode_utf16().collect();
-            let mut extent = SIZE::default();
-            let _ = GetTextExtentPoint32W(hdc, &wide, &mut extent);
-            // Label Mic/Suara digeser kanan agar titik status di
-            // kiri tidak menimpa huruf pertama (screenshot CI RC11).
-            let text_x = rect.left
-                + (rect.right - rect.left - extent.cx) / 2
-                + if active.is_some() { s(6) } else { 0 };
-            let text_y = rect.bottom - s(17);
-            let _ = TextOutW(hdc, text_x, text_y, &wide);
+            if !label.is_empty() {
+                let wide: Vec<u16> = label.encode_utf16().collect();
+                let mut extent = SIZE::default();
+                let _ = GetTextExtentPoint32W(hdc, &wide, &mut extent);
+                // Label dipusatkan di dalam kotak yang sudah
+                // menyisakan ruang titik status di kiri. Tidak ada
+                // pergeseran tambahan, jadi teks tidak pernah
+                // melewati tepi tombol dan tertimpa tetangganya
+                // (penyebab label Mic/Suara terlihat terpotong).
+                let inner_left = rect.left + if active.is_some() { s(14) } else { s(4) };
+                let inner_right = rect.right - s(4);
+                let text_x = inner_left + ((inner_right - inner_left - extent.cx) / 2).max(0);
+                let text_y = rect.bottom - s(17);
+                let _ = TextOutW(hdc, text_x, text_y, &wide);
+            }
             // Titik status hijau (aktif) / merah (mati) Mic/Suara.
             if let Some(on) = active {
                 let dot_color = if on {

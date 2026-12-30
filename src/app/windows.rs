@@ -5201,9 +5201,16 @@ pub fn toast_blocking(title: &str, message: &str) {
         data.szInfoTitle[..title_wide.len()].copy_from_slice(&title_wide);
         let message_wide: Vec<u16> = message.encode_utf16().take(255).collect();
         data.szInfo[..message_wide.len()].copy_from_slice(&message_wide);
-        let _ = Shell_NotifyIconW(NIM_ADD, &data);
-        let _ = Shell_NotifyIconW(NIM_MODIFY, &data);
-        std::thread::sleep(std::time::Duration::from_millis(900));
+        // RC13: satu panggilan saja. NIM_ADD sudah menampilkan
+        // balloon; NIM_MODIFY sesudahnya menampilkan balloon KEDUA
+        // (pengguna melihat dua notifikasi "Rekaman tersimpan"
+        // berdampingan pada screenshot fisik). MODIFY hanya dipakai
+        // bila ikon belum terdaftar.
+        if Shell_NotifyIconW(NIM_ADD, &data).as_bool() {
+            std::thread::sleep(std::time::Duration::from_millis(900));
+        } else if Shell_NotifyIconW(NIM_MODIFY, &data).as_bool() {
+            std::thread::sleep(std::time::Duration::from_millis(900));
+        }
         let _ = Shell_NotifyIconW(NIM_DELETE, &data);
         let _ = DestroyWindow(hwnd);
     }

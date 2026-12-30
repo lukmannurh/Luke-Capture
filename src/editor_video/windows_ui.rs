@@ -159,6 +159,11 @@ impl VideoEditorApp {
                 return;
             };
             let mut thumb_index = 0usize;
+            // RC14: posisi frame terakhir yang di-decode. Dipakai
+            // untuk memilih antara decode berurutan (murah) dan seek
+            // (mahal). rc13 selalu seek per frame -> pratinjau
+            // tersendat dan patah-patah.
+            let mut decoder_pos: Option<Duration> = None;
             loop {
                 // Permintaan frame terbaru menang; yang lama dibuang.
                 let mut latest: Option<(u64, Duration)> = None;
@@ -171,7 +176,45 @@ impl VideoEditorApp {
                     latest = Some(request);
                 }
                 if let Some((id, time)) = latest {
-                    let frame = reader.frame_at(time);
+                    let contiguous = decoder_pos.is_some_and(|pos| {
+                        time >= pos.saturating_sub(Duration::from_millis(20))
+                            && time <= pos + Duration::from_millis(700)
+                    });
+                    let mut decoded: Option<Result<ImageBuffer, String>> = None;
+                    if contiguous {
+                        for _ in 0..8 {
+                            match reader.next_sample() {
+                                Ok(Some((timestamp, frame))) => {
+                                    let at =
+                                        Duration::from_nanos(timestamp.max(0) as u64 * 100);
+                                    decoder_pos = Some(at);
+                                    if at + Duration::from_millis(15) >= time {
+                                        decoded = Some(Ok(frame));
+                                        break;
+                                    }
+                                }
+                                Ok(None) => {
+                                    decoder_pos = None;
+                                    break;
+                                }
+                                Err(error) => {
+                                    decoded = Some(Err(error));
+                                    decoder_pos = None;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let frame = match decoded {
+                        Some(result) => result,
+                        None => {
+                            let result = reader.frame_at(time);
+                            if result.is_ok() {
+                                decoder_pos = Some(time);
+                            }
+                            result
+                        }
+                    };
                     if preview_tx.send(PreviewMsg::Frame(id, frame)).is_err() {
                         break;
                     }
@@ -187,6 +230,7 @@ impl VideoEditorApp {
                     continue;
                 }
                 if thumb_index < THUMB_COUNT {
+                    decoder_pos = None;
                     let time = duration.mul_f64((thumb_index as f64 + 0.5) / THUMB_COUNT as f64);
                     if let Ok(frame) = reader.frame_at(time) {
                         let thumb = frame.downscale_max_width(160);
@@ -1382,17 +1426,65 @@ impl VideoEditorApp {
             0.0,
             dim,
         );
+        // RC14: bagian terhapus digambar sebagai LUBANG, bukan blok
+        // merah yang menutupi gambar. Latar gelap + arsir miring +
+        // label membuat arti "sudah dibuang dari hasil" terbaca
+        // tanpa menekan tombol apa pun.
         for range in &self.edit.removed_ranges {
-            let left = self.time_to_x(rect, range.start);
-            let right = self.time_to_x(rect, range.end);
-            painter.rect_filled(
-                egui::Rect::from_min_max(
-                    egui::pos2(left, rect.top()),
-                    egui::pos2(right, rect.bottom()),
-                ),
-                0.0,
-                egui::Color32::from_rgba_unmultiplied(0xDC, 0x26, 0x26, 120),
+            let left = self
+                .time_to_x(rect, range.start)
+                .clamp(rect.left(), rect.right());
+            let right = self
+                .time_to_x(rect, range.end)
+                .clamp(rect.left(), rect.right());
+            if right - left < 1.0 {
+                continue;
+            }
+            let hole = egui::Rect::from_min_max(
+                egui::pos2(left, rect.top() + 18.0),
+                egui::pos2(right, rect.bottom() - 26.0),
             );
+            painter.rect_filled(hole, 4.0, egui::Color32::from_rgb(0x0A, 0x0F, 0x16));
+            let hatch = painter.with_clip_rect(hole);
+            let mut x = hole.left() - hole.height();
+            while x < hole.right() {
+                hatch.line_segment(
+                    [
+                        egui::pos2(x, hole.bottom()),
+                        egui::pos2(x + hole.height(), hole.top()),
+                    ],
+                    egui::Stroke::new(
+                        1.0,
+                        egui::Color32::from_rgba_unmultiplied(0xEF, 0x44, 0x44, 90),
+                    ),
+                );
+                x += 9.0;
+            }
+            painter.rect_stroke(
+                hole,
+                4.0,
+                egui::Stroke::new(
+                    1.5,
+                    egui::Color32::from_rgba_unmultiplied(0xEF, 0x44, 0x44, 205),
+                ),
+                egui::StrokeKind::Inside,
+            );
+            let label = if hole.width() > 74.0 {
+                self.t("dibuang", "removed").to_string()
+            } else if hole.width() > 26.0 {
+                "\u{2716}".to_string()
+            } else {
+                String::new()
+            };
+            if !label.is_empty() {
+                painter.text(
+                    hole.center(),
+                    egui::Align2::CENTER_CENTER,
+                    label,
+                    egui::FontId::proportional(11.0),
+                    egui::Color32::from_rgb(0xF8, 0x71, 0x71),
+                );
+            }
         }
         // RC11: segmen terpilih (di antara titik split yang
         // memuat playhead) di-highlight jelas di strip agar
@@ -1484,27 +1576,26 @@ impl VideoEditorApp {
                 );
             }
         }
-        // Titik split: garis vertikal tegas amber + inti putih
-        // + penanda di atas, terlihat di atas thumbnail.
+        // RC14: titik split digambar sebagai CELAH, bukan satu garis
+        // di atas gambar. Celah gelap 6 px + dua tepi amber membuat
+        // dua segmen terlihat terpisah (keluhan pengguna rc13: "tidak
+        // ada jarak atau efek terpisah").
         for point in &self.split_points {
             let x = self.time_to_x(rect, *point);
             if x < rect.left() || x > rect.right() {
                 continue;
             }
-            painter.line_segment(
-                [
-                    egui::pos2(x, rect.top() + 2.0),
-                    egui::pos2(x, rect.bottom() - 2.0),
-                ],
-                egui::Stroke::new(3.5, egui::Color32::from_rgb(0xF5, 0x9E, 0x0B)),
+            let gap = egui::Rect::from_min_max(
+                egui::pos2(x - 3.0, rect.top() + 18.0),
+                egui::pos2(x + 3.0, rect.bottom() - 26.0),
             );
-            painter.line_segment(
-                [
-                    egui::pos2(x, rect.top() + 2.0),
-                    egui::pos2(x, rect.bottom() - 2.0),
-                ],
-                egui::Stroke::new(1.2, egui::Color32::WHITE),
-            );
+            painter.rect_filled(gap, 0.0, egui::Color32::from_rgb(0x0A, 0x0F, 0x16));
+            for edge in [x - 3.0, x + 3.0] {
+                painter.line_segment(
+                    [egui::pos2(edge, gap.top()), egui::pos2(edge, gap.bottom())],
+                    egui::Stroke::new(1.5, egui::Color32::from_rgb(0xF5, 0x9E, 0x0B)),
+                );
+            }
             painter.circle_filled(
                 egui::pos2(x, rect.top() + 8.0),
                 5.0,
