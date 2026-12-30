@@ -3468,7 +3468,8 @@ impl ImageEditorApp {
                 self.property_snapshot_taken = true;
             }
             self.document.recolor_selected_live(self.settings.color);
-            self.mark_dirty(ctx);
+            // RC12 B05-N2: warna objek tidak mengubah gambar dasar.
+            self.mark_objects_dirty(ctx);
         }
         self.set_status(
             format!(
@@ -4694,7 +4695,8 @@ impl ImageEditorApp {
                 let background = self.settings.text_background_color();
                 self.document
                     .update_selected_text_live("", background, self.settings.font_size);
-                self.mark_dirty(ctx);
+                // RC12 B05-N2: objek baru tidak mengubah gambar dasar.
+                self.mark_objects_dirty(ctx);
                 self.begin_inline_text(true);
                 self.drag = Some(DragState {
                     start: point,
@@ -4717,7 +4719,8 @@ impl ImageEditorApp {
             }
             EditorTool::Number => {
                 self.settings.place_number(&mut self.document, point);
-                self.mark_dirty(ctx);
+                // RC12 B05-N2: objek baru tidak mengubah gambar dasar.
+                self.mark_objects_dirty(ctx);
             }
             _ => {
                 self.drag = Some(DragState {
@@ -4849,7 +4852,9 @@ impl ImageEditorApp {
         }
         if drag.moving_object {
             if drag.history_taken {
-                self.mark_dirty(ctx);
+                // RC12 B05-N2: menggeser objek tidak me-render ulang
+                // tekstur dasar; ini jalur per frame saat drag.
+                self.mark_objects_dirty(ctx);
             }
             // Klik teks lama tanpa geser = edit ulang inline;
             // geser berarti tadi memindah, bukan mengedit.
@@ -4873,7 +4878,8 @@ impl ImageEditorApp {
             )
             .is_some()
         {
-            self.mark_dirty(ctx);
+            // RC12 B05-N2: membuat bentuk hanya menambah overlay objek.
+            self.mark_objects_dirty(ctx);
         }
     }
 
