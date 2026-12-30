@@ -222,10 +222,17 @@ fn run(args: &[String]) -> Result<(), String> {
                     "--update-helper membutuhkan path aplikasi",
                     "--update-helper requires an application path",
                 ))?;
+            let expected_sha256 =
+                args.get(3)
+                    .map(String::as_str)
+                    .ok_or(luke_capture::config::tr(
+                        "--update-helper membutuhkan hash SHA-256 setup",
+                        "--update-helper requires the setup SHA-256",
+                    ))?;
             return luke_capture::updater::run_update_helper_with_hash(
                 &setup,
                 &app_exe,
-                args.get(3).map(String::as_str),
+                expected_sha256,
             );
         }
         Some("--portable-swap") => {

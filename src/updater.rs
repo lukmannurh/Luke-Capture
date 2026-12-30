@@ -495,10 +495,54 @@ pub fn expected_hash(sums: &[(String, String)], file_name: &str) -> Option<Strin
         .map(|(_, hash)| hash.clone())
 }
 
-/// Verifikasi wajib: hash berkas harus sama persis dengan SHA256SUMS.
+/// Batas keras ukuran setup pembaruan. Streaming berhenti di batas ini.
+pub const MAX_UPDATE_SETUP_BYTES: u64 = 128 * 1024 * 1024;
+
+/// Hash a file without loading it whole. Reads 64 KiB at a time.
+pub fn sha256_file_hex(path: &Path) -> Result<String, UpdateError> {
+    use std::io::Read;
+    let file = std::fs::File::open(path)?;
+    let mut reader = std::io::BufReader::with_capacity(64 * 1024, file);
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    let mut total: u64 = 0;
+    loop {
+        let read = reader.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        total += read as u64;
+        if total > MAX_UPDATE_SETUP_BYTES {
+            return Err(UpdateError::Unexpected(
+                pick(
+                    "Berkas pembaruan melebihi batas 128 MB dan tidak diproses.",
+                    "The update file exceeds the 128 MB limit and was not processed.",
+                )
+                .to_string(),
+            ));
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(hasher.finish_hex())
+}
+
+/// True bila teks berbentuk SHA-256 heksadesimal 64 karakter.
+pub fn is_sha256_hex(value: &str) -> bool {
+    let trimmed = value.trim();
+    trimmed.len() == 64 && trimmed.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
 pub fn verify_sha256(path: &Path, expected: &str) -> Result<String, UpdateError> {
-    let bytes = std::fs::read(path)?;
-    let actual = sha256_hex(&bytes);
+    if !is_sha256_hex(expected) {
+        return Err(UpdateError::Unexpected(
+            pick(
+                "Hash SHA-256 pembaruan tidak valid; berkas tidak dijalankan.",
+                "The update SHA-256 is not valid; the file was not run.",
+            )
+            .to_string(),
+        ));
+    }
+    let actual = sha256_file_hex(path)?;
     if actual.eq_ignore_ascii_case(expected.trim()) {
         Ok(actual)
     } else {
@@ -776,17 +820,21 @@ pub fn validate_portable_swap_paths(staged_new: &Path, app_exe: &Path) -> Result
 }
 
 /// Mode helper installer: jalankan setup senyap, tunggu selesai, buka lagi.
-pub fn run_update_helper(setup: &Path, app_exe: &Path) -> Result<(), String> {
-    run_update_helper_with_hash(setup, app_exe, None)
-}
-
-/// RC10: helper memverifikasi ulang SHA-256 setup sebelum jalan;
-/// kegagalan dicatat ke log dan setup dihapus.
+/// RC12: hash SHA-256 wajib. Helper tanpa hash = ditolak sebelum setup
+/// dijalankan, sehingga berkas yang disisipkan ke folder unduhan tidak
+/// bisa dieksekusi.
 pub fn run_update_helper_with_hash(
     setup: &Path,
     app_exe: &Path,
-    expected_sha256: Option<&str>,
+    expected_sha256: &str,
 ) -> Result<(), String> {
+    if !is_sha256_hex(expected_sha256) {
+        return Err(pick(
+            "--update-helper membutuhkan hash SHA-256 setup yang valid (64 digit heksadesimal).",
+            "--update-helper requires a valid setup SHA-256 (64 hexadecimal digits).",
+        )
+        .to_string());
+    }
     let result = run_update_helper_inner(setup, app_exe, expected_sha256);
     if let Err(error) = &result {
         crate::logging::log(&format!("update-helper gagal: {error}"));
@@ -798,12 +846,10 @@ pub fn run_update_helper_with_hash(
 fn run_update_helper_inner(
     setup: &Path,
     app_exe: &Path,
-    expected_sha256: Option<&str>,
+    expected_sha256: &str,
 ) -> Result<(), String> {
     validate_update_helper_paths(setup, app_exe)?;
-    if let Some(expected) = expected_sha256 {
-        verify_sha256(setup, expected).map_err(|error| error.to_string())?;
-    }
+    verify_sha256(setup, expected_sha256).map_err(|error| error.to_string())?;
     // Beri proses utama waktu keluar agar AppMutex/CloseApplications
     // tidak bentrok dengan aplikasi yang masih menutup.
     std::thread::sleep(std::time::Duration::from_millis(800));
@@ -1416,22 +1462,85 @@ const SHA256_K: [u32; 64] = [
     0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
 ];
 
-pub fn sha256_hex(data: &[u8]) -> String {
-    let mut state: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-        0x5be0cd19,
-    ];
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut padded = data.to_vec();
-    padded.push(0x80);
-    while padded.len() % 64 != 56 {
-        padded.push(0);
-    }
-    padded.extend_from_slice(&bit_len.to_be_bytes());
+/// Streaming SHA-256. Data is compressed block by block, so a 128 MB
+/// setup never has to fit in memory at once.
+pub struct Sha256 {
+    state: [u32; 8],
+    buffer: [u8; 64],
+    buffered: usize,
+    total: u64,
+}
 
-    for chunk in padded.as_chunks::<64>().0 {
+impl Default for Sha256 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Sha256 {
+    pub fn new() -> Self {
+        Self {
+            state: [
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+                0x5be0cd19,
+            ],
+            buffer: [0u8; 64],
+            buffered: 0,
+            total: 0,
+        }
+    }
+
+    /// Add bytes to the digest. Memory stays flat: one 64-byte block.
+    pub fn update(&mut self, data: &[u8]) {
+        self.total = self.total.wrapping_add(data.len() as u64);
+        self.absorb(data);
+    }
+
+    fn absorb(&mut self, mut data: &[u8]) {
+        if self.buffered > 0 {
+            let take = (64 - self.buffered).min(data.len());
+            self.buffer[self.buffered..self.buffered + take].copy_from_slice(&data[..take]);
+            self.buffered += take;
+            data = &data[take..];
+            if self.buffered == 64 {
+                let block = self.buffer;
+                self.compress(&block);
+                self.buffered = 0;
+            }
+        }
+        while data.len() >= 64 {
+            let mut block = [0u8; 64];
+            block.copy_from_slice(&data[..64]);
+            self.compress(&block);
+            data = &data[64..];
+        }
+        if !data.is_empty() {
+            self.buffer[..data.len()].copy_from_slice(data);
+            self.buffered = data.len();
+        }
+    }
+
+    /// Finish the digest and return lowercase hex.
+    pub fn finish_hex(mut self) -> String {
+        let bit_len = self.total.wrapping_mul(8);
+        let pad_len = if self.buffered < 56 {
+            64 - self.buffered
+        } else {
+            128 - self.buffered
+        };
+        let mut tail = [0u8; 128];
+        tail[0] = 0x80;
+        tail[pad_len - 8..pad_len].copy_from_slice(&bit_len.to_be_bytes());
+        self.absorb(&tail[..pad_len]);
+        self.state
+            .iter()
+            .map(|word| format!("{word:08x}"))
+            .collect()
+    }
+
+    fn compress(&mut self, block: &[u8; 64]) {
         let mut w = [0u32; 64];
-        for (index, word) in chunk.as_chunks::<4>().0.iter().enumerate() {
+        for (index, word) in block.as_chunks::<4>().0.iter().enumerate() {
             w[index] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
         }
         for index in 16..64 {
@@ -1447,7 +1556,14 @@ pub fn sha256_hex(data: &[u8]) -> String {
                 .wrapping_add(s1);
         }
         let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h) = (
-            state[0], state[1], state[2], state[3], state[4], state[5], state[6], state[7],
+            self.state[0],
+            self.state[1],
+            self.state[2],
+            self.state[3],
+            self.state[4],
+            self.state[5],
+            self.state[6],
+            self.state[7],
         );
         for index in 0..64 {
             let sum1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
@@ -1469,11 +1585,16 @@ pub fn sha256_hex(data: &[u8]) -> String {
             b = a;
             a = temp1.wrapping_add(temp2);
         }
-        for (slot, value) in state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
+        for (slot, value) in self.state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
             *slot = slot.wrapping_add(value);
         }
     }
-    state.iter().map(|word| format!("{word:08x}")).collect()
+}
+
+pub fn sha256_hex(data: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(data);
+    hasher.finish_hex()
 }
 
 #[cfg(test)]
@@ -1811,5 +1932,101 @@ mod rc10_updater_tests {
             ],
         };
         assert!(release.setup_asset().unwrap().name.contains("x64"));
+    }
+}
+
+#[cfg(test)]
+mod rc12_hash_tests {
+    use super::*;
+
+    #[test]
+    fn sha256_vektor_baku() {
+        // Vektor NIST untuk "abc" dan string kosong.
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+    }
+
+    #[test]
+    fn sha256_bertahap_sama_dengan_sekaligus() {
+        let data: Vec<u8> = (0..1000u32).map(|value| (value % 251) as u8).collect();
+        let sekali = sha256_hex(&data);
+        for ukuran in [1usize, 7, 63, 64, 65, 127, 999] {
+            let mut hasher = Sha256::new();
+            for chunk in data.chunks(ukuran) {
+                hasher.update(chunk);
+            }
+            assert_eq!(hasher.finish_hex(), sekali, "potongan {ukuran} byte");
+        }
+    }
+
+    #[test]
+    fn batas_blok_tujuhpuluh_dua_menit() {
+        // Panjang 55, 56, 64 byte menguji dua cabang padding.
+        for len in [0usize, 1, 55, 56, 63, 64, 65, 119, 120] {
+            let data = vec![0x61u8; len];
+            let mut hasher = Sha256::new();
+            hasher.update(&data);
+            assert_eq!(hasher.finish_hex(), sha256_hex(&data), "panjang {len}");
+        }
+    }
+
+    #[test]
+    fn hash_wajib_64_heksadesimal() {
+        assert!(is_sha256_hex(
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        ));
+        assert!(!is_sha256_hex(""));
+        assert!(!is_sha256_hex("abc"));
+        assert!(!is_sha256_hex(
+            "zzz816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        ));
+    }
+
+    #[test]
+    fn verify_menolak_hash_tidak_valid_tanpa_membaca_banyak() {
+        let dir = std::env::temp_dir().join("lc-rc12-verify-test");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("setup.exe");
+        std::fs::write(&path, b"bukan-installer").unwrap();
+        let err = verify_sha256(&path, "bukan-hash").unwrap_err();
+        assert!(matches!(err, UpdateError::Unexpected(_)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verify_berkas_nyata_cocok() {
+        let dir = std::env::temp_dir().join("lc-rc12-verify-ok");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("setup.exe");
+        std::fs::write(&path, b"abc").unwrap();
+        let ok = verify_sha256(
+            &path,
+            "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD",
+        )
+        .unwrap();
+        assert_eq!(
+            ok,
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn helper_menolak_tanpa_hash() {
+        let dir = std::env::temp_dir().join("lc-rc12-helper-nohash");
+        let _ = std::fs::create_dir_all(&dir);
+        let setup = dir.join("setup.exe");
+        let app = dir.join("app.exe");
+        std::fs::write(&setup, b"x").unwrap();
+        std::fs::write(&app, b"x").unwrap();
+        let err = run_update_helper_with_hash(&setup, &app, "").unwrap_err();
+        assert!(err.contains("SHA-256"), "pesan: {err}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
