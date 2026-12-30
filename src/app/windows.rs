@@ -899,8 +899,11 @@ pub(crate) fn apply_design(ctx: &eframe::egui::Context, dark: bool) {
         &mut visuals.widgets.active,
         &mut visuals.widgets.open,
     ] {
-        widget.corner_radius = CornerRadius::same(7);
+        widget.corner_radius = CornerRadius::same(10);
     }
+    // RC14: gagang slider bulat. Bawaan egui memakai kotak
+    // (HandleShape::Rect), itulah sebabnya slider terlihat kaku.
+    visuals.handle_shape = eframe::egui::style::HandleShape::Circle;
     ctx.set_visuals(visuals);
     ctx.all_styles_mut(|style| {
         style.text_styles.insert(
@@ -925,6 +928,9 @@ pub(crate) fn apply_design(ctx: &eframe::egui::Context, dark: bool) {
         style.spacing.item_spacing = eframe::egui::vec2(8.0, 8.0);
         style.spacing.button_padding = eframe::egui::vec2(14.0, 8.0);
         style.spacing.interact_size = eframe::egui::vec2(40.0, 36.0);
+        // RC14: rel slider tipis. `slider_width` adalah LEBAR
+        // slider (bukan tebal rel), jadi jangan disentuh.
+        style.spacing.slider_rail_height = 5.0;
     });
 }
 
