@@ -60,6 +60,265 @@ const KNOWN_MODES: &[&str] = &[
     "--export-test-speed",
 ];
 
+/// `B12-N2`: teks `--help` dibangkitkan dari satu tabel, bukan string
+/// tangan yang tertinggal saat mode baru ditambah.
+struct ModeHelp {
+    mode: &'static str,
+    argument: Option<&'static str>,
+    description: &'static str,
+    /// Mode uji/CI: tetap dicantumkan, ditandai `[internal]`.
+    internal: bool,
+}
+
+const MODE_HELP: &[ModeHelp] = &[
+    ModeHelp {
+        mode: "--help",
+        argument: Some("-h"),
+        description: "Tampilkan bantuan ini",
+        internal: false,
+    },
+    ModeHelp {
+        mode: "--hub",
+        argument: None,
+        description: "Control Hub (default tanpa argumen)",
+        internal: false,
+    },
+    ModeHelp {
+        mode: "--settings",
+        argument: None,
+        description: "Buka Pengaturan",
+        internal: false,
+    },
+    ModeHelp {
+        mode: "--tray",
+        argument: None,
+        description: "Mulai langsung ke tray",
+        internal: false,
+    },
+    ModeHelp {
+        mode: "--toast",
+        argument: None,
+        description: "Tampilkan toast singkat",
+        internal: false,
+    },
+    ModeHelp {
+        mode: "--overlay",
+        argument: None,
+        description: "Pilih area di layar",
+        internal: false,
+    },
+    ModeHelp {
+        mode: "--fullscreen",
+        argument: None,
+        description: "Tangkap seluruh layar",
+        internal: false,
+    },
+    ModeHelp {
+        mode: "--monitor",
+        argument: Some("<n>"),
+        description: "Tangkap monitor ke-n",
+        internal: false,
+    },
+    ModeHelp {
+        mode: "--window",
+        argument: Some("<n>"),
+        description: "Tangkap jendela ke-n",
+        internal: false,
+    },
+    ModeHelp {
+        mode: "--editor",
+        argument: Some("[file]"),
+        description: "Editor gambar",
+        internal: false,
+    },
+    ModeHelp {
+        mode: "--pin",
+        argument: Some("<file>"),
+        description: "Sematkan gambar di layar",
+        internal: false,
+    },
+    ModeHelp {
+        mode: "--record",
+        argument: None,
+        description: "Rekam seluruh layar",
+        internal: false,
+    },
+    ModeHelp {
+        mode: "--record-area",
+        argument: None,
+        description: "Rekam area pilihan",
+        internal: false,
+    },
+    ModeHelp {
+        mode: "--video-editor",
+        argument: Some("[file]"),
+        description: "Editor video",
+        internal: false,
+    },
+    ModeHelp {
+        mode: "--review",
+        argument: Some("<file.mp4>"),
+        description: "Review rekaman",
+        internal: false,
+    },
+    ModeHelp {
+        mode: "--list-monitors",
+        argument: None,
+        description: "Cetak daftar monitor",
+        internal: false,
+    },
+    ModeHelp {
+        mode: "--list-windows",
+        argument: None,
+        description: "Cetak daftar jendela",
+        internal: false,
+    },
+    ModeHelp {
+        mode: "--version",
+        argument: None,
+        description: "Cetak versi",
+        internal: false,
+    },
+    ModeHelp {
+        mode: "--self-check",
+        argument: None,
+        description: "Periksa lingkungan lokal",
+        internal: false,
+    },
+    ModeHelp {
+        mode: "--check-update",
+        argument: None,
+        description: "Periksa pembaruan",
+        internal: false,
+    },
+    ModeHelp {
+        mode: "--update-helper",
+        argument: Some("<setup> <app> <sha256>"),
+        description: "Helper pembaruan",
+        internal: true,
+    },
+    ModeHelp {
+        mode: "--portable-swap",
+        argument: None,
+        description: "Tukar binari portable",
+        internal: true,
+    },
+    ModeHelp {
+        mode: "--encode-test",
+        argument: None,
+        description: "Uji encoder video+audio",
+        internal: true,
+    },
+    ModeHelp {
+        mode: "--encode-test-video-only",
+        argument: None,
+        description: "Uji encoder video saja",
+        internal: true,
+    },
+    ModeHelp {
+        mode: "--encode-test-video-audio",
+        argument: None,
+        description: "Uji encoder video+audio",
+        internal: true,
+    },
+    ModeHelp {
+        mode: "--encode-test-1366",
+        argument: None,
+        description: "Uji encoder 1366x768",
+        internal: true,
+    },
+    ModeHelp {
+        mode: "--thumbnail-test",
+        argument: None,
+        description: "Uji pembuatan thumbnail",
+        internal: true,
+    },
+    ModeHelp {
+        mode: "--trim-test",
+        argument: None,
+        description: "Uji pemotongan klip",
+        internal: true,
+    },
+    ModeHelp {
+        mode: "--export-test",
+        argument: None,
+        description: "Uji ekspor video",
+        internal: true,
+    },
+    ModeHelp {
+        mode: "--export-test-1366",
+        argument: None,
+        description: "Uji ekspor 1366x768",
+        internal: true,
+    },
+    ModeHelp {
+        mode: "--export-test-speed",
+        argument: None,
+        description: "Uji ekspor dengan perubahan kecepatan",
+        internal: true,
+    },
+];
+
+/// `B12-N2`: teks `--help` dibangkitkan dari satu tabel, bukan string
+/// tangan yang tertinggal saat mode baru ditambah.
+struct ModeHelp {
+    mode: &'static str,
+    argument: Option<&'static str>,
+    description: &'static str,
+    /// Mode uji/CI: tetap dicantumkan, ditandai `[internal]`.
+    internal: bool,
+}
+
+const MODE_HELP: &[ModeHelp] = &[
+    ModeHelp { mode: "--help", argument: Some("-h"), description: "Tampilkan bantuan ini", internal: false },
+    ModeHelp { mode: "--hub", argument: None, description: "Control Hub (default tanpa argumen)", internal: false },
+    ModeHelp { mode: "--settings", argument: None, description: "Buka Pengaturan", internal: false },
+    ModeHelp { mode: "--tray", argument: None, description: "Mulai langsung ke tray", internal: false },
+    ModeHelp { mode: "--toast", argument: None, description: "Tampilkan toast singkat", internal: false },
+    ModeHelp { mode: "--overlay", argument: None, description: "Pilih area di layar", internal: false },
+    ModeHelp { mode: "--fullscreen", argument: None, description: "Tangkap seluruh layar", internal: false },
+    ModeHelp { mode: "--monitor", argument: Some("<n>"), description: "Tangkap monitor ke-n", internal: false },
+    ModeHelp { mode: "--window", argument: Some("<n>"), description: "Tangkap jendela ke-n", internal: false },
+    ModeHelp { mode: "--editor", argument: Some("[file]"), description: "Editor gambar", internal: false },
+    ModeHelp { mode: "--pin", argument: Some("<file>"), description: "Sematkan gambar di layar", internal: false },
+    ModeHelp { mode: "--record", argument: None, description: "Rekam seluruh layar", internal: false },
+    ModeHelp { mode: "--record-area", argument: None, description: "Rekam area pilihan", internal: false },
+    ModeHelp { mode: "--video-editor", argument: Some("[file]"), description: "Editor video", internal: false },
+    ModeHelp { mode: "--review", argument: Some("<file.mp4>"), description: "Review rekaman", internal: false },
+    ModeHelp { mode: "--list-monitors", argument: None, description: "Cetak daftar monitor", internal: false },
+    ModeHelp { mode: "--list-windows", argument: None, description: "Cetak daftar jendela", internal: false },
+    ModeHelp { mode: "--version", argument: None, description: "Cetak versi", internal: false },
+    ModeHelp { mode: "--self-check", argument: None, description: "Periksa lingkungan lokal", internal: false },
+    ModeHelp { mode: "--check-update", argument: None, description: "Periksa pembaruan", internal: false },
+    ModeHelp { mode: "--update-helper", argument: Some("<setup> <app> <sha256>"), description: "Helper pembaruan", internal: true },
+    ModeHelp { mode: "--portable-swap", argument: None, description: "Tukar binari portable", internal: true },
+    ModeHelp { mode: "--encode-test", argument: None, description: "Uji encoder video+audio", internal: true },
+    ModeHelp { mode: "--encode-test-video-only", argument: None, description: "Uji encoder video saja", internal: true },
+    ModeHelp { mode: "--encode-test-video-audio", argument: None, description: "Uji encoder video+audio", internal: true },
+    ModeHelp { mode: "--encode-test-1366", argument: None, description: "Uji encoder 1366x768", internal: true },
+    ModeHelp { mode: "--thumbnail-test", argument: None, description: "Uji pembuatan thumbnail", internal: true },
+    ModeHelp { mode: "--trim-test", argument: None, description: "Uji pemotongan klip", internal: true },
+    ModeHelp { mode: "--export-test", argument: None, description: "Uji ekspor video", internal: true },
+    ModeHelp { mode: "--export-test-1366", argument: None, description: "Uji ekspor 1366x768", internal: true },
+    ModeHelp { mode: "--export-test-speed", argument: None, description: "Uji ekspor dengan perubahan kecepatan", internal: true },
+];
+
+/// Teks bantuan. Setiap mode di `KNOWN_MODES` wajib muncul di sini;
+/// tes `help_menyebut_semua_mode` menjaga hal itu.
+pub fn help_text(version: &str) -> String {
+    let mut text = format!("Luke Capture {version}\n\nPenggunaan: LukeCapture.exe [mode]\n\nMode:");
+    for entry in MODE_HELP {
+        let argument = entry.argument.map(|a| format!(" {a}")).unwrap_or_default();
+        let tag = if entry.internal { " [internal]" } else { "" };
+        text.push_str(&format!(
+            "\n  {}{}{}\n      {}",
+            entry.mode, argument, tag, entry.description
+        ));
+    }
+    text.push_str("\n\nTanpa argumen: Control Hub.");
+    text
+}
+
 pub fn validate_cli(args: &[String]) -> Result<(), String> {
     let Some(mode) = args.first().map(String::as_str) else {
         return Ok(());
@@ -200,10 +459,7 @@ fn run(args: &[String]) -> Result<(), String> {
     // ke app Windows, agar helper tidak membuka tray/hub.
     match args.first().map(String::as_str) {
         Some("--help" | "-h") => {
-            println!(
-                "Luke Capture {}\n\nPenggunaan: LukeCapture.exe [mode]\nMode: --hub --settings --tray --overlay --fullscreen --monitor <n> --window <n> --editor [file] --pin <file> --record --record-area --video-editor [file] --review <file.mp4> --list-monitors --list-windows --version --self-check --check-update",
-                env!("CARGO_PKG_VERSION")
-            );
+            print!("{}", help_text(env!("CARGO_PKG_VERSION")));
             return Ok(());
         }
         Some("--check-update") => return check_update(args.get(1).map(String::as_str)),
@@ -402,5 +658,30 @@ mod tests {
             "{pin_error}"
         );
         assert!(validate_cli(&args(&["--pin", "gambar.png"])).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod rc12_help_tests {
+    use super::*;
+
+    #[test]
+    fn help_menyebut_semua_mode() {
+        let text = help_text("2.0.0-rc.12");
+        for mode in KNOWN_MODES {
+            assert!(text.contains(mode), "mode {mode} tidak ada di --help");
+        }
+        assert!(text.contains("2.0.0-rc.12"));
+    }
+
+    #[test]
+    fn tabel_help_tidak_memuat_mode_asing() {
+        for entry in MODE_HELP {
+            assert!(
+                KNOWN_MODES.contains(&entry.mode),
+                "tabel help memuat mode yang tidak dikenal: {}",
+                entry.mode
+            );
+        }
     }
 }
