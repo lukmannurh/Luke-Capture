@@ -5826,23 +5826,40 @@ fn overlay_segments() -> [(&'static str, Option<OverlayMode>); 4] {
     ]
 }
 
-fn overlay_segment_rects(width: i32) -> Vec<RECT> {
-    let widths = [88, 112, 144, 128];
+/// `B07-N8`: lebar segmen dulu tetap dalam piksel fisik (88/112/144/128)
+/// sementara font ikut DPI. Pada 125% dan 150% label seperti
+/// "Layar Penuh" dan "Batal (Esc)" terpotong. Semua ukuran sekarang
+/// dikalikan skala DPI yang sama dengan font.
+const OVERLAY_SEGMENT_WIDTHS: [i32; 4] = [88, 112, 144, 128];
+const OVERLAY_BAR_TOP: i32 = 16;
+const OVERLAY_BAR_HEIGHT: i32 = 40;
+
+fn overlay_segment_rects_for(width: i32, scale: f32) -> Vec<RECT> {
+    let widths: Vec<i32> = OVERLAY_SEGMENT_WIDTHS
+        .iter()
+        .map(|segment_width| scaled(*segment_width, scale))
+        .collect();
     let total: i32 = widths.iter().sum();
+    let top = scaled(OVERLAY_BAR_TOP, scale);
+    let height = scaled(OVERLAY_BAR_HEIGHT, scale);
     let mut x = (width - total) / 2;
     widths
-        .iter()
+        .into_iter()
         .map(|segment_width| {
             let rect = RECT {
                 left: x,
-                top: 16,
+                top,
                 right: x + segment_width,
-                bottom: 16 + 40,
+                bottom: top + height,
             };
             x += segment_width;
             rect
         })
         .collect()
+}
+
+fn overlay_segment_rects(width: i32) -> Vec<RECT> {
+    overlay_segment_rects_for(width, dpi_scale())
 }
 
 fn run_overlay() -> Result<(), String> {
@@ -8764,5 +8781,45 @@ mod rc12_mic_badge_tests {
             MicBadgeState::Off,
             "mic mati oleh pengguna tetap MATI"
         );
+    }
+}
+
+#[cfg(test)]
+mod rc12_overlay_dpi_tests {
+    use super::*;
+
+    #[test]
+    fn segmen_overlay_ikut_skala_dpi() {
+        for scale in [1.0f32, 1.25, 1.5, 2.0] {
+            let rects = overlay_segment_rects_for(1920, scale);
+            assert_eq!(rects.len(), 4);
+            let expected_total = scaled(88 + 112 + 144 + 128, scale);
+            let actual_total = rects.last().unwrap().right - rects[0].left;
+            assert_eq!(actual_total, expected_total, "skala {scale}");
+
+            // Bersambung tanpa celah atau tumpang tindih.
+            for pair in rects.windows(2) {
+                assert_eq!(pair[0].right, pair[1].left, "skala {scale}");
+            }
+            // Tinggi bar ikut skala.
+            for rect in &rects {
+                assert_eq!(rect.bottom - rect.top, scaled(40, scale));
+                assert_eq!(rect.top, scaled(16, scale));
+            }
+            // Tetap terpusat.
+            let left_margin = rects[0].left;
+            let right_margin = 1920 - rects.last().unwrap().right;
+            assert!((left_margin - right_margin).abs() <= 1, "skala {scale}");
+        }
+    }
+
+    #[test]
+    fn layar_sempit_tidak_membuat_segmen_terbalik() {
+        // Lebar virtual lebih kecil dari bar: segmen tetap berurutan
+        // dan tidak pernah right < left.
+        let rects = overlay_segment_rects_for(600, 1.0);
+        for rect in &rects {
+            assert!(rect.right > rect.left);
+        }
     }
 }
