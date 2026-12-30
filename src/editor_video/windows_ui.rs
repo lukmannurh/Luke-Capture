@@ -468,13 +468,11 @@ impl VideoEditorApp {
         if let Some(last) = self.last_tick {
             let delta = now.duration_since(last).mul_f64(self.edit.speed.factor());
             let mut next = self.playhead + delta;
-            let mut jumped_removed = false;
-            for range in &self.edit.removed_ranges {
-                if next >= range.start && next < range.end {
-                    next = range.end;
-                    jumped_removed = true;
-                }
-            }
+            // RC12: lompat melewati bagian terhapus memakai segmen yang
+            // dipertahankan, bukan removed_ranges mentah.
+            let snapped = self.edit.snap_to_kept(next);
+            let jumped_removed = snapped != next;
+            next = snapped;
             let reached_end = next >= self.edit.trim_end;
             if reached_end {
                 next = self.edit.trim_end;
@@ -1114,11 +1112,8 @@ impl VideoEditorApp {
             }
             // Bagian terhapus tidak diputar: mulai dari segmen
             // yang dipertahankan berikutnya.
-            for range in &self.edit.removed_ranges {
-                if self.playhead >= range.start && self.playhead < range.end {
-                    self.playhead = range.end;
-                }
-            }
+            let snapped = self.edit.snap_to_kept(self.playhead);
+            self.playhead = snapped;
             self.playing = true;
             self.last_tick = None;
             // RC11: Play memulai audio nyata dari playhead

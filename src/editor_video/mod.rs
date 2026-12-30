@@ -278,6 +278,24 @@ impl VideoEdit {
         kept
     }
 
+    /// Kalau `time` jatuh di bagian yang dibuang, kembalikan awal segmen
+    /// yang dipertahankan sesudahnya. Selain itu kembalikan `time` apa adanya,
+    /// dan `trim_end` bila sudah melewati semua segmen.
+    ///
+    /// Satu sumber kebenaran: memakai `kept_segments()` yang sama dengan
+    /// encoder, bukan `removed_ranges` mentah yang bisa tumpang tindih.
+    pub fn snap_to_kept(&self, time: Duration) -> Duration {
+        for segment in self.kept_segments() {
+            if time < segment.start {
+                return segment.start;
+            }
+            if time < segment.end {
+                return time;
+            }
+        }
+        self.trim_end
+    }
+
     /// Durasi materi sumber yang dipertahankan, sebelum perubahan kecepatan.
     pub fn kept_source_duration(&self) -> Duration {
         self.kept_segments()
@@ -1300,5 +1318,70 @@ mod rc10_peak_tests {
         assert!((peaks[0] - 0.5).abs() < 0.01);
         assert!((peaks[1] - 1.0).abs() < 0.01);
         assert!(peaks_from_pcm16_stereo(&[], 4).iter().all(|p| *p == 0.0));
+    }
+}
+
+#[cfg(test)]
+mod rc12_snap_tests {
+    use super::*;
+
+    fn edit_with_cut() -> VideoEdit {
+        let mut edit = VideoEdit::new(Duration::from_secs(10), 1920, 1080).unwrap();
+        edit.trim_start = Duration::from_secs(1);
+        edit.trim_end = Duration::from_secs(9);
+        edit.removed_ranges = vec![
+            TimeRange::new(Duration::from_secs(3), Duration::from_secs(5)).unwrap(),
+            TimeRange::new(Duration::from_secs(4), Duration::from_secs(6)).unwrap(),
+        ];
+        edit
+    }
+
+    #[test]
+    fn waktu_di_bagian_terbuang_melompat_ke_segmen_berikutnya() {
+        let edit = edit_with_cut();
+        assert_eq!(
+            edit.snap_to_kept(Duration::from_secs(4)),
+            Duration::from_secs(6)
+        );
+        assert_eq!(
+            edit.snap_to_kept(Duration::from_secs(5)),
+            Duration::from_secs(6)
+        );
+    }
+
+    #[test]
+    fn waktu_di_segmen_dipertahankan_tidak_berubah() {
+        let edit = edit_with_cut();
+        for t in [1u64, 2, 6, 7, 8] {
+            assert_eq!(
+                edit.snap_to_kept(Duration::from_secs(t)),
+                Duration::from_secs(t)
+            );
+        }
+    }
+
+    #[test]
+    fn waktu_di_luar_trim_dipetakan_ke_batas() {
+        let edit = edit_with_cut();
+        assert_eq!(edit.snap_to_kept(Duration::ZERO), Duration::from_secs(1));
+        assert_eq!(
+            edit.snap_to_kept(Duration::from_secs(30)),
+            Duration::from_secs(9)
+        );
+    }
+
+    #[test]
+    fn rentetan_snap_selalu_berakhir_di_segmen_dipertahankan() {
+        let edit = edit_with_cut();
+        let kept = edit.kept_segments();
+        let mut t = Duration::ZERO;
+        for _ in 0..20 {
+            t = edit.snap_to_kept(t);
+            assert!(
+                kept.iter().any(|segment| segment.contains(t)),
+                "snap menghasilkan waktu terbuang: {t:?}"
+            );
+            t += Duration::from_millis(500);
+        }
     }
 }
