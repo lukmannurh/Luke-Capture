@@ -5201,7 +5201,7 @@ mod rc12_nudge_tests {
 
 #[cfg(test)]
 mod rc12_constrain_tests {
-    use super::{EditorTool, Point, Settings};
+    use super::{EditorTool, Point, ToolSettings};
 
     fn near(a: f32, b: f32) -> bool {
         (a - b).abs() < 0.01
@@ -5210,7 +5210,8 @@ mod rc12_constrain_tests {
     #[test]
     fn garis_horizontal_dikunci_tetap_datar() {
         let start = Point::new(10.0, 10.0);
-        let end = Settings::constrain_drag(EditorTool::Line, start, Point::new(110.0, 14.0), true);
+        let end =
+            ToolSettings::constrain_drag(EditorTool::Line, start, Point::new(110.0, 14.0), true);
         assert!(near(end.y, start.y), "y harus sama, dapat {}", end.y);
         assert!(end.x > 100.0);
     }
@@ -5219,7 +5220,7 @@ mod rc12_constrain_tests {
     fn ctrl_memutar_ke_45_derajat_dengan_panjang_tetap() {
         let start = Point::new(0.0, 0.0);
         let raw = Point::new(100.0, 90.0);
-        let end = Settings::constrain_drag(EditorTool::Arrow, start, raw, true);
+        let end = ToolSettings::constrain_drag(EditorTool::Arrow, start, raw, true);
         let before = raw.x.hypot(raw.y);
         let after = end.x.hypot(end.y);
         assert!(near(before, after), "panjang {before} jadi {after}");
@@ -5229,8 +5230,12 @@ mod rc12_constrain_tests {
     #[test]
     fn kotak_dipaksa_sama_sisi_dengan_arah_dipertahankan() {
         let start = Point::new(50.0, 50.0);
-        let end =
-            Settings::constrain_drag(EditorTool::Rectangle, start, Point::new(30.0, 55.0), true);
+        let end = ToolSettings::constrain_drag(
+            EditorTool::Rectangle,
+            start,
+            Point::new(30.0, 55.0),
+            true,
+        );
         assert!(near(end.x, 40.0), "x {}, harus 50 - 20", end.x);
         assert!(near(end.y, 70.0), "y {}, harus 50 + 20", end.y);
     }
@@ -5245,7 +5250,7 @@ mod rc12_constrain_tests {
             EditorTool::Rectangle,
             EditorTool::Ellipse,
         ] {
-            assert_eq!(Settings::constrain_drag(tool, start, raw, false), raw);
+            assert_eq!(ToolSettings::constrain_drag(tool, start, raw, false), raw);
         }
     }
 
@@ -5254,7 +5259,7 @@ mod rc12_constrain_tests {
         let start = Point::new(5.0, 5.0);
         let raw = Point::new(37.0, 12.5);
         for tool in [EditorTool::Pen, EditorTool::Highlighter] {
-            assert_eq!(Settings::constrain_drag(tool, start, raw, true), raw);
+            assert_eq!(ToolSettings::constrain_drag(tool, start, raw, true), raw);
         }
     }
 }

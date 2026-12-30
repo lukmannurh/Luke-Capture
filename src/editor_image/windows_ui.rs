@@ -4886,12 +4886,7 @@ impl ImageEditorApp {
         // RC12 RE: Ctrl mengunci geometri draf (45 derajat untuk
         // garis dan panah, sama sisi untuk kotak dan elips). Berlaku
         // hanya saat membuat bentuk baru, bukan saat menggeser objek.
-        let point = crate::editor_image::Settings::constrain_drag(
-            self.tool,
-            drag.start,
-            point,
-            drag.ctrl_down,
-        );
+        let point = ToolSettings::constrain_drag(self.tool, drag.start, point, drag.ctrl_down);
         drag.current = point;
         if matches!(self.tool, EditorTool::Pen | EditorTool::Highlighter) {
             let last = drag.pen_points.last().copied();
