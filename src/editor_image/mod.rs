@@ -5004,8 +5004,15 @@ mod rc12_annotation_transform_tests {
     fn crop_tanpa_perubahan_tidak_membuat_undo() {
         let mut doc = EditorDocument::new(100, 100);
         doc.add_object(line_object(), Color::RED, 2.0);
+        // add_object sudah mencatat satu langkah undo. Yang diuji adalah
+        // set_crop tanpa perubahan: revisi tidak boleh naik.
+        let before = doc.revision();
         doc.set_crop(None); // sudah tanpa crop
-        assert!(!doc.can_undo(), "tidak ada langkah undo untuk no-op");
+        assert_eq!(
+            doc.revision(),
+            before,
+            "set_crop tanpa perubahan tidak boleh menandai dokumen kotor"
+        );
     }
 }
 
