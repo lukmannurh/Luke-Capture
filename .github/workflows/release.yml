@@ -102,7 +102,10 @@ jobs:
           # this tag. A hardcoded changelog goes stale and then lies.
           $prev = git describe --tags --abbrev=0 "$tag^" 2>$null
           if ($LASTEXITCODE -eq 0 -and $prev) {
-            $changes = git log --no-merges --pretty=format:'- %s' "$prev..$tag"
+            # -join: a multi-line command output becomes a string array in
+            # PowerShell and interpolates with a single space, which glued
+            # every changelog bullet onto one line (rc14 release notes).
+            $changes = (git log --no-merges --pretty=format:'- %s' "$prev..$tag") -join "`n"
             $changesTitle = "## Changes since $prev"
           } else {
             $prev = $null
