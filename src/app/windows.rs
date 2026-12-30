@@ -5212,9 +5212,11 @@ pub fn toast_blocking(title: &str, message: &str) {
         // (pengguna melihat dua notifikasi "Rekaman tersimpan"
         // berdampingan pada screenshot fisik). MODIFY hanya dipakai
         // bila ikon belum terdaftar.
-        if Shell_NotifyIconW(NIM_ADD, &data).as_bool() {
-            std::thread::sleep(std::time::Duration::from_millis(900));
-        } else if Shell_NotifyIconW(NIM_MODIFY, &data).as_bool() {
+        // `||` memendek: NIM_MODIFY hanya dijalankan bila NIM_ADD
+        // gagal, jadi tetap satu balloon.
+        if Shell_NotifyIconW(NIM_ADD, &data).as_bool()
+            || Shell_NotifyIconW(NIM_MODIFY, &data).as_bool()
+        {
             std::thread::sleep(std::time::Duration::from_millis(900));
         }
         let _ = Shell_NotifyIconW(NIM_DELETE, &data);
