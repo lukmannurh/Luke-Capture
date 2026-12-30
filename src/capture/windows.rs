@@ -1155,6 +1155,9 @@ impl VideoCaptureSession {
             session
                 .StartCapture()
                 .map_err(|error| win_error(tr("WGC gagal mulai", "WGC failed to start"), error))?;
+            // B07-N5: penghitung ini statis. Sesi baru harus mulai dari nol,
+            // supaya error sesi lama tidak mempercepat ambang reopen sesi baru.
+            WGC_CONSECUTIVE_ERRORS.store(0, Ordering::Relaxed);
             Ok(SessionInner::Wgc {
                 device,
                 context,
