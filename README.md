@@ -3,6 +3,7 @@
   <h1>Luke Capture</h1>
   <p><strong>Screenshot, screen recording, and editing in one lightweight native Windows app.</strong></p>
   <p>Built in Rust. No Electron, no WebView2, no telemetry, and it closes completely when you close it.</p>
+  <p>Interface in English and Indonesian. Documentation and release notes are English only.</p>
 
   <p>
     <a href="https://github.com/lukmannurh/Luke-Capture/releases/tag/v2.0.0-rc13"><img src="https://img.shields.io/badge/release-v2.0.0--rc13-teal?style=flat-square" alt="Release v2.0.0-rc13"></a>
@@ -129,6 +130,27 @@ Control Hub on Windows, `v2.0.0-rc13` build. Closing this window ends the proces
 - **Global hotkeys** when enabled: `Ctrl+Shift+S` area, `Ctrl+Shift+F` full screen, `Ctrl+Shift+R` start/stop recording, optional PrintScreen, with conflict detection in Settings.
 - **Indonesian and English** interface throughout (`language = "id"` / `"en"`), manual light/dark/system theme.
 - **Verified updates:** update checks against GitHub Releases can be disabled, and a download installs only when its SHA-256 matches the release `SHA256SUMS`.
+
+## Languages
+
+The app interface ships in two languages: **English** and **Indonesian**. Pick one in
+Settings, or set it in `config.toml`:
+
+```toml
+language = "en"   # English
+language = "id"   # Bahasa Indonesia
+```
+
+Every user-facing string in the Control Hub, the capture overlay, the image editor,
+the video editor, the recording toolbar, the Review window, and the toasts is stored as
+an English/Indonesian pair. The Control Hub label table is an exhaustive `match` over
+(language, key), so a label cannot exist in one language only: a missing pair does not
+compile. `scripts/check-i18n.py` runs in CI and fails the build when a user-facing
+string is not wrapped in `tr()` / `pick()` / `t()`, so new UI text stays translatable.
+
+This README, the other Markdown documents, the release notes, and the installer text
+are English only, with one exception: the installer language picker offers both
+languages, because it selects the interface language for you.
 
 ## Download
 
