@@ -1419,7 +1419,7 @@ fn record_validation_failure_dialog(partial: &Path, error: &Mp4ValidationError) 
                 }
             }
             Some(2) => {
-                let select = crate::utils::explorer_select_argument(&partial);
+                let select = crate::utils::explorer_select_argument(partial);
                 if let Err(error) = std::process::Command::new("explorer.exe")
                     .arg(select)
                     .spawn()
@@ -2630,7 +2630,7 @@ fn play_video_or_help(path: &Path) {
         ) {
             Some(0) => check_mp4_validity_dialog(path),
             Some(1) => {
-                let select = crate::utils::explorer_select_argument(&path);
+                let select = crate::utils::explorer_select_argument(path);
                 if let Err(error) = std::process::Command::new("explorer.exe")
                     .arg(select)
                     .spawn()
