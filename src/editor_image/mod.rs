@@ -402,6 +402,91 @@ pub enum Shape {
 }
 
 impl Shape {
+    /// RC12 B05-N10: petakan setiap titik/bidang dengan `f`. Dipakai saat
+    /// crop, rotasi, atau flip diubah supaya anotasi tetap menempel pada
+    /// isi gambar, bukan pada koordinat layar lama.
+    pub fn map_points<F: Fn(Point) -> Point>(&self, f: &F) -> Shape {
+        match self {
+            Shape::Line { from, to } => Shape::Line {
+                from: f(*from),
+                to: f(*to),
+            },
+            Shape::Arrow { from, to } => Shape::Arrow {
+                from: f(*from),
+                to: f(*to),
+            },
+            Shape::Rectangle { rect, filled } => Shape::Rectangle {
+                rect: RectF::from_corners(
+                    f(Point::new(rect.x, rect.y)),
+                    f(Point::new(rect.x + rect.width, rect.y + rect.height)),
+                )
+                .normalized(),
+                filled: *filled,
+            },
+            Shape::Ellipse { rect, filled } => Shape::Ellipse {
+                rect: RectF::from_corners(
+                    f(Point::new(rect.x, rect.y)),
+                    f(Point::new(rect.x + rect.width, rect.y + rect.height)),
+                )
+                .normalized(),
+                filled: *filled,
+            },
+            Shape::Pen { points } => Shape::Pen {
+                points: points.iter().map(|point| f(*point)).collect(),
+            },
+            Shape::Highlighter { points } => Shape::Highlighter {
+                points: points.iter().map(|point| f(*point)).collect(),
+            },
+            Shape::Text {
+                position,
+                text,
+                font_size,
+                background,
+                style,
+            } => Shape::Text {
+                position: f(*position),
+                text: text.clone(),
+                font_size: *font_size,
+                background: *background,
+                style: style.clone(),
+            },
+            Shape::Stamp {
+                center,
+                radius,
+                kind,
+            } => Shape::Stamp {
+                center: f(*center),
+                radius: *radius,
+                kind: *kind,
+            },
+            Shape::NumberedStep {
+                center,
+                radius,
+                number,
+            } => Shape::NumberedStep {
+                center: f(*center),
+                radius: *radius,
+                number: *number,
+            },
+            Shape::Blur { rect, radius } => Shape::Blur {
+                rect: RectF::from_corners(
+                    f(Point::new(rect.x, rect.y)),
+                    f(Point::new(rect.x + rect.width, rect.y + rect.height)),
+                )
+                .normalized(),
+                radius: *radius,
+            },
+            Shape::Pixelate { rect, block_size } => Shape::Pixelate {
+                rect: RectF::from_corners(
+                    f(Point::new(rect.x, rect.y)),
+                    f(Point::new(rect.x + rect.width, rect.y + rect.height)),
+                )
+                .normalized(),
+                block_size: *block_size,
+            },
+        }
+    }
+
     pub fn bounds(&self) -> RectF {
         match self {
             Shape::Line { from, to } | Shape::Arrow { from, to } => RectF::from_corners(*from, *to),
@@ -804,8 +889,11 @@ impl EditorDocument {
         let clamped = crop
             .and_then(|c| c.intersection(full))
             .filter(|c| *c != full);
-        self.record_history();
-        self.state.crop = clamped;
+        if clamped == self.state.crop {
+            return;
+        }
+        // B05-N10: anotasi ikut bergeser bersama isi gambar.
+        self.remap_objects(|document| document.state.crop = clamped);
     }
 
     /// Applies a finished [`CropSession`] as one undoable step.
@@ -814,29 +902,34 @@ impl EditorDocument {
     }
 
     pub fn rotate_cw(&mut self) {
-        self.record_history();
-        self.state.rotation = self.state.rotation.rotated_cw();
+        self.remap_objects(|document| {
+            document.state.rotation = document.state.rotation.rotated_cw();
+        });
     }
 
     pub fn rotate_ccw(&mut self) {
-        self.record_history();
-        self.state.rotation = self.state.rotation.rotated_ccw();
+        self.remap_objects(|document| {
+            document.state.rotation = document.state.rotation.rotated_ccw();
+        });
     }
 
     pub fn set_flip(&mut self, horizontal: bool, vertical: bool) {
-        self.record_history();
-        self.state.flip_horizontal = horizontal;
-        self.state.flip_vertical = vertical;
+        self.remap_objects(|document| {
+            document.state.flip_horizontal = horizontal;
+            document.state.flip_vertical = vertical;
+        });
     }
 
     pub fn toggle_flip_horizontal(&mut self) {
-        self.record_history();
-        self.state.flip_horizontal = !self.state.flip_horizontal;
+        self.remap_objects(|document| {
+            document.state.flip_horizontal = !document.state.flip_horizontal;
+        });
     }
 
     pub fn toggle_flip_vertical(&mut self) {
-        self.record_history();
-        self.state.flip_vertical = !self.state.flip_vertical;
+        self.remap_objects(|document| {
+            document.state.flip_vertical = !document.state.flip_vertical;
+        });
     }
 
     /// Resize scale relative to document space, clamped to 0.05..=8.
@@ -4658,5 +4751,239 @@ mod rc10_color_tests {
         assert_eq!(parse_hex_color("fff"), Some((255, 255, 255)));
         assert_eq!(parse_hex_color("#xyz"), None);
         assert_eq!(parse_hex_color(""), None);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// RC12 B05-N10: anotasi ikut crop/rotasi/flip
+// ---------------------------------------------------------------------------
+//
+// Objek disimpan dalam ruang dokumen. Saat geometri gambar berubah, objek
+// dipetakan dulu ke ruang gambar dasar, geometri diubah, lalu dipetakan
+// kembali. Dengan begitu garis yang menandai tombol tetap menempel pada
+// tombol itu setelah pengguna memotong atau memutar tangkapan layar.
+
+#[derive(Clone, Copy)]
+struct Geometry {
+    crop: Option<Rect>,
+    rotation: Rotation,
+    flip_h: bool,
+    flip_v: bool,
+}
+
+fn crop_origin_and_dims(
+    crop: Option<Rect>,
+    base_width: u32,
+    base_height: u32,
+) -> ((f32, f32), (f32, f32)) {
+    match crop {
+        Some(rect) => (
+            (rect.x as f32, rect.y as f32),
+            (rect.width as f32, rect.height as f32),
+        ),
+        None => ((0.0, 0.0), (base_width as f32, base_height as f32)),
+    }
+}
+
+/// Ruang dokumen -> ruang gambar dasar. Urutan: rotasi, lalu flip.
+fn doc_point_to_base(
+    point: Point,
+    crop: Option<Rect>,
+    rotation: Rotation,
+    flip_h: bool,
+    flip_v: bool,
+    base_width: u32,
+    base_height: u32,
+) -> Point {
+    let ((origin_x, origin_y), (crop_w, crop_h)) =
+        crop_origin_and_dims(crop, base_width, base_height);
+    let (x, y) = match rotation {
+        Rotation::Deg0 => (point.x, point.y),
+        Rotation::Deg90 => (point.y, crop_h - point.x),
+        Rotation::Deg180 => (crop_w - point.x, crop_h - point.y),
+        Rotation::Deg270 => (crop_w - point.y, point.x),
+    };
+    let x = if flip_h { crop_w - x } else { x };
+    let y = if flip_v { crop_h - y } else { y };
+    Point::new(origin_x + x, origin_y + y)
+}
+
+/// Ruang gambar dasar -> ruang dokumen. Urutan kebalikan: buka flip, lalu
+/// rotasi.
+fn base_point_to_doc(
+    point: Point,
+    crop: Option<Rect>,
+    rotation: Rotation,
+    flip_h: bool,
+    flip_v: bool,
+    base_width: u32,
+    base_height: u32,
+) -> Point {
+    let ((origin_x, origin_y), (crop_w, crop_h)) =
+        crop_origin_and_dims(crop, base_width, base_height);
+    let x = point.x - origin_x;
+    let y = point.y - origin_y;
+    let x = if flip_h { crop_w - x } else { x };
+    let y = if flip_v { crop_h - y } else { y };
+    let (doc_x, doc_y) = match rotation {
+        Rotation::Deg0 => (x, y),
+        Rotation::Deg90 => (crop_h - y, x),
+        Rotation::Deg180 => (crop_w - x, crop_h - y),
+        Rotation::Deg270 => (y, crop_w - x),
+    };
+    Point::new(doc_x, doc_y)
+}
+
+impl EditorDocument {
+    fn geometry(&self) -> Geometry {
+        Geometry {
+            crop: self.state.crop,
+            rotation: self.state.rotation,
+            flip_h: self.state.flip_horizontal,
+            flip_v: self.state.flip_vertical,
+        }
+    }
+
+    fn objects_to_base(&self, geometry: Geometry) -> Vec<EditorObject> {
+        let (base_width, base_height) = (self.base_width, self.base_height);
+        self.state
+            .objects
+            .iter()
+            .map(|object| EditorObject {
+                id: object.id,
+                shape: object.shape.map_points(&|point| {
+                    doc_point_to_base(
+                        point,
+                        geometry.crop,
+                        geometry.rotation,
+                        geometry.flip_h,
+                        geometry.flip_v,
+                        base_width,
+                        base_height,
+                    )
+                }),
+                color: object.color,
+                thickness: object.thickness,
+                rotation_deg: object.rotation_deg,
+            })
+            .collect()
+    }
+
+    fn objects_from_base(
+        &self,
+        objects: Vec<EditorObject>,
+        geometry: Geometry,
+    ) -> Vec<EditorObject> {
+        let (base_width, base_height) = (self.base_width, self.base_height);
+        objects
+            .into_iter()
+            .map(|object| EditorObject {
+                id: object.id,
+                shape: object.shape.map_points(&|point| {
+                    base_point_to_doc(
+                        point,
+                        geometry.crop,
+                        geometry.rotation,
+                        geometry.flip_h,
+                        geometry.flip_v,
+                        base_width,
+                        base_height,
+                    )
+                }),
+                color: object.color,
+                thickness: object.thickness,
+                rotation_deg: object.rotation_deg,
+            })
+            .collect()
+    }
+
+    /// Terapkan perubahan geometri dokumen dan bawa anotasi ikut bergerak.
+    fn remap_objects(&mut self, apply: impl FnOnce(&mut EditorDocument)) {
+        let before = self.geometry();
+        let base = self.objects_to_base(before);
+        self.record_history();
+        apply(self);
+        let after = self.geometry();
+        self.state.objects = self.objects_from_base(base, after);
+    }
+}
+
+#[cfg(test)]
+mod rc12_annotation_transform_tests {
+    use super::*;
+
+    fn line_object() -> Shape {
+        Shape::Line {
+            from: Point::new(10.0, 12.0),
+            to: Point::new(30.0, 32.0),
+        }
+    }
+
+    fn endpoints(shape: &Shape) -> (Point, Point) {
+        match shape {
+            Shape::Line { from, to } => (*from, *to),
+            other => panic!("bukan garis: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn crop_menggeser_anotasi() {
+        let mut doc = EditorDocument::new(100, 100);
+        doc.add_object(line_object(), Color::RED, 2.0);
+        doc.set_crop(Some(Rect::new(5, 7, 40, 40)));
+        let (from, to) = endpoints(&doc.objects()[0].shape);
+        assert_eq!((from.x, from.y), (5.0, 5.0));
+        assert_eq!((to.x, to.y), (25.0, 25.0));
+    }
+
+    #[test]
+    fn rotasi_90_memutar_anotasi() {
+        let mut doc = EditorDocument::new(100, 50);
+        doc.add_object(line_object(), Color::RED, 2.0);
+        doc.rotate_cw();
+        let (from, to) = endpoints(&doc.objects()[0].shape);
+        // Titik (x, y) -> (tinggi_lama - y, x).
+        assert_eq!((from.x, from.y), (38.0, 10.0));
+        assert_eq!((to.x, to.y), (18.0, 30.0));
+        assert_eq!(doc.document_dimensions(), (50, 100));
+    }
+
+    #[test]
+    fn flip_horizontal_memantulkan_anotasi() {
+        let mut doc = EditorDocument::new(100, 100);
+        doc.add_object(line_object(), Color::RED, 2.0);
+        doc.toggle_flip_horizontal();
+        let (from, to) = endpoints(&doc.objects()[0].shape);
+        assert_eq!((from.x, from.y), (90.0, 12.0));
+        assert_eq!((to.x, to.y), (70.0, 32.0));
+    }
+
+    #[test]
+    fn pemetaan_bolak_balik_kembali_ke_titik_awal() {
+        let crop = Some(Rect::new(11, 23, 300, 200));
+        for rotation in [
+            Rotation::Deg0,
+            Rotation::Deg90,
+            Rotation::Deg180,
+            Rotation::Deg270,
+        ] {
+            for (flip_h, flip_v) in [(false, false), (true, false), (false, true), (true, true)] {
+                let point = Point::new(37.0, 91.0);
+                let base = doc_point_to_base(point, crop, rotation, flip_h, flip_v, 640, 480);
+                let back = base_point_to_doc(base, crop, rotation, flip_h, flip_v, 640, 480);
+                assert!(
+                    (back.x - point.x).abs() < 0.01 && (back.y - point.y).abs() < 0.01,
+                    "{rotation:?} flip=({flip_h},{flip_v}): {point:?} -> {base:?} -> {back:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn crop_tanpa_perubahan_tidak_membuat_undo() {
+        let mut doc = EditorDocument::new(100, 100);
+        doc.add_object(line_object(), Color::RED, 2.0);
+        doc.set_crop(None); // sudah tanpa crop
+        assert!(!doc.can_undo(), "tidak ada langkah undo untuk no-op");
     }
 }
