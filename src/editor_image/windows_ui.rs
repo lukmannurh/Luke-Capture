@@ -5057,31 +5057,45 @@ fn draw_shape(
                     editor_to_egui(*background),
                 );
             }
-            let draw_at = |offset: egui::Vec2, c: egui::Color32| {
-                let g = painter.layout_no_wrap(text.clone(), font.clone(), c);
-                painter.galley(pos + offset, g, c);
+            // RC12 B05-N11: satu layout per warna, bukan satu per gambar.
+            // Teks tebal, bayangan, dan garis luar dulu me-layout ulang
+            // sampai 7 kali per frame untuk objek yang sama.
+            let shadow = egui::Color32::from_rgba_unmultiplied(0, 0, 0, 160);
+            let shadow_galley = style
+                .shadow
+                .then(|| painter.layout_no_wrap(text.clone(), font.clone(), shadow));
+            let stroke_galleys: Vec<(egui::Color32, std::sync::Arc<egui::Galley>)> = style
+                .stroke
+                .map(|c| {
+                    let c = editor_to_egui(c);
+                    (c, painter.layout_no_wrap(text.clone(), font.clone(), c))
+                })
+                .into_iter()
+                .collect();
+            let draw_at = |offset: egui::Vec2,
+                           g: &std::sync::Arc<egui::Galley>,
+                           c: egui::Color32| {
+                painter.galley(pos + offset, g.clone(), c);
                 if style.bold {
-                    let g2 = painter.layout_no_wrap(text.clone(), font.clone(), c);
-                    painter.galley(pos + offset + egui::vec2(1.0, 0.0), g2, c);
+                    painter.galley(pos + offset + egui::vec2(1.0, 0.0), g.clone(), c);
                 }
             };
-            if style.shadow {
-                draw_at(
-                    egui::vec2(2.0, 2.0),
-                    egui::Color32::from_rgba_unmultiplied(0, 0, 0, 160),
-                );
+            if let Some(g) = &shadow_galley {
+                draw_at(egui::vec2(2.0, 2.0), g, shadow);
             }
-            if let Some(stroke_color) = style.stroke {
+            if !stroke_galleys.is_empty() {
                 for offset in [
                     egui::vec2(-1.5, 0.0),
                     egui::vec2(1.5, 0.0),
                     egui::vec2(0.0, -1.5),
                     egui::vec2(0.0, 1.5),
                 ] {
-                    draw_at(offset, editor_to_egui(stroke_color));
+                    for (c, g) in &stroke_galleys {
+                        draw_at(offset, g, *c);
+                    }
                 }
             }
-            draw_at(egui::Vec2::ZERO, color);
+            draw_at(egui::Vec2::ZERO, &galley, color);
             if style.underline {
                 let y = pos.y + galley.size().y + 2.0;
                 painter.line_segment(
