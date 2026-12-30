@@ -185,8 +185,7 @@ impl VideoEditorApp {
                         for _ in 0..8 {
                             match reader.next_sample() {
                                 Ok(Some((timestamp, frame))) => {
-                                    let at =
-                                        Duration::from_nanos(timestamp.max(0) as u64 * 100);
+                                    let at = Duration::from_nanos(timestamp.max(0) as u64 * 100);
                                     decoder_pos = Some(at);
                                     if at + Duration::from_millis(15) >= time {
                                         decoded = Some(Ok(frame));
