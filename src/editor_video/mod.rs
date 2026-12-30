@@ -1377,8 +1377,11 @@ mod rc12_snap_tests {
         let mut t = Duration::ZERO;
         for _ in 0..20 {
             t = edit.snap_to_kept(t);
+            // `trim_end` adalah batas akhir, bukan bagian terbuang:
+            // tidak ada segmen yang memuatnya, dan playhead memang berhenti
+            // di sana.
             assert!(
-                kept.iter().any(|segment| segment.contains(t)),
+                t == edit.trim_end || kept.iter().any(|segment| segment.contains(t)),
                 "snap menghasilkan waktu terbuang: {t:?}"
             );
             t += Duration::from_millis(500);
