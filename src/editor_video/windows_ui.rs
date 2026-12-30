@@ -1981,7 +1981,7 @@ impl eframe::App for VideoEditorApp {
             if let Some(path) = self.last_export.clone() {
                 ui.horizontal(|ui| {
                     if ui.button(self.t("Buka Folder", "Open Folder")).clicked() {
-                        let select = format!("/select,{}", path.display());
+                        let select = crate::utils::explorer_select_argument(&path);
                         let _ = std::process::Command::new("explorer.exe")
                             .arg(select)
                             .spawn();

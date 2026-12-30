@@ -36,6 +36,15 @@ pub fn save_decision(
 
 /// Format pola nama file dari epoch detik UTC + offset zona waktu detik.
 /// Dipakai `timestamp_stem` dan unit test WIB (UTC+7) yang deterministik.
+/// Argumen `explorer.exe /select,"<path>"` yang aman untuk path berspasi.
+///
+/// `B10-N7`: dulu argumen dibentuk tanpa tanda kutip, sehingga
+/// `C:\Users\Lukman Nurhakim\...` dibaca explorer sebagai dua argumen dan
+/// jendela yang terbuka bukan folder berkasnya.
+pub fn explorer_select_argument(path: &std::path::Path) -> String {
+    format!("/select,\"{}\"", path.display())
+}
+
 pub fn timestamp_stem_at(pattern: &str, epoch_seconds: u64, offset_seconds: i64) -> String {
     let (year, month, day, hour, minute, second) =
         local_parts_with_offset(epoch_seconds, offset_seconds);
@@ -211,4 +220,27 @@ pub fn local_parts_with_offset(
     offset_seconds: i64,
 ) -> (i64, u32, u32, u32, u32, u32) {
     utc_parts((seconds as i64 + offset_seconds).max(0) as u64)
+}
+
+#[cfg(test)]
+mod rc12_explorer_select_tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn path_berspasi_dikutip() {
+        let arg = explorer_select_argument(Path::new(r"C:\Users\Lukman Nurhakim\Videos\klip.mp4"));
+        assert_eq!(
+            arg,
+            "/select,\"C:\\Users\\Lukman Nurhakim\\Videos\\klip.mp4\""
+        );
+        assert!(arg.starts_with("/select,\""));
+        assert!(arg.ends_with('"'));
+    }
+
+    #[test]
+    fn path_tanpa_spasi_tetap_dikutip() {
+        let arg = explorer_select_argument(Path::new(r"C:\temp\a.mp4"));
+        assert_eq!(arg, "/select,\"C:\\temp\\a.mp4\"");
+    }
 }

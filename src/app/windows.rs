@@ -5583,7 +5583,7 @@ fn quick_action_bar(path: &Path, image: &ImageBuffer, temporary: bool) {
             }
             Some(4) if saved_path.is_some() => {
                 if let Some(saved) = &saved_path {
-                    let select = format!("/select,{}", saved.display());
+                    let select = crate::utils::explorer_select_argument(&saved);
                     if let Err(error) = Command::new("explorer.exe").arg(select).spawn() {
                         crate::logging::log(&format!("Folder hasil gagal dibuka: {error}"));
                         toast(
