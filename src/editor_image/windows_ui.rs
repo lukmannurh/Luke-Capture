@@ -5047,60 +5047,141 @@ fn draw_shape(
             let pos = view.doc_to_screen(*position);
             let family = editor_font_family(style.family);
             let font = egui::FontId::new((font_size * factor).max(6.0), family);
-            let galley = painter.layout_no_wrap(text.clone(), font.clone(), color);
-            if let Some(background) = background {
-                let pad = (style.bg_padding * factor).max(2.0);
-                painter.rect_filled(
-                    egui::Rect::from_min_size(pos - egui::vec2(pad, pad), galley.size())
-                        .expand(pad),
-                    egui::CornerRadius::same((style.bg_radius * factor).round() as u8),
-                    editor_to_egui(*background),
-                );
-            }
-            // RC12 B05-N11: satu layout per warna, bukan satu per gambar.
-            // Teks tebal, bayangan, dan garis luar dulu me-layout ulang
-            // sampai 7 kali per frame untuk objek yang sama.
-            let shadow = egui::Color32::from_rgba_unmultiplied(0, 0, 0, 160);
-            let shadow_galley = style
-                .shadow
-                .then(|| painter.layout_no_wrap(text.clone(), font.clone(), shadow));
-            let stroke_galleys: Vec<(egui::Color32, std::sync::Arc<egui::Galley>)> = style
-                .stroke
-                .map(|c| {
-                    let c = editor_to_egui(c);
-                    (c, painter.layout_no_wrap(text.clone(), font.clone(), c))
-                })
-                .into_iter()
-                .collect();
-            let draw_at =
-                |offset: egui::Vec2, g: &std::sync::Arc<egui::Galley>, c: egui::Color32| {
-                    painter.galley(pos + offset, g.clone(), c);
-                    if style.bold {
-                        painter.galley(pos + offset + egui::vec2(1.0, 0.0), g.clone(), c);
+
+            'aligned: {
+                // RC12 B05-N11: perataan baris di preview harus sama dengan
+                // ekspor. Ekspor meratakan tiap baris di dalam blok selebar
+                // baris terpanjang. Preview dulu menggambar satu galley
+                // rata-kiri, sehingga Center/Right berbeda dari hasil simpan.
+                if text.contains('\n') && style.align != TextAlign::Left {
+                    let lines: Vec<&str> = text.split('\n').collect();
+                    let layout_lines = |paint: egui::Color32| {
+                        lines
+                            .iter()
+                            .map(|line| painter.layout_no_wrap((*line).to_owned(), font.clone(), paint))
+                            .collect::<Vec<_>>()
+                    };
+                    let base = layout_lines(color);
+                    let widest = base.iter().map(|g| g.size().x).fold(0.0f32, f32::max);
+                    let line_height = base
+                        .first()
+                        .map(|g| g.size().y)
+                        .unwrap_or_else(|| font.size);
+                    let offset_for = |g: &std::sync::Arc<egui::Galley>| match style.align {
+                        TextAlign::Center => (widest - g.size().x) / 2.0,
+                        _ => widest - g.size().x,
+                    };
+                    if let Some(background) = background {
+                        let pad = (style.bg_padding * factor).max(2.0);
+                        painter.rect_filled(
+                            egui::Rect::from_min_size(
+                                pos - egui::vec2(pad, pad),
+                                egui::vec2(widest, line_height * lines.len() as f32),
+                            )
+                            .expand(pad),
+                            egui::CornerRadius::same((style.bg_radius * factor).round() as u8),
+                            editor_to_egui(*background),
+                        );
                     }
-                };
-            if let Some(g) = &shadow_galley {
-                draw_at(egui::vec2(2.0, 2.0), g, shadow);
-            }
-            if !stroke_galleys.is_empty() {
-                for offset in [
-                    egui::vec2(-1.5, 0.0),
-                    egui::vec2(1.5, 0.0),
-                    egui::vec2(0.0, -1.5),
-                    egui::vec2(0.0, 1.5),
-                ] {
-                    for (c, g) in &stroke_galleys {
-                        draw_at(offset, g, *c);
+                    let shadow = egui::Color32::from_rgba_unmultiplied(0, 0, 0, 160);
+                    let draw_layer = |paint: egui::Color32, origin: egui::Vec2| {
+                        let galleys = layout_lines(paint);
+                        for (index, g) in galleys.iter().enumerate() {
+                            let dx = offset_for(g);
+                            let dy = index as f32 * line_height;
+                            painter.galley(pos + origin + egui::vec2(dx, dy), g.clone(), paint);
+                            if style.bold {
+                                painter.galley(
+                                    pos + origin + egui::vec2(dx + 1.0, dy),
+                                    g.clone(),
+                                    paint,
+                                );
+                            }
+                            if style.underline {
+                                let y = pos.y + origin.y + dy + g.size().y + 2.0;
+                                painter.line_segment(
+                                    [
+                                        egui::pos2(pos.x + origin.x + dx, y),
+                                        egui::pos2(pos.x + origin.x + dx + g.size().x, y),
+                                    ],
+                                    egui::Stroke::new(2.0, paint),
+                                );
+                            }
+                        }
+                    };
+                    if style.shadow {
+                        draw_layer(shadow, egui::vec2(2.0, 2.0));
+                    }
+                    if let Some(stroke) = style.stroke {
+                        let stroke = editor_to_egui(stroke);
+                        for offset in [
+                            egui::vec2(-1.5, 0.0),
+                            egui::vec2(1.5, 0.0),
+                            egui::vec2(0.0, -1.5),
+                            egui::vec2(0.0, 1.5),
+                        ] {
+                            draw_layer(stroke, offset);
+                        }
+                    }
+                    draw_layer(color, egui::Vec2::ZERO);
+                    break 'aligned;
+                }
+
+                let galley = painter.layout_no_wrap(text.clone(), font.clone(), color);
+                if let Some(background) = background {
+                    let pad = (style.bg_padding * factor).max(2.0);
+                    painter.rect_filled(
+                        egui::Rect::from_min_size(pos - egui::vec2(pad, pad), galley.size())
+                            .expand(pad),
+                        egui::CornerRadius::same((style.bg_radius * factor).round() as u8),
+                        editor_to_egui(*background),
+                    );
+                }
+                // RC12 B05-N11: satu layout per warna, bukan satu per gambar.
+                // Teks tebal, bayangan, dan garis luar dulu me-layout ulang
+                // sampai 7 kali per frame untuk objek yang sama.
+                let shadow = egui::Color32::from_rgba_unmultiplied(0, 0, 0, 160);
+                let shadow_galley = style
+                    .shadow
+                    .then(|| painter.layout_no_wrap(text.clone(), font.clone(), shadow));
+                let stroke_galleys: Vec<(egui::Color32, std::sync::Arc<egui::Galley>)> = style
+                    .stroke
+                    .map(|c| {
+                        let c = editor_to_egui(c);
+                        (c, painter.layout_no_wrap(text.clone(), font.clone(), c))
+                    })
+                    .into_iter()
+                    .collect();
+                let draw_at =
+                    |offset: egui::Vec2, g: &std::sync::Arc<egui::Galley>, c: egui::Color32| {
+                        painter.galley(pos + offset, g.clone(), c);
+                        if style.bold {
+                            painter.galley(pos + offset + egui::vec2(1.0, 0.0), g.clone(), c);
+                        }
+                    };
+                if let Some(g) = &shadow_galley {
+                    draw_at(egui::vec2(2.0, 2.0), g, shadow);
+                }
+                if !stroke_galleys.is_empty() {
+                    for offset in [
+                        egui::vec2(-1.5, 0.0),
+                        egui::vec2(1.5, 0.0),
+                        egui::vec2(0.0, -1.5),
+                        egui::vec2(0.0, 1.5),
+                    ] {
+                        for (c, g) in &stroke_galleys {
+                            draw_at(offset, g, *c);
+                        }
                     }
                 }
-            }
-            draw_at(egui::Vec2::ZERO, &galley, color);
-            if style.underline {
-                let y = pos.y + galley.size().y + 2.0;
-                painter.line_segment(
-                    [egui::pos2(pos.x, y), egui::pos2(pos.x + galley.size().x, y)],
-                    egui::Stroke::new(2.0, color),
-                );
+                draw_at(egui::Vec2::ZERO, &galley, color);
+                if style.underline {
+                    let y = pos.y + galley.size().y + 2.0;
+                    painter.line_segment(
+                        [egui::pos2(pos.x, y), egui::pos2(pos.x + galley.size().x, y)],
+                        egui::Stroke::new(2.0, color),
+                    );
+                }
             }
         }
         Shape::Stamp {
