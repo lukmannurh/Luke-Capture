@@ -3180,6 +3180,40 @@ impl ToolSettings {
     }
 
     /// Shape a drag from `start` to `end` creates, if the tool drags.
+    /// RC12 RE: satu tempat yang membatasi geometri draf selama
+    /// Ctrl ditahan. Garis dan panah diputar ke kelipatan 45 derajat
+    /// dengan panjang tetap; kotak, elips, blur, dan piksel dipaksa
+    /// sama sisi dengan arah yang dipertahankan. Alat lain tidak
+    /// diubah: goresan tangan harus bebas.
+    pub fn constrain_drag(tool: EditorTool, start: Point, end: Point, lock: bool) -> Point {
+        if !lock {
+            return end;
+        }
+        let (dx, dy) = (end.x - start.x, end.y - start.y);
+        match tool {
+            EditorTool::Line | EditorTool::Arrow => {
+                let length = dx.hypot(dy);
+                if length <= f32::EPSILON {
+                    return end;
+                }
+                let step = std::f32::consts::FRAC_PI_4;
+                let angle = (dy.atan2(dx) / step).round() * step;
+                Point::new(
+                    start.x + length * angle.cos(),
+                    start.y + length * angle.sin(),
+                )
+            }
+            EditorTool::Rectangle
+            | EditorTool::Ellipse
+            | EditorTool::Blur
+            | EditorTool::Pixelate => {
+                let size = dx.abs().max(dy.abs());
+                Point::new(start.x + size.copysign(dx), start.y + size.copysign(dy))
+            }
+            _ => end,
+        }
+    }
+
     pub fn shape_for_drag(
         &self,
         tool: EditorTool,
@@ -5162,5 +5196,65 @@ mod rc12_nudge_tests {
         assert!(doc.undo());
         let (from, _) = endpoints(&doc.objects()[0].shape);
         assert_eq!(from.x, 10.0, "undo harus membatalkan sepuluh langkah");
+    }
+}
+
+#[cfg(test)]
+mod rc12_constrain_tests {
+    use super::{EditorTool, Point, Settings};
+
+    fn near(a: f32, b: f32) -> bool {
+        (a - b).abs() < 0.01
+    }
+
+    #[test]
+    fn garis_horizontal_dikunci_tetap_datar() {
+        let start = Point::new(10.0, 10.0);
+        let end = Settings::constrain_drag(EditorTool::Line, start, Point::new(110.0, 14.0), true);
+        assert!(near(end.y, start.y), "y harus sama, dapat {}", end.y);
+        assert!(end.x > 100.0);
+    }
+
+    #[test]
+    fn ctrl_memutar_ke_45_derajat_dengan_panjang_tetap() {
+        let start = Point::new(0.0, 0.0);
+        let raw = Point::new(100.0, 90.0);
+        let end = Settings::constrain_drag(EditorTool::Arrow, start, raw, true);
+        let before = raw.x.hypot(raw.y);
+        let after = end.x.hypot(end.y);
+        assert!(near(before, after), "panjang {before} jadi {after}");
+        assert!(near(end.x.abs(), end.y.abs()), "sudut bukan 45: {end:?}");
+    }
+
+    #[test]
+    fn kotak_dipaksa_sama_sisi_dengan_arah_dipertahankan() {
+        let start = Point::new(50.0, 50.0);
+        let end =
+            Settings::constrain_drag(EditorTool::Rectangle, start, Point::new(30.0, 55.0), true);
+        assert!(near(end.x, 40.0), "x {}, harus 50 - 20", end.x);
+        assert!(near(end.y, 70.0), "y {}, harus 50 + 20", end.y);
+    }
+
+    #[test]
+    fn tanpa_ctrl_koordinat_tidak_diubah() {
+        let start = Point::new(5.0, 5.0);
+        let raw = Point::new(37.0, 12.5);
+        for tool in [
+            EditorTool::Line,
+            EditorTool::Arrow,
+            EditorTool::Rectangle,
+            EditorTool::Ellipse,
+        ] {
+            assert_eq!(Settings::constrain_drag(tool, start, raw, false), raw);
+        }
+    }
+
+    #[test]
+    fn goresan_tangan_tidak_dikunci() {
+        let start = Point::new(5.0, 5.0);
+        let raw = Point::new(37.0, 12.5);
+        for tool in [EditorTool::Pen, EditorTool::Highlighter] {
+            assert_eq!(Settings::constrain_drag(tool, start, raw, true), raw);
+        }
     }
 }

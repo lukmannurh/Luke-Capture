@@ -377,6 +377,8 @@ struct DragState {
     /// tanpa geser = edit inline, geser = pindah (master 3.10).
     text_click_candidate: bool,
     start_screen: egui::Pos2,
+    /// RC12 RE: Ctrl ditahan selama seret = kunci geometri draf.
+    ctrl_down: bool,
     /// RC10: seret handle rotasi objek terpilih.
     rotating_object: bool,
     rotate_start_angle: f32,
@@ -3945,6 +3947,24 @@ fn contrast_slider(
             changed = true;
         }
     }
+    // RC12 RE: roda mouse di atas slider mengubah nilainya. Ini
+    // jalur cepat untuk ketebalan tanpa harus mencari thumb.
+    // Roda yang berhenti dihitung "selesai" supaya satu rentetan
+    // roda menjadi satu langkah undo, bukan satu per notch.
+    let wheel_id = response.id.with("wheel");
+    let was_wheeling = ui.data(|data| data.get_temp::<bool>(wheel_id).unwrap_or(false));
+    let wheel = ui.input(|input| input.smooth_scroll_delta.y);
+    let wheeling = wheel.abs() > 0.5 && response.hovered() && !response.dragged();
+    if wheeling {
+        let step = (max_v - min_v) / 32.0;
+        let next = (*value + step * wheel.signum()).clamp(min_v, max_v);
+        if (next - *value).abs() > f32::EPSILON {
+            *value = next;
+            changed = true;
+        }
+    }
+    ui.data_mut(|data| data.insert_temp(wheel_id, wheeling));
+    let wheel_stopped = was_wheeling && !wheeling;
     if response.has_focus() {
         let step = if ui.input(|input| input.key_pressed(egui::Key::ArrowRight)) {
             1.0
@@ -3979,7 +3999,7 @@ fn contrast_slider(
     if response.hovered() || response.has_focus() {
         painter.circle_stroke(thumb_center, 12.0, egui::Stroke::new(1.5, TEAL_ACCENT));
     }
-    let finished = response.drag_stopped() || response.lost_focus();
+    let finished = response.drag_stopped() || response.lost_focus() || wheel_stopped;
     (changed, finished)
 }
 
@@ -4466,7 +4486,9 @@ impl ImageEditorApp {
             self.eyedropper_preview = None;
         }
         if let Some(drag) = &mut self.drag {
-            drag.shift_down = ui.input(|input| input.modifiers.shift);
+            let modifiers = ui.input(|input| input.modifiers);
+            drag.shift_down = modifiers.shift;
+            drag.ctrl_down = modifiers.ctrl;
         }
         if (self.drag.is_some() || self.crop_drag.is_some())
             && let Some(pos) = interact
@@ -4563,6 +4585,7 @@ impl ImageEditorApp {
                 rotate_start_angle: 0.0,
                 rotate_start_deg: 0.0,
                 shift_down: false,
+                ctrl_down: false,
                 resizing: None,
             });
             return;
@@ -4628,6 +4651,7 @@ impl ImageEditorApp {
                             rotate_start_angle: 0.0,
                             rotate_start_deg: 0.0,
                             shift_down: false,
+                            ctrl_down: false,
                             resizing: Some((anchor, bounds, object.shape.clone(), index)),
                         });
                         return;
@@ -4659,6 +4683,7 @@ impl ImageEditorApp {
                             rotate_start_angle: (raw.y - center.y).atan2(raw.x - center.x),
                             rotate_start_deg: object.rotation_deg,
                             shift_down: false,
+                            ctrl_down: false,
                             resizing: None,
                         });
                         return;
@@ -4682,6 +4707,7 @@ impl ImageEditorApp {
                     rotate_start_angle: 0.0,
                     rotate_start_deg: 0.0,
                     shift_down: false,
+                    ctrl_down: false,
                     resizing: None,
                 });
             }
@@ -4706,6 +4732,7 @@ impl ImageEditorApp {
                         rotate_start_angle: 0.0,
                         rotate_start_deg: 0.0,
                         shift_down: false,
+                        ctrl_down: false,
                         resizing: None,
                     });
                     return;
@@ -4739,6 +4766,7 @@ impl ImageEditorApp {
                     rotate_start_angle: 0.0,
                     rotate_start_deg: 0.0,
                     shift_down: false,
+                    ctrl_down: false,
                     resizing: None,
                 });
             }
@@ -4762,6 +4790,7 @@ impl ImageEditorApp {
                     rotate_start_angle: 0.0,
                     rotate_start_deg: 0.0,
                     shift_down: false,
+                    ctrl_down: false,
                     resizing: None,
                 });
             }
@@ -4854,6 +4883,15 @@ impl ImageEditorApp {
                 self.document.translate_selected_live(dx, dy);
             }
         }
+        // RC12 RE: Ctrl mengunci geometri draf (45 derajat untuk
+        // garis dan panah, sama sisi untuk kotak dan elips). Berlaku
+        // hanya saat membuat bentuk baru, bukan saat menggeser objek.
+        let point = crate::editor_image::Settings::constrain_drag(
+            self.tool,
+            drag.start,
+            point,
+            drag.ctrl_down,
+        );
         drag.current = point;
         if matches!(self.tool, EditorTool::Pen | EditorTool::Highlighter) {
             let last = drag.pen_points.last().copied();
