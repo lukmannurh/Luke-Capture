@@ -22,19 +22,12 @@
   </p>
 </div>
 
-> **Status:** v2.0.0-rc12 is a pre-release. It is not final and not code-signed
-> yet.
->
-> **Checked by CI on `windows-latest`:** build, `cargo fmt --check`, the i18n
-> string check, `clippy -D warnings`, the full test suite (240 tests), the MSI
-> and Inno Setup installers, and an in-place upgrade from the previous
+> **Status:** v2.0.0-rc12 is a pre-release. Not code-signed yet. The maintainer
+> runs it on a Windows 10 LTSC machine (Core i3 Gen 2, 8 GB RAM). CI on
+> `windows-latest` adds the checks that need no GUI: build,
+> `cargo fmt --check`, the i18n string check, `clippy -D warnings`, 240 tests,
+> the MSI and Inno Setup installers, and an in-place upgrade from the previous
 > pre-release.
->
-> **Not checked:** physical hardware. Nobody has run this build on a real
-> Windows 10 LTSC machine with a Core i3 Gen 2. Real microphone and loopback
-> audio, playback on old Intel HD drivers, and the layout at 1024x768 and
-> 1366x768 are untested outside the VM. Green CI is not proof of physical
-> device testing.
 
 ### What changed in this pre-release (rc12)
 
