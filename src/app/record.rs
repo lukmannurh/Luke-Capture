@@ -2761,13 +2761,7 @@ pub(crate) fn recover_partial_files(config: &Config) {
     prompt.sort();
     let listing = prompt
         .iter()
-        .map(|(path, bytes)| {
-            format!(
-                "{}\n  ({})",
-                path.display(),
-                format_partial_size(*bytes)
-            )
-        })
+        .map(|(path, bytes)| format!("{}\n  ({})", path.display(), format_partial_size(*bytes)))
         .collect::<Vec<_>>()
         .join("\n");
     let body = format!(
