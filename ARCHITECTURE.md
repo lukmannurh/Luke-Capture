@@ -533,3 +533,37 @@ Status: IN PROGRESS — awaiting green CI and physical test on Windows 10 LTSC /
   `clippy -D warnings`, the test suite, MSI and Inno installers, and an
   in-place upgrade from the previous pre-release. Physical hardware testing is
   still outstanding.
+
+## 24. v2.0.0-rc13 implementation status
+
+- Release pipeline: the workflow resolves the tag before checkout and checks
+  out that tag, so the assets, the notes and the docs come from one commit.
+  A step fails the run when `BENCHMARK-REPORT.md` has no heading for the
+  version being published (`B09-N6`).
+- Installer: `InitializeSetup` refuses to run while the Hub mutex is held,
+  because `AppMutex` covers the tray mutex only (`B09-N7`). The uninstaller
+  deletes `{app}\Captures` only when the wizard created it, only when the
+  install did not complete, and only when the folder is empty (`B09-N8`).
+  `Run\LukeCapture` is removed only when the value points at a file that no
+  longer exists or at this product's own exe (`B09-N13`, Inno only).
+- Encoding: preview and encoder share one colour matrix (BT.709 limited
+  range), so a frame in the editor matches the exported frame (`B06-N3`).
+  Failed finalisation deletes its output in every error branch.
+- Video editor: `kept_segments()` is the single answer to "what plays after a
+  cut". Playback, the seek correction and the encoder all read it (`B06-N4`).
+- Editor: shape geometry is remapped through `Geometry` on crop, rotate and
+  flip, so annotations stay on the pixels they were drawn over (`B05-N10`).
+  The top bar sizes each button from the measured galley instead of a fixed
+  budget (`B18-N5`). Text alignment in the preview follows the rasteriser for
+  every line of a multi-line block (`B05-N11`, display half).
+- New input: `Ctrl` during a drag locks the draft shape (45 degree steps for
+  lines and arrows, square for boxes and ellipses) through one choke point,
+  `Settings::constrain_drag`. Freehand strokes are never locked. The mouse
+  wheel changes a slider value under the pointer, and one burst of wheel
+  motion is one undo step.
+- New CLI: `--delay <seconds>` is an optional prefix before a capture mode.
+  It draws no countdown window, because any window of ours would be part of
+  the capture.
+- Verification: CI on `windows-latest` runs format, i18n check, `cargo check`,
+  `clippy -D warnings`, the test suite, MSI and Inno installers, and an
+  in-place upgrade. Physical testing on Windows 10 LTSC remains outstanding.

@@ -1,4 +1,4 @@
-# Luke Capture v2.0.0-rc12 — Physical Test Checklist
+# Luke Capture v2.0.0-rc13 — Physical Test Checklist
 
 Status: AWAITING PHYSICAL TEST on Windows 10 LTSC / Core i3 Gen 2 (rc11 has not been tested on physical hardware; green CI is not physical proof).
 
