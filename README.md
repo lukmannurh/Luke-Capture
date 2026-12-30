@@ -91,7 +91,9 @@ background after you close the app.
 
 ## Screenshots
 
-![Luke Capture Control Hub](assets/screenshot-hub.jpg)
+<div align="center">
+  <img src="assets/screenshot-hub.png" alt="Luke Capture Control Hub window on Windows" width="720">
+</div>
 
 Control Hub on Windows, `v2.0.0-rc13` build. Closing this window ends the process; the app does not sit in the tray unless you enable it.
 
