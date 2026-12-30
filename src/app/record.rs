@@ -2272,7 +2272,7 @@ impl eframe::App for ReviewApp {
                         let stage_width = ui.available_width();
                         // egui 0.38: `InputState` tidak punya
                         // `screen_rect()`; namanya `viewport_rect`.
-                        let screen_height = ctx.input(|input| input.viewport_rect.height());
+                        let screen_height = ctx.input(|input| input.viewport_rect().height());
                         let stage_height =
                             (stage_width / aspect).min((screen_height * 0.52).max(200.0));
                         let (stage_rect, stage_response) = ui.allocate_exact_size(
