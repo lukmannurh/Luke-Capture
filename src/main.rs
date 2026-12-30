@@ -262,9 +262,7 @@ const MODE_HELP: &[ModeHelp] = &[
 /// Teks bantuan. Setiap mode di `KNOWN_MODES` wajib muncul di sini;
 /// tes `help_menyebut_semua_mode` menjaga hal itu.
 pub fn help_text(version: &str) -> String {
-    let mut text = format!(
-        "Luke Capture {version}\n\nPenggunaan: LukeCapture.exe [mode]\n\nMode:"
-    );
+    let mut text = format!("Luke Capture {version}\n\nPenggunaan: LukeCapture.exe [mode]\n\nMode:");
     for entry in MODE_HELP {
         let argument = entry.argument.map(|a| format!(" {a}")).unwrap_or_default();
         let tag = if entry.internal { " [internal]" } else { "" };
