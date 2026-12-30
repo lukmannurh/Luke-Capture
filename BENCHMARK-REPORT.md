@@ -109,3 +109,16 @@ Status: AWAITING PHYSICAL TEST on Windows 10 LTSC / Core i3 Gen 2. Final figures
 - ISCC 0 warnings. Interactive-wizard clean install: `{app}\Captures` present after wizard finished (7 Enter), config points at Captures, Captures survives uninstall, no uninstall entry left. In-place upgrade rc10 -> rc11 (Inno and MSI): config intact, 1 uninstall entry; MSI ProductVersion 2.0.11.0; final-version simulation 2.0.0 -> 2.0.99.0 verified in CI.
 - 27 CI screenshots captured and visually inspected (20 existing + Hub Edit Video (File), Editor Select+Hapus Objek, inline text transparent, color picker HSV+#HEX, Video Editor Split segment selected, Review single Tersimpan line, record toolbar without clipped text). Two visual defects found and fixed pre-release: installer media page "List index out of bounds (1)" (CheckListBox.Items mutation) and toolbar timer/status-dot overlap.
 - Physical test on Windows 10 LTSC / Core i3 Gen 2: PENDING (see TESTING-CHECKLIST.md RC11 regression).
+
+## v2.0.0-rc12
+
+- CI `windows-latest` run `52694518469` on `4599933`: format check, i18n string
+  check, `cargo check`, `clippy -D warnings`, 240 tests (all passed), MSI and
+  Inno Setup installers, in-place upgrade from v2.0.0-rc11 with config intact
+  and one entry in Apps & features.
+- Exe SHA-256 (release asset): 1ed373cef7de320fd42654ccd964d8bb38f37957d087ef13153089f426497374
+  (matches SHA256SUMS-v2.0.0-rc12.txt; re-downloaded and re-hashed locally).
+- Portable exe: 5,522,944 bytes, `PE32+ executable (GUI) x86-64`.
+- Release assets: setup.exe, portable exe, zip, 7z, tar.gz, msi, SHA256SUMS.
+- Binary is not code-signed. Physical hardware test on Windows 10 LTSC with a
+  Core i3 Gen 2 is still outstanding.
