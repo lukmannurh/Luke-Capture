@@ -5072,14 +5072,13 @@ fn draw_shape(
                 })
                 .into_iter()
                 .collect();
-            let draw_at = |offset: egui::Vec2,
-                           g: &std::sync::Arc<egui::Galley>,
-                           c: egui::Color32| {
-                painter.galley(pos + offset, g.clone(), c);
-                if style.bold {
-                    painter.galley(pos + offset + egui::vec2(1.0, 0.0), g.clone(), c);
-                }
-            };
+            let draw_at =
+                |offset: egui::Vec2, g: &std::sync::Arc<egui::Galley>, c: egui::Color32| {
+                    painter.galley(pos + offset, g.clone(), c);
+                    if style.bold {
+                        painter.galley(pos + offset + egui::vec2(1.0, 0.0), g.clone(), c);
+                    }
+                };
             if let Some(g) = &shadow_galley {
                 draw_at(egui::vec2(2.0, 2.0), g, shadow);
             }
