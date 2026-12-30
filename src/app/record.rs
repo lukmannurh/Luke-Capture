@@ -2697,6 +2697,18 @@ fn check_mp4_validity_dialog(path: &Path) {
     }
 }
 
+/// RC12 B14-N3: ukuran berkas parsial dalam satuan yang masuk akal.
+/// Berkas 4 KB dulu tampil sebagai `0.0 MB`.
+fn format_partial_size(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{} KB", (bytes as f64 / 1024.0).round() as u64)
+    } else {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
 pub(crate) fn recover_partial_files(config: &Config) {
     // RC10 H-6: pindai folder hasil DAN temp Review, rekursif,
     // case-insensitive (.PARTIAL.MP4 ikut ditemukan).
@@ -2751,9 +2763,9 @@ pub(crate) fn recover_partial_files(config: &Config) {
         .iter()
         .map(|(path, bytes)| {
             format!(
-                "{}\n  ({:.1} MB)",
+                "{}\n  ({})",
                 path.display(),
-                *bytes as f64 / 1_000_000.0
+                format_partial_size(*bytes)
             )
         })
         .collect::<Vec<_>>()
@@ -3626,5 +3638,19 @@ fn paint_toolbar(hwnd: HWND) {
         SelectObject(hdc, old_font);
         // Font cache tidak dihapus per paint (milik thread).
         let _ = EndPaint(hwnd, &paint);
+    }
+}
+
+#[cfg(test)]
+mod rc12_partial_size_tests {
+    use super::*;
+
+    #[test]
+    fn ukuran_kecil_tidak_menjadi_nol_megabyte() {
+        assert_eq!(format_partial_size(0), "0 B");
+        assert_eq!(format_partial_size(4096), "4 KB");
+        assert_eq!(format_partial_size(999 * 1024), "999 KB");
+        assert_eq!(format_partial_size(1024 * 1024), "1.0 MB");
+        assert_eq!(format_partial_size(5 * 1024 * 1024), "5.0 MB");
     }
 }

@@ -1760,6 +1760,17 @@ impl MicBadgeState {
 
 const AMBER: eframe::egui::Color32 = eframe::egui::Color32::from_rgb(0xF5, 0x9E, 0x0B);
 
+/// Badge dua status untuk aliran yang tidak punya status gagal sendiri
+/// (misalnya suara sistem).
+fn on_off_badge(ui: &mut eframe::egui::Ui, dark: bool, active: bool, language: &str) {
+    let state = if active {
+        MicBadgeState::Live
+    } else {
+        MicBadgeState::Off
+    };
+    badge(ui, dark, state, language);
+}
+
 fn badge(ui: &mut eframe::egui::Ui, dark: bool, state: MicBadgeState, language: &str) {
     let colors = palette(dark);
     let (label, color) = match state {
@@ -3189,7 +3200,7 @@ impl HubApp {
                     ui_text(&lang, "system_audio"),
                 )
                 .on_hover_cursor(eframe::egui::CursorIcon::PointingHand);
-                badge(ui, dark, self.config.recording.system_audio, &lang);
+                on_off_badge(ui, dark, self.config.recording.system_audio, &lang);
             });
             let loopback_devices = self.loopback_devices.clone();
             if audio_device_dropdown(

@@ -448,7 +448,7 @@ impl Shape {
                 text: text.clone(),
                 font_size: *font_size,
                 background: *background,
-                style: style.clone(),
+                style: *style,
             },
             Shape::Stamp {
                 center,

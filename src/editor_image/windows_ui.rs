@@ -5292,11 +5292,14 @@ impl eframe::App for ImageEditorApp {
         self.poll_censor_preview(&ctx);
         self.poll_io(&ctx);
         self.poll_rotated_preview(&ctx);
-        // RC10: nama berkas di title bar.
+        // RC10: nama berkas di title bar. RC12 B05-N16: tanda `•`
+        // menandakan ada perubahan yang belum disimpan.
+        let dirty = self.document.revision() != self.saved_revision;
+        let marker = if dirty { "• " } else { "" };
         let title = if self.source_name.is_empty() {
-            "Luke Capture — Editor".to_string()
+            format!("{marker}Luke Capture — Editor")
         } else {
-            format!("{} — Luke Capture Editor", self.source_name)
+            format!("{marker}{} — Luke Capture Editor", self.source_name)
         };
         if title != self.last_title {
             self.last_title = title.clone();
