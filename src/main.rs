@@ -630,11 +630,11 @@ mod rc12_help_tests {
 
     #[test]
     fn help_menyebut_semua_mode() {
-        let text = help_text("2.0.0-rc.13");
+        let text = help_text("2.0.0-rc.14");
         for mode in KNOWN_MODES {
             assert!(text.contains(mode), "mode {mode} tidak ada di --help");
         }
-        assert!(text.contains("2.0.0-rc.13"));
+        assert!(text.contains("2.0.0-rc.14"));
     }
 
     #[test]

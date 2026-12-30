@@ -333,7 +333,7 @@ impl SourceReader {
                         crate::app::windows::tr("Seek video gagal", "Video seek failed"),
                         error,
                     )
-                })?;
+                })
         }
     }
 

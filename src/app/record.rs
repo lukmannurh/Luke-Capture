@@ -2270,8 +2270,9 @@ impl eframe::App for ReviewApp {
                             .map(|thumb| thumb.width as f32 / thumb.height.max(1) as f32)
                             .unwrap_or(16.0 / 9.0);
                         let stage_width = ui.available_width();
-                        let max_stage = (ctx.screen_rect().height() * 0.52).max(200.0);
-                        let stage_height = (stage_width / aspect).min(max_stage);
+                        let screen_height = ctx.input(|input| input.screen_rect().height());
+                        let stage_height =
+                            (stage_width / aspect).min((screen_height * 0.52).max(200.0));
                         let (stage_rect, stage_response) = ui.allocate_exact_size(
                             eframe::egui::vec2(stage_width, stage_height),
                             eframe::egui::Sense::click(),
@@ -3815,9 +3816,10 @@ fn paint_toolbar(hwnd: HWND) {
                 // panjang menimpa tombol tetangga dan terlihat
                 // terpotong.
                 let inner_left = rect.left + if active.is_some() { s(14) } else { s(4) };
+                let text_y = rect.top + s(17);
                 let mut text_rect = RECT {
                     left: inner_left,
-                    top: rect.top + s(17),
+                    top: text_y,
                     right: rect.right - s(3),
                     bottom: rect.bottom - s(2),
                 };
