@@ -144,15 +144,12 @@ Filename: "{app}\{#AppExeName}"; Description: "{cm:LaunchApp}"; Flags: nowait po
 
 ; RC7 Tahap 1 (audit RC6 1.1): cabut nilai Run\LukeCapture saat
 ; uninstall, termasuk bila pengguna pernah mengaktifkan "Jalankan
-; saat Windows menyala" sendiri di Pengaturan. ValueType: none =
-; installer TIDAK membuat NILAI Run\LukeCapture saat install
-; (anti-background: tidak ada entri Startup default); kunci Run
-; standar Windows boleh dibuat kosong bila belum ada, agar entri
-; uninsdeletevalue pasti tercatat di uninstall log (dontcreatekey
-; akan melewatkan entri ini di mesin tanpa kunci Run, terbukti di
-; CI runner). Dibuktikan langkah CI "dummy Run -> uninstall".
-[Registry]
-Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "LukeCapture"; Flags: uninsdeletevalue noerror
+; saat Windows menyala" sendiri di Pengaturan. Installer TIDAK
+; membuat nilai itu saat install (anti-background).
+; RC12 B09-N13: pencabutan dilakukan di [Code], bukan lewat
+; uninsdeletevalue, supaya nilai milik produk lain yang menunjuk
+; exe yang masih ada tidak ikut terhapus. Lihat
+; CurUninstallStepChanged di bawah.
 
 [Messages]
 indonesian.FinishedLabel=Luke Capture terpasang. Buka dari Start Menu, atau centang "Jalankan Luke Capture sekarang" di bawah. Hasil screenshot/rekaman tidak dihapus saat pencopotan.
@@ -186,6 +183,18 @@ var
     menghapus folder yang baru ditulis ke config.toml pada instalasi
     yang berhasil. }
   MediaFolderKept: Boolean;
+  { RC12 B09-N8: folder yang BENAR-BENAR dibuat wizard. Hanya
+    folder ini yang boleh dihapus saat wizard dibatalkan. Dulu
+    dihitung ulang dari WizardDirValue, yang kosong bila halaman
+    folder belum pernah tampil, sehingga hasilnya '\Captures'
+    di akar drive. }
+  CreatedMediaDir: String;
+  { RC12 B09-N8: ssDone menandai instalasi selesai. Sesudah itu
+    DeinitializeSetup tidak menghapus apa pun. }
+  SetupCompleted: Boolean;
+
+const
+  RunKey = 'Software\Microsoft\Windows\CurrentVersion\Run';
 
 function IsUpgradeInstall: Boolean;
 begin
@@ -194,18 +203,29 @@ begin
     'InstallLocation', PreviousInstallLocation);
 end;
 
-function InitializeSetup: Boolean;
-begin
-  WasUpgradeInstall := IsUpgradeInstall;
-  Result := True;
-end;
-
 function PickText(const Indonesian, English: String): String;
 begin
   if ActiveLanguage = 'indonesian' then
     Result := Indonesian
   else
     Result := English;
+end;
+
+function InitializeSetup: Boolean;
+begin
+  WasUpgradeInstall := IsUpgradeInstall;
+  Result := True;
+  { RC12 B09-N7: AppMutex hanya memuat mutex tray. Jendela Hub
+    memakai mutex sendiri, jadi instalasi bisa berjalan saat Hub
+    terbuka dan berkas terkunci. Periksa keduanya di sini. }
+  if CheckForMutexes('Local\LukeCapture.Hub.SingleInstance') then
+  begin
+    MsgBox(PickText(
+      'Luke Capture sedang berjalan. Tutup aplikasi dulu, lalu jalankan pemasangan lagi.',
+      'Luke Capture is running. Close the application, then run the installer again.'),
+      mbError, MB_OK);
+    Result := False;
+  end;
 end;
 
 procedure InitializeWizard;
@@ -307,6 +327,7 @@ begin
       Exit;
     end;
     DeleteFile(ProbeFile);
+    CreatedMediaDir := CapturesDir;
   end;
 end;
 
@@ -338,19 +359,76 @@ begin
   Result := Memo;
 end;
 
+{ RC12 B09-N13: ambil path exe dari nilai Run. Nilai boleh dikutip
+  ("C:\Apps\LukeCapture.exe" --tray) atau tidak. }
+function RunValueTarget(const Value: String): String;
+var
+  Tail: String;
+  EndQuote: Integer;
+  SpacePos: Integer;
+begin
+  Result := '';
+  if Length(Value) = 0 then
+    Exit;
+  if Value[1] = '"' then
+  begin
+    Tail := Copy(Value, 2, Length(Value) - 1);
+    EndQuote := Pos('"', Tail);
+    if EndQuote > 0 then
+      Result := Copy(Tail, 1, EndQuote - 1);
+    Exit;
+  end;
+  SpacePos := Pos(' ', Value);
+  if SpacePos > 0 then
+    Result := Copy(Value, 1, SpacePos - 1)
+  else
+    Result := Value;
+end;
+
+{ Hapus Run\LukeCapture hanya bila exe yang ditunjuk sudah tidak ada
+  atau memang exe produk ini. Nilai milik produk lain yang masih
+  terpasang dibiarkan. }
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  RunValue: String;
+  Target: String;
+begin
+  if CurUninstallStep <> usPostUninstall then
+    Exit;
+  if not RegQueryStringValue(HKCU, RunKey, 'LukeCapture', RunValue) then
+    Exit;
+  Target := RunValueTarget(RunValue);
+  if (Target = '') or (not FileExists(Target)) or
+     (CompareText(Target, ExpandConstant('{app}\{#AppExeName}')) = 0) then
+  begin
+    if RegDeleteValue(HKCU, RunKey, 'LukeCapture') then
+      Log('Run\LukeCapture dicabut: ' + RunValue)
+    else
+      Log('Run\LukeCapture gagal dicabut: ' + RunValue);
+  end
+  else
+    Log('Run\LukeCapture dibiarkan, menunjuk exe lain yang masih ada: ' + Target);
+end;
+
 { RC10: wizard dibatalkan -> folder Captures kosong yang
   sempat dibuat halaman media dihapus lagi.
-  RC11: jangan hapus bila instalasi selesai (MediaFolderKept). }
+  RC11: jangan hapus bila instalasi selesai (MediaFolderKept).
+  RC12 B09-N8: hanya folder yang dicatat CreatedMediaDir. }
 procedure DeinitializeSetup;
-var
-  CapturesDir: String;
 begin
-  if (not WasUpgradeInstall) and (not MediaFolderKept) then
-  begin
-    CapturesDir := AddBackslash(WizardDirValue) + 'Captures';
-    if DirExists(CapturesDir) then
-      RemoveDir(CapturesDir);
-  end;
+  { Hanya folder yang dibuat wizard ini, hanya bila instalasi tidak
+    selesai, dan hanya bila folder itu kosong. RemoveDir tidak
+    menghapus folder berisi, jadi rekaman pengguna aman. }
+  if SetupCompleted then
+    Exit;
+  if WasUpgradeInstall then
+    Exit;
+  if MediaFolderKept then
+    Exit;
+  if CreatedMediaDir = '' then
+    Exit;
+  if DirExists(CreatedMediaDir) then
+    RemoveDir(CreatedMediaDir);
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
@@ -361,6 +439,11 @@ var
   LanguageCode: String;
   ConfigText: String;
 begin
+  if CurStep = ssDone then
+  begin
+    SetupCompleted := True;
+    Exit;
+  end;
   if CurStep <> ssPostInstall then
     Exit;
   Log('LukeCapture media config: WasUpgrade=' + IntToStr(Ord(WasUpgradeInstall)) +
@@ -388,6 +471,7 @@ begin
   begin
     MediaDir := ExpandConstant('{app}\Captures');
     ForceDirectories(MediaDir);
+    CreatedMediaDir := MediaDir;
     { RC11: folder ini milik pengguna dan sudah dirujuk config.toml.
       Tandai supaya DeinitializeSetup tidak menghapusnya. }
     MediaFolderKept := True;
