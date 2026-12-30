@@ -5,7 +5,7 @@
   <p>Built in Rust. No Electron, no WebView2, no telemetry, and it closes completely when you close it.</p>
 
   <p>
-    <a href="https://github.com/lukmannurh/Luke-Capture/releases/tag/v2.0.0-rc12"><img src="https://img.shields.io/badge/release-v2.0.0--rc12-teal?style=flat-square" alt="Release v2.0.0-rc12"></a>
+    <a href="https://github.com/lukmannurh/Luke-Capture/releases/tag/v2.0.0-rc13"><img src="https://img.shields.io/badge/release-v2.0.0--rc13-teal?style=flat-square" alt="Release v2.0.0-rc13"></a>
     <img src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-333?style=flat-square" alt="Platform: Windows 10 and 11">
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-333?style=flat-square" alt="License: MIT"></a>
     <img src="https://img.shields.io/badge/built%20with-Rust-dea584?style=flat-square" alt="Built with Rust">
@@ -22,14 +22,45 @@
   </p>
 </div>
 
-> **Status:** v2.0.0-rc12 is a pre-release. Not code-signed yet. The maintainer
-> runs it on a Windows 10 LTSC machine (Core i3 Gen 2, 8 GB RAM). CI on
-> `windows-latest` adds the checks that need no GUI: build,
-> `cargo fmt --check`, the i18n string check, `clippy -D warnings`, 240 tests,
-> the MSI and Inno Setup installers, and an in-place upgrade from the previous
-> pre-release.
+> **Status:** v2.0.0-rc13 is a pre-release. It is not code-signed yet. CI on
+> `windows-latest` passes build, `cargo fmt --check`, the i18n string check,
+> `clippy -D warnings`, 263 unit tests, 4 integration tests, the MSI and Inno
+> Setup installers, and an in-place upgrade from RC10. The same binary was also
+> driven under Wine 9.0 on Linux for the checks that need no Windows graphics
+> stack: capture, overlay, editor, CLI flags, installer and uninstaller. A
+> physical run on Windows 10 LTSC (Core i3 Gen 2) is still open; see
+> [TESTING-CHECKLIST.md](TESTING-CHECKLIST.md).
 
-### What changed in this pre-release (rc12)
+### What changed in this pre-release (rc13)
+
+- **Hold Ctrl while dragging** to lock a draft shape: lines and arrows snap to
+  45-degree steps with a fixed length, rectangles and ellipses become square.
+  Pen and highlighter strokes are never locked.
+- **The mouse wheel changes the slider under the cursor.** One wheel burst is
+  one undo step, not thirty.
+- **`--delay <seconds>`** waits before a capture mode starts. There is no
+  countdown window, because that window would be captured by `--fullscreen`.
+- The top-bar buttons are measured from their own text, so **"Simpan Sebagai..."
+  is no longer cut off**.
+- The installer uninstaller removes only the output folder the wizard created,
+  only when it is empty and setup never finished.
+- The installer stops when the Control Hub is still open.
+- The Inno uninstaller **keeps a `Run\LukeCapture` value that belongs to another
+  program**; it removes the value only when the file it points at is gone or is
+  Luke Capture itself.
+- The release build checks out the tagged commit, so the binary, the notes, and
+  the documents come from one commit.
+- Video preview and export share one colour matrix (BT.709).
+- One source of truth for the video segments that play after an edit.
+- Annotations follow the image through crop, rotate, and flip.
+- `--help` is generated from one mode table, so no mode is missing.
+- `CoInitialize`/`CoUninitialize` are paired in the folder dialog, and the
+  `explorer /select` path is quoted.
+- Temporary-file sweep covers `*.partial.mp4`, `*.partial.gif`, and
+  `.luke-backup`.
+
+<details>
+<summary>Earlier: what changed in rc12</summary>
 
 - The update helper now refuses to run without a matching SHA-256 for the
   `setup.exe` it is about to execute.
@@ -47,6 +78,8 @@
 - Arrow keys nudge the selected object by 1 px, `Shift+Arrow` by 2 px, with
   one undo step per key burst.
 
+</details>
+
 ## Why Luke Capture
 
 Most capture tools are either heavyweight suites or a web page in a hidden
@@ -60,7 +93,7 @@ background after you close the app.
 
 ![Luke Capture Control Hub](assets/screenshot-hub.jpg)
 
-Control Hub on Windows, `v2.0.0-rc12` build. Closing this window ends the process; the app does not sit in the tray unless you enable it.
+Control Hub on Windows, `v2.0.0-rc13` build. Closing this window ends the process; the app does not sit in the tray unless you enable it.
 
 ## Features
 
@@ -72,7 +105,7 @@ Control Hub on Windows, `v2.0.0-rc12` build. Closing this window ends the proces
 
 **Image editor**
 
-- Non-destructive editing that opens maximized: crop, resize/scale, rotate, flip, line, arrow, rectangle/circle, pen, highlighter, inline text on the canvas (font/bold/italic/underline/alignment/stroke/shadow/rounded background), step numbers, stamps, blur, and pixelate. Objects can be duplicated, re-layered, and freely rotated; the Save button stays fully visible at 1024x768.
+- Non-destructive editing that opens maximized: crop, resize/scale, rotate, flip, line, arrow, rectangle/circle, pen, highlighter, inline text on the canvas (font/bold/italic/underline/alignment/stroke/shadow/rounded background), step numbers, stamps, blur, and pixelate. Objects can be duplicated, re-layered, and freely rotated; top-bar labels are measured from their own text, so no button label is cut off at 1024x768. Hold `Ctrl` while dragging to lock a draft shape: 45-degree lines, square rectangles and ellipses, one undo step per wheel burst on any slider.
 - Undo/redo (selection restored), zoom-to-cursor with a 100% button, padding/border, export, and copy on worker threads. Colors come from a 16-preset grid, recent colors, an HSV picker with HEX input, and an accurate eyedropper.
 
 **Recording**
@@ -99,14 +132,14 @@ Control Hub on Windows, `v2.0.0-rc12` build. Closing this window ends the proces
 
 | Format | Link |
 | --- | --- |
-| Installer, per-user, no UAC (recommended) | [LukeCapture-v2.0.0-rc12-windows-x64-setup.exe](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc12/LukeCapture-v2.0.0-rc12-windows-x64-setup.exe) |
-| Portable, runs directly | [LukeCapture-v2.0.0-rc12-windows-x64.exe](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc12/LukeCapture-v2.0.0-rc12-windows-x64.exe) |
-| Portable ZIP | [LukeCapture-v2.0.0-rc12-windows-x64.zip](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc12/LukeCapture-v2.0.0-rc12-windows-x64.zip) |
-| Portable 7z | [LukeCapture-v2.0.0-rc12-windows-x64.7z](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc12/LukeCapture-v2.0.0-rc12-windows-x64.7z) |
-| Portable tar.gz | [LukeCapture-v2.0.0-rc12-windows-x64.tar.gz](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc12/LukeCapture-v2.0.0-rc12-windows-x64.tar.gz) |
-| Checksums | [SHA256SUMS-v2.0.0-rc12.txt](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc12/SHA256SUMS-v2.0.0-rc12.txt) |
+| Installer, per-user, no UAC (recommended) | [LukeCapture-v2.0.0-rc13-windows-x64-setup.exe](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc13/LukeCapture-v2.0.0-rc13-windows-x64-setup.exe) |
+| Portable, runs directly | [LukeCapture-v2.0.0-rc13-windows-x64.exe](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc13/LukeCapture-v2.0.0-rc13-windows-x64.exe) |
+| Portable ZIP | [LukeCapture-v2.0.0-rc13-windows-x64.zip](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc13/LukeCapture-v2.0.0-rc13-windows-x64.zip) |
+| Portable 7z | [LukeCapture-v2.0.0-rc13-windows-x64.7z](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc13/LukeCapture-v2.0.0-rc13-windows-x64.7z) |
+| Portable tar.gz | [LukeCapture-v2.0.0-rc13-windows-x64.tar.gz](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc13/LukeCapture-v2.0.0-rc13-windows-x64.tar.gz) |
+| Checksums | [SHA256SUMS-v2.0.0-rc13.txt](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc13/SHA256SUMS-v2.0.0-rc13.txt) |
 
-All formats: [release v2.0.0-rc12](https://github.com/lukmannurh/Luke-Capture/releases/tag/v2.0.0-rc12).
+All formats: [release v2.0.0-rc13](https://github.com/lukmannurh/Luke-Capture/releases/tag/v2.0.0-rc13).
 
 ## Installation
 
@@ -129,6 +162,7 @@ extract the ZIP and run `LukeCapture.exe`.
 CLI modes: `--hub` (add `--settings` to open Settings directly), `--tray`,
 `--overlay`, `--fullscreen`, `--monitor N`, `--window N`, `--editor file`,
 `--record`, `--video-editor file.mp4`, `--list-monitors`, `--list-windows`,
+`--delay <seconds>` before any capture mode,
 `--version`, `--self-check`, `--check-update [stable|pre-release]` (checks
 only, never installs). An unknown flag exits with an error on stderr and a
 non-zero exit code, without a GUI dialog.

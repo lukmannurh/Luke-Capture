@@ -1,6 +1,6 @@
 # Luke Capture v2.0.0-rc13 — Physical Test Checklist
 
-Status: AWAITING PHYSICAL TEST on Windows 10 LTSC / Core i3 Gen 2 (rc11 has not been tested on physical hardware; green CI is not physical proof).
+Status: AWAITING PHYSICAL TEST on Windows 10 LTSC / Core i3 Gen 2. rc13 has passed CI plus a Wine 9.0 smoke run on Linux; neither is physical proof on your hardware.
 
 Target: Windows 10 LTSC, Intel Core i3 Gen 2, 8 GB RAM. Record results and take screenshots on failure.
 
@@ -83,3 +83,12 @@ Target: Windows 10 LTSC, Intel Core i3 Gen 2, 8 GB RAM. Record results and take 
 - [ ] Color picker: HSV area + hue strip + #HEX input are reachable in the main picker popup; typing a HEX value applies that exact color.
 - [ ] Screenshot sharpness: Ambil Area and Layar Penuh captures of desktop text are pixel-sharp at 100% zoom in the editor (no blurry preview).
 - [ ] Upgrade rc10 -> rc11 (setup and MSI): config/captures intact, one Apps & features entry, media survives uninstall.
+
+## RC13 regression
+- [ ] Before installing, create `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\LukeCapture` pointing at `notepad.exe`. Uninstall, then confirm the value is **still there**. (rc12 deleted it.)
+- [ ] Start the app, then run the installer again: the wizard asks you to close the app and does not overwrite files.
+- [ ] Interactive install with a custom output folder, then uninstall with files in that folder: the folder and its files stay.
+- [ ] Editor at 1024x768 and at 125% scaling: every top-bar label is complete, including "Simpan Sebagai...". (rc12 cut it to "Simpan Sebaga...".)
+- [ ] Hold `Ctrl` while dragging a line, an arrow, a rectangle, and an ellipse: line and arrow snap to 45-degree steps, rect and ellipse become square, pen stays free.
+- [ ] Hover a slider and turn the wheel: the value moves in small steps, and one wheel burst is one `Ctrl+Z`.
+- [ ] CLI `LukeCapture.exe --delay 5 --fullscreen`: the capture starts about five seconds later and the screenshot holds no countdown window.

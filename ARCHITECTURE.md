@@ -558,12 +558,21 @@ Status: IN PROGRESS — awaiting green CI and physical test on Windows 10 LTSC /
   every line of a multi-line block (`B05-N11`, display half).
 - New input: `Ctrl` during a drag locks the draft shape (45 degree steps for
   lines and arrows, square for boxes and ellipses) through one choke point,
-  `Settings::constrain_drag`. Freehand strokes are never locked. The mouse
+  `ToolSettings::constrain_drag`. Freehand strokes are never locked. The mouse
   wheel changes a slider value under the pointer, and one burst of wheel
   motion is one undo step.
 - New CLI: `--delay <seconds>` is an optional prefix before a capture mode.
   It draws no countdown window, because any window of ours would be part of
   the capture.
 - Verification: CI on `windows-latest` runs format, i18n check, `cargo check`,
-  `clippy -D warnings`, the test suite, MSI and Inno installers, and an
-  in-place upgrade. Physical testing on Windows 10 LTSC remains outstanding.
+  `clippy -D warnings`, 263 unit tests and 4 integration tests, the MSI and
+  Inno installers, and an in-place upgrade from RC10. Physical testing on
+  Windows 10 LTSC remains outstanding.
+- Host verification under Wine 9.0 (Linux, Xvfb 1440x900, DPI 96) on the
+  published rc13 binary: `--version`, `--help` (all modes, `--delay`
+  included), `--self-check`, `--fullscreen` to a 1440x900 PNG, `--overlay`
+  with no clipped label, `--editor` with complete top-bar labels,
+  `--check-update` with a handled 403, silent Inno install, and silent
+  uninstall. Measured `--delay 3`: capture started 3.0 s later than the same
+  run without the flag. Encoding and MP4 export cannot be judged on the host,
+  because Wine's Media Foundation has no H.264 encoder.
