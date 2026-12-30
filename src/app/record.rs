@@ -3192,7 +3192,10 @@ fn toolbar_layout(scale: f32, collapsed: bool) -> (i32, [(i32, i32); TOOLBAR_BUT
                         } else {
                             0
                         };
-                        (text_width + s(12) + dot_room).max(s(48))
+                        // RC14: kelonggaran dinaikkan dari 12 ke 20.
+                        // Label "Suara OFF"/"Mic OFF" pada DPI 125%
+                        // masih terpotong dengan 12.
+                        (text_width + s(20) + dot_room).max(s(52))
                     }
                 }
             })
@@ -3806,19 +3809,24 @@ fn paint_toolbar(hwnd: HWND) {
             // tepi bawah pill / tertimpa level bar (screenshot CI).
             SelectObject(hdc, small_font.into());
             if !label.is_empty() {
-                let wide: Vec<u16> = label.encode_utf16().collect();
-                let mut extent = SIZE::default();
-                let _ = GetTextExtentPoint32W(hdc, &wide, &mut extent);
-                // Label dipusatkan di dalam kotak yang sudah
-                // menyisakan ruang titik status di kiri. Tidak ada
-                // pergeseran tambahan, jadi teks tidak pernah
-                // melewati tepi tombol dan tertimpa tetangganya
-                // (penyebab label Mic/Suara terlihat terpotong).
+                let mut wide: Vec<u16> = label.encode_utf16().collect();
+                // RC14: DrawTextW memotong teks di dalam kotak tombol
+                // sendiri. TextOutW tidak punya batas, jadi label
+                // panjang menimpa tombol tetangga dan terlihat
+                // terpotong.
                 let inner_left = rect.left + if active.is_some() { s(14) } else { s(4) };
-                let inner_right = rect.right - s(4);
-                let text_x = inner_left + ((inner_right - inner_left - extent.cx) / 2).max(0);
-                let text_y = rect.bottom - s(17);
-                let _ = TextOutW(hdc, text_x, text_y, &wide);
+                let mut text_rect = RECT {
+                    left: inner_left,
+                    top: rect.top + s(17),
+                    right: rect.right - s(3),
+                    bottom: rect.bottom - s(2),
+                };
+                let _ = DrawTextW(
+                    hdc,
+                    &mut wide,
+                    &mut text_rect,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
             }
             // Titik status hijau (aktif) / merah (mati) Mic/Suara.
             if let Some(on) = active {
