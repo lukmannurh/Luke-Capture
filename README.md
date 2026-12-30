@@ -5,7 +5,7 @@
   <p>Built in Rust. No Electron, no WebView2, no telemetry, and it closes completely when you close it.</p>
 
   <p>
-    <a href="https://github.com/lukmannurh/Luke-Capture/releases/tag/v2.0.0-rc11"><img src="https://img.shields.io/badge/release-v2.0.0--rc11-teal?style=flat-square" alt="Release v2.0.0-rc11"></a>
+    <a href="https://github.com/lukmannurh/Luke-Capture/releases/tag/v2.0.0-rc12"><img src="https://img.shields.io/badge/release-v2.0.0--rc12-teal?style=flat-square" alt="Release v2.0.0-rc12"></a>
     <img src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-333?style=flat-square" alt="Platform: Windows 10 and 11">
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-333?style=flat-square" alt="License: MIT"></a>
     <img src="https://img.shields.io/badge/built%20with-Rust-dea584?style=flat-square" alt="Built with Rust">
@@ -22,9 +22,37 @@
   </p>
 </div>
 
-> **Status:** v2.0.0-rc11 is awaiting physical testing on Windows 10 LTSC with a
-> Core i3 Gen 2. It is not final and not code-signed yet. Green CI is not
-> proof of physical device testing.
+> **Status:** v2.0.0-rc12 is a pre-release. It is not final and not code-signed
+> yet.
+>
+> **Checked by CI on `windows-latest`:** build, `cargo fmt --check`, the i18n
+> string check, `clippy -D warnings`, the full test suite (240 tests), the MSI
+> and Inno Setup installers, and an in-place upgrade from the previous
+> pre-release.
+>
+> **Not checked:** physical hardware. Nobody has run this build on a real
+> Windows 10 LTSC machine with a Core i3 Gen 2. Real microphone and loopback
+> audio, playback on old Intel HD drivers, and the layout at 1024x768 and
+> 1366x768 are untested outside the VM. Green CI is not proof of physical
+> device testing.
+
+### What changed in this pre-release (rc12)
+
+- The update helper now refuses to run without a matching SHA-256 for the
+  `setup.exe` it is about to execute.
+- The microphone badge shows three honest states: live, failed (amber), and
+  off. A microphone that failed to open no longer looks active.
+- Recordings that fail to finalise are deleted instead of leaving a broken
+  `*.mp4`.
+- Leftover `*.partial.mp4` files older than six hours are removed at startup.
+- Capture errors print one HRESULT, not two.
+- Annotations stay attached to the image through crop, rotate, and flip, as
+  one undo step.
+- The partial-recording recovery list shows KB for files under 1 MB instead
+  of `0.0 MB`.
+- The editor title shows a bullet while the document has unsaved changes.
+- Arrow keys nudge the selected object by 1 px, `Shift+Arrow` by 2 px, with
+  one undo step per key burst.
 
 ## Why Luke Capture
 
@@ -39,7 +67,7 @@ background after you close the app.
 
 ![Luke Capture Control Hub](assets/screenshot-hub.jpg)
 
-Control Hub on Windows, `v2.0.0-rc11` build. Closing this window ends the process; the app does not sit in the tray unless you enable it.
+Control Hub on Windows, `v2.0.0-rc12` build. Closing this window ends the process; the app does not sit in the tray unless you enable it.
 
 ## Features
 
@@ -78,14 +106,14 @@ Control Hub on Windows, `v2.0.0-rc11` build. Closing this window ends the proces
 
 | Format | Link |
 | --- | --- |
-| Installer, per-user, no UAC (recommended) | [LukeCapture-v2.0.0-rc11-windows-x64-setup.exe](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc11/LukeCapture-v2.0.0-rc11-windows-x64-setup.exe) |
-| Portable, runs directly | [LukeCapture-v2.0.0-rc11-windows-x64.exe](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc11/LukeCapture-v2.0.0-rc11-windows-x64.exe) |
-| Portable ZIP | [LukeCapture-v2.0.0-rc11-windows-x64.zip](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc11/LukeCapture-v2.0.0-rc11-windows-x64.zip) |
-| Portable 7z | [LukeCapture-v2.0.0-rc11-windows-x64.7z](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc11/LukeCapture-v2.0.0-rc11-windows-x64.7z) |
-| Portable tar.gz | [LukeCapture-v2.0.0-rc11-windows-x64.tar.gz](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc11/LukeCapture-v2.0.0-rc11-windows-x64.tar.gz) |
-| Checksums | [SHA256SUMS-v2.0.0-rc11.txt](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc11/SHA256SUMS-v2.0.0-rc11.txt) |
+| Installer, per-user, no UAC (recommended) | [LukeCapture-v2.0.0-rc12-windows-x64-setup.exe](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc12/LukeCapture-v2.0.0-rc12-windows-x64-setup.exe) |
+| Portable, runs directly | [LukeCapture-v2.0.0-rc12-windows-x64.exe](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc12/LukeCapture-v2.0.0-rc12-windows-x64.exe) |
+| Portable ZIP | [LukeCapture-v2.0.0-rc12-windows-x64.zip](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc12/LukeCapture-v2.0.0-rc12-windows-x64.zip) |
+| Portable 7z | [LukeCapture-v2.0.0-rc12-windows-x64.7z](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc12/LukeCapture-v2.0.0-rc12-windows-x64.7z) |
+| Portable tar.gz | [LukeCapture-v2.0.0-rc12-windows-x64.tar.gz](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc12/LukeCapture-v2.0.0-rc12-windows-x64.tar.gz) |
+| Checksums | [SHA256SUMS-v2.0.0-rc12.txt](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc12/SHA256SUMS-v2.0.0-rc12.txt) |
 
-All formats: [release v2.0.0-rc11](https://github.com/lukmannurh/Luke-Capture/releases/tag/v2.0.0-rc11).
+All formats: [release v2.0.0-rc12](https://github.com/lukmannurh/Luke-Capture/releases/tag/v2.0.0-rc12).
 
 ## Installation
 

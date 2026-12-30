@@ -511,3 +511,25 @@ Status: IN PROGRESS — awaiting green CI and physical test on Windows 10 LTSC /
 - Packaging fixes carried in from PR #1: a failed native export no longer leaves a `*.partial.mp4` behind; the Inno wizard keeps `{app}\Captures` after a successful install where the user chose it (`MediaFolderKept`), while a cancelled wizard still removes the empty folder; the WiX build receives `-d ProductVersion=$numeric` so the MSI version derives from the Cargo version (rc11 = 2.0.11.0, final 2.0.0 = 2.0.99.0) with no hardcoded version in `packaging/LukeCapture.wxs`.
 - CI QA gates added for RC11 (`.github/workflows/windows.yml`): ffprobe asserts on the 640x360 and 1366x768 encode tests (video `bit_rate` floor, `avg_frame_rate` = 30, `nb_frames`, `|audio - video| < 40 ms`); native export duration asserted within ±2% at the speed the CLI test path covers; ISCC 0-warning assert; an interactive-wizard clean install asserting `{app}\Captures` still exists after the wizard finishes; MSI `ProductVersion` numeric derivation simulated for 2.0.0 -> 2.0.99.0; seven new mandatory UI screenshots (Hub Edit Video (File), editor Select + Hapus Objek, transparent inline text, HSV + #HEX color picker, Video Editor split segment selected, Review with exactly one `Tersimpan:` line, recording toolbar without clipped text). Screenshot state triggers use `LUKE_CAPTURE_CI_*` environment variables read by the app; a missing or undersized screenshot fails CI.
 - Honest limits: the synthetic encode-test content is highly compressible (moving gradient at 640x360, static split pattern at 1366x768), so its measured `bit_rate` legitimately sits far below the 6–12 Mbps desktop-text target under PeakConstrainedVBR; the CI floor catches a collapsed/broken rate control, it does not prove desktop bitrate. Desktop bitrate, Video Editor audio preview, and toolbar text at 100%/125%/150% DPI remain physical-test items (`TESTING-CHECKLIST.md`).
+
+## 23. v2.0.0-rc12 implementation status
+
+- Update helper: the third argument (`--update-helper`) is mandatory and must
+  be a 64-character hex SHA-256. `Sha256` is a streaming implementation
+  (64 KiB reads), the setup file is capped at 128 MiB, and a mismatch aborts
+  before execution.
+- Microphone badge: `MicBadgeState` (Off, Live, Failed). System audio uses
+  `on_off_badge`, because it has no failure state of its own.
+- Partial recordings: `remove_stale_review_partials` deletes `*.partial.mp4`
+  older than six hours at startup. Failed finalisation deletes the output file
+  in every error branch, including the software retry.
+- Annotations: `Shape::map_points` maps every shape variant between document
+  space and base-image space. `set_crop`, `rotate_cw`, `rotate_ccw`, and the
+  flip operations remap objects through `Geometry`, so one user action is one
+  undo step. A no-op crop does not record history.
+- Editor keyboard nudge: `nudge_selected_live` moves the selected object
+  without recording history; the caller records one snapshot per key burst.
+- Verification: CI on `windows-latest` runs format, i18n check, `cargo check`,
+  `clippy -D warnings`, the test suite, MSI and Inno installers, and an
+  in-place upgrade from the previous pre-release. Physical hardware testing is
+  still outstanding.
