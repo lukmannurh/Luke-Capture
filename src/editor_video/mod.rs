@@ -1175,7 +1175,7 @@ mod rc10_tests {
             let mut frame = vec![235u8; width * height as usize];
             frame.extend(std::iter::repeat_n(128u8, width * height as usize / 2));
             let rgba = nv12_to_rgba(&frame, width as u32, height, width).unwrap();
-            for pixel in rgba.chunks_exact(4) {
+            for pixel in rgba.as_chunks::<4>().0 {
                 assert_eq!(
                     &pixel[..3],
                     &[255, 255, 255],
