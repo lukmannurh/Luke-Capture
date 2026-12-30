@@ -952,13 +952,26 @@ fn create_inner(
                 &MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
                 u32::from(mode == EncoderMode::HardwarePreferred),
             )
-            .map_err(|error| mf_error("Atribut hardware transform gagal", error))?;
+            .map_err(|error| {
+        mf_error(
+            tr(
+                "Atribut hardware transform gagal",
+                "Hardware transform attribute failed",
+            ),
+            error,
+        )
+    })?;
         // Throttling AKTIF (0): WriteSample memberi backpressure saat encoder
         // i3 tertinggal, antrean internal tidak tumbuh tanpa batas dan drop
         // terjadi terkendali di antrean capture, bukan di memori MF.
         attributes
             .SetUINT32(&MF_SINK_WRITER_DISABLE_THROTTLING, 0)
-            .map_err(|error| mf_error("Atribut throttling gagal", error))?;
+            .map_err(|error| {
+        mf_error(
+            tr("Atribut throttling gagal", "Throttling attribute failed"),
+            error,
+        )
+    })?;
         // MF_MPEG4SINK_MOOV_BEFORE_MDAT sengaja TIDAK dipakai: sink harus
         // menyalin/remux seluruh file saat Finalize (IO ganda di laptop
         // lama) dan jalur itu gagal E_ACCESSDENIED di runner Windows
@@ -1021,7 +1034,15 @@ fn create_inner(
                 params_applied = "tanpa-parameter";
                 writer
                     .SetInputMediaType(video_stream, &video_input, None)
-                    .map_err(|error| mf_error("Input NV12 ditolak encoder H.264", error))?;
+                    .map_err(|error| {
+        mf_error(
+            tr(
+                "Input NV12 ditolak encoder H.264",
+                "H.264 encoder rejected NV12 input",
+            ),
+            error,
+        )
+    })?;
             }
         }
 
@@ -1039,7 +1060,15 @@ fn create_inner(
             let audio_input = media_type_audio(bitrate, false)?;
             writer
                 .SetInputMediaType(stream, &audio_input, None)
-                .map_err(|error| mf_error("Input PCM ditolak encoder AAC", error))?;
+                .map_err(|error| {
+        mf_error(
+            tr(
+                "Input PCM ditolak encoder AAC",
+                "AAC encoder rejected PCM input",
+            ),
+            error,
+        )
+    })?;
             Some(stream)
         } else {
             None
@@ -1443,7 +1472,7 @@ fn write_sample(
         })?;
         writer
             .WriteSample(stream, &sample)
-            .map_err(|error| mf_error("WriteSample ditolak", error))
+            .map_err(|error| mf_error(tr("WriteSample ditolak", "WriteSample was rejected"), error))
     }
 }
 

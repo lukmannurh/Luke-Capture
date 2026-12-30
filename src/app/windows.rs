@@ -5519,7 +5519,7 @@ fn quick_action_bar(path: &Path, image: &ImageBuffer, temporary: bool) {
         let mut buttons: Vec<&str> = vec![
             tr("Salin", "Copy"),
             tr("Simpan", "Save"),
-            "Edit",
+            tr("Edit", "Edit"),
             tr("Sematkan", "Pin"),
         ];
         if saved_path.is_some() {
