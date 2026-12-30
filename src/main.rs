@@ -33,6 +33,7 @@ const KNOWN_MODES: &[&str] = &[
     "--tray",
     "--toast",
     "--overlay",
+    "--delay",
     "--fullscreen",
     "--monitor",
     "--window",
@@ -105,6 +106,12 @@ const MODE_HELP: &[ModeHelp] = &[
         mode: "--overlay",
         argument: None,
         description: "Pilih area di layar",
+        internal: false,
+    },
+    ModeHelp {
+        mode: "--delay",
+        argument: Some("<detik>"),
+        description: "Tunggu N detik sebelum menangkap (awalan mode tangkap)",
         internal: false,
     },
     ModeHelp {

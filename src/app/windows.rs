@@ -234,11 +234,40 @@ fn show_error_box(title: &str, message: &str) {
     }
 }
 
+/// RC12 RE: `--delay <detik>` adalah awalan opsional yang memotong
+/// dirinya sendiri dari daftar argumen. Mengembalikan durasi tunggu
+/// dan sisa argumen. Nilai rusak dianggap nol, nilai besar dibatasi
+/// 60 detik supaya skrip yang salah ketik tidak menggantung.
+fn split_capture_delay(args: &[String]) -> (f32, &[String]) {
+    if args.first().map(String::as_str) != Some("--delay") {
+        return (0.0, args);
+    }
+    let rest = args.get(2..).unwrap_or(&[]);
+    if rest.is_empty() {
+        // Tanpa mode sesudahnya tidak ada yang ditunggu. Biarkan
+        // pemanggil yang menolak flag setengah jadi.
+        return (0.0, args);
+    }
+    let seconds = args
+        .get(1)
+        .and_then(|value| value.trim().parse::<f32>().ok())
+        .unwrap_or(0.0)
+        .clamp(0.0, 60.0);
+    (seconds, rest)
+}
+
 fn run_inner(args: &[String]) -> Result<(), String> {
     // Encode-test dispatch (RC5 contract, relied on by CI):
     //   --encode-test <path.mp4>            both scenarios, derived paths
     //   --encode-test-video-only <path>     video-only scenario
     //   --encode-test-video-audio <path>    video+audio scenario
+    // RC12 RE: jeda sebelum menangkap, pola Flameshot. Tanpa jendela
+    // hitung mundur, karena jendela kita sendiri akan ikut tertangkap
+    // oleh --fullscreen.
+    let (delay_seconds, args) = split_capture_delay(args);
+    if delay_seconds > 0.0 {
+        std::thread::sleep(std::time::Duration::from_secs_f32(delay_seconds));
+    }
     if let Some(request) = crate::encode::parse_encode_test_args(args) {
         return run_encode_test_cli(&request?);
     }
@@ -8865,6 +8894,55 @@ mod rc12_overlay_dpi_tests {
         let rects = overlay_segment_rects_for(600, 1.0);
         for rect in &rects {
             assert!(rect.right > rect.left);
+        }
+    }
+}
+
+#[cfg(test)]
+mod rc12_delay_tests {
+    use super::split_capture_delay;
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|item| (*item).to_string()).collect()
+    }
+
+    #[test]
+    fn tanpa_flag_tidak_menunggu() {
+        let raw = args(&["--fullscreen"]);
+        let (seconds, rest) = split_capture_delay(&raw);
+        assert_eq!(seconds, 0.0);
+        assert_eq!(rest.len(), 1);
+        assert_eq!(rest[0], "--fullscreen");
+    }
+
+    #[test]
+    fn flag_dipotong_dari_daftar_argumen() {
+        let raw = args(&["--delay", "3", "--overlay"]);
+        let (seconds, rest) = split_capture_delay(&raw);
+        assert_eq!(seconds, 3.0);
+        assert_eq!(rest, ["--overlay".to_string()]);
+    }
+
+    #[test]
+    fn nilai_rusak_menjadi_nol() {
+        let raw = args(&["--delay", "tiga", "--overlay"]);
+        let (seconds, rest) = split_capture_delay(&raw);
+        assert_eq!(seconds, 0.0);
+        assert_eq!(rest, ["--overlay".to_string()]);
+    }
+
+    #[test]
+    fn nilai_besar_dibatasi_enam_puluh_detik() {
+        let raw = args(&["--delay", "9999", "--fullscreen"]);
+        assert_eq!(split_capture_delay(&raw).0, 60.0);
+    }
+
+    #[test]
+    fn flag_tanpa_mode_sesudahnya_dibiarkan_utuh() {
+        for raw in [args(&["--delay"]), args(&["--delay", "3"])] {
+            let (seconds, rest) = split_capture_delay(&raw);
+            assert_eq!(seconds, 0.0);
+            assert_eq!(rest, raw.as_slice(), "argumen harus tidak berubah");
         }
     }
 }
