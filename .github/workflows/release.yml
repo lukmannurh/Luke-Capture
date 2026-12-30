@@ -22,7 +22,10 @@ jobs:
   publish:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      # Resolve the tag BEFORE checkout: a workflow_dispatch run otherwise
+      # builds from the default branch while downloading the ZIP of the tag,
+      # so the notes and docs inside the assets describe a different commit
+      # than the binaries (B09-N6).
       - name: Resolve tag
         id: tag
         shell: pwsh
@@ -30,6 +33,22 @@ jobs:
           $tag = '${{ inputs.tag }}'
           if (-not $tag) { $tag = '${{ github.event.release.tag_name }}' }
           "tag=$tag" >> $env:GITHUB_OUTPUT
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.tag.outputs.tag }}
+      # A release body that promises measured numbers while the shipped
+      # BENCHMARK-REPORT.md still says AWAITING is a false claim. Fail here.
+      - name: Verify the benchmark report covers this version
+        shell: pwsh
+        run: |
+          $tag = '${{ steps.tag.outputs.tag }}'
+          $version = $tag.TrimStart('v')
+          if (-not (Test-Path BENCHMARK-REPORT.md)) { throw 'BENCHMARK-REPORT.md is missing' }
+          $headings = Select-String -Path BENCHMARK-REPORT.md -Pattern '^## v(.+)$' | ForEach-Object { $_.Matches[0].Groups[1].Value.Trim() }
+          if ($headings -notcontains $version) {
+            throw "BENCHMARK-REPORT.md has no section for $version. Sections: $($headings -join ', ')"
+          }
+          Write-Host "BENCHMARK-REPORT.md covers $version"
       - name: Download verified portable ZIP from release
         shell: pwsh
         env:
