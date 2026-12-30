@@ -5236,8 +5236,10 @@ mod rc12_constrain_tests {
             Point::new(30.0, 55.0),
             true,
         );
-        assert!(near(end.x, 40.0), "x {}, harus 50 - 20", end.x);
-        assert!(near(end.y, 70.0), "y {}, harus 50 + 20", end.y);
+        // Sisi terpanjang 20 px, arah tetap: x 50 - 20 = 30,
+        // y 50 + 20 = 70.
+        assert!(near(end.x, 30.0), "x {}, harus 50 - 20 = 30", end.x);
+        assert!(near(end.y, 70.0), "y {}, harus 50 + 20 = 70", end.y);
     }
 
     #[test]
