@@ -5058,7 +5058,9 @@ fn draw_shape(
                     let layout_lines = |paint: egui::Color32| {
                         lines
                             .iter()
-                            .map(|line| painter.layout_no_wrap((*line).to_owned(), font.clone(), paint))
+                            .map(|line| {
+                                painter.layout_no_wrap((*line).to_owned(), font.clone(), paint)
+                            })
                             .collect::<Vec<_>>()
                     };
                     let base = layout_lines(color);
