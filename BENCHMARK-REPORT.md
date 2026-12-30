@@ -110,6 +110,19 @@ Status: AWAITING PHYSICAL TEST on Windows 10 LTSC / Core i3 Gen 2. Final figures
 - 27 CI screenshots captured and visually inspected (20 existing + Hub Edit Video (File), Editor Select+Hapus Objek, inline text transparent, color picker HSV+#HEX, Video Editor Split segment selected, Review single Tersimpan line, record toolbar without clipped text). Two visual defects found and fixed pre-release: installer media page "List index out of bounds (1)" (CheckListBox.Items mutation) and toolbar timer/status-dot overlap.
 - Physical test on Windows 10 LTSC / Core i3 Gen 2: PENDING (see TESTING-CHECKLIST.md RC11 regression).
 
+## v2.0.0-rc13
+
+- CI `windows-latest` run `52739250896` on `235f0da`: format check, i18n string
+  check, `cargo check`, `clippy -D warnings`, 263 unit tests and 4 integration
+  tests (all passed), MSI and Inno Setup installers, in-place upgrade.
+- MSI `ProductVersion` derived from the Cargo version: `2.0.13.0`.
+- Upgrade path exercised on CI: MSI RC10 (2.0.0.10) to 2.0.0-rc13 (2.0.13.0),
+  one entry in Apps & features, user files intact, `Run\LukeCapture` value
+  preserved, no Startup entry, no Scheduled Task, no Service.
+- MSI uninstall removes its own `Run\LukeCapture` value and keeps user media.
+- Builds are not code-signed. Physical test on Windows 10 LTSC (Core i3 Gen 2)
+  remains the open item in `TESTING-CHECKLIST.md`.
+
 ## v2.0.0-rc12
 
 - CI `windows-latest` run `52694518469` on `4599933`: format check, i18n string
