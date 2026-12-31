@@ -499,10 +499,18 @@ impl Shape {
                 position,
                 text,
                 font_size,
-                ..
+                background,
+                style,
             } => {
                 let (w, h) = text_extent(text, *font_size);
-                RectF::new(position.x, position.y, w, h)
+                let rect = RectF::new(position.x, position.y, w, h);
+                // The painted background chip extends past the glyph
+                // box; selection and rotation must cover it too.
+                if background.is_some() {
+                    rect.expanded(style.bg_padding.max(0.0))
+                } else {
+                    rect
+                }
             }
             Shape::NumberedStep { center, radius, .. } | Shape::Stamp { center, radius, .. } => {
                 RectF::new(
@@ -550,11 +558,13 @@ impl Shape {
                 ..
             } => {
                 map(position, anchor, fx, fy);
-                *font_size = (*font_size * fy).clamp(6.0, 400.0);
+                // Font size follows the geometric mean so a wide-only
+                // or tall-only resize still grows/shrinks the text.
+                *font_size = (*font_size * (fx * fy).sqrt()).clamp(6.0, 400.0);
             }
             Shape::NumberedStep { center, radius, .. } | Shape::Stamp { center, radius, .. } => {
                 map(center, anchor, fx, fy);
-                *radius = (*radius * fx.max(fy)).clamp(4.0, 600.0);
+                *radius = (*radius * (fx * fy).sqrt()).clamp(4.0, 600.0);
             }
         }
     }
@@ -629,13 +639,131 @@ pub fn text_extent(text: &str, font_size: f32) -> (f32, f32) {
 fn char_advance_factor(ch: char) -> f32 {
     match ch {
         ' ' => 0.30,
-        'i' | 'l' | 'j' | 'I' | '|' | '.' | ',' | ':' | ';' | '\'' | '!' => 0.30,
-        'f' | 't' | 'r' | '(' | ')' | '[' | ']' | '{' | '}' => 0.38,
-        'm' | 'w' | 'M' | 'W' => 0.86,
+        '\t' => 1.20,
+        'i' | 'l' | 'j' | 'I' | '|' | '.' | ',' | ':' | ';' | '\'' | '!' | '`' => 0.30,
+        'f' | 't' | 'r' | '(' | ')' | '[' | ']' | '{' | '}' | '-' | '/' | '\\' => 0.38,
+        'm' | 'w' => 0.86,
+        'M' | 'W' => 0.94,
         'A'..='Z' => 0.68,
         '0'..='9' => 0.58,
+        // CJK / full-width glyphs advance a full em in system fonts.
+        '\u{1100}'..='\u{11FF}'
+        | '\u{2E80}'..='\u{9FFF}'
+        | '\u{AC00}'..='\u{D7AF}'
+        | '\u{F900}'..='\u{FAFF}'
+        | '\u{FF00}'..='\u{FF60}' => 1.0,
         _ => 0.55,
     }
+}
+
+/// Rotate `point` around `center` by `degrees` clockwise (screen
+/// coordinates, y down). Pure helper shared by hit-testing, the
+/// selection frame, and resize maths.
+pub fn rotate_point_around(point: Point, center: Point, degrees: f32) -> Point {
+    if degrees.abs() < 0.0001 {
+        return point;
+    }
+    let (sin, cos) = degrees.to_radians().sin_cos();
+    let (dx, dy) = (point.x - center.x, point.y - center.y);
+    Point::new(
+        center.x + dx * cos - dy * sin,
+        center.y + dx * sin + dy * cos,
+    )
+}
+
+/// Map an object direction angle through an orthogonal document
+/// transform whose linear part sends the x axis to `axis_x` and the
+/// y axis to `axis_y` (each a unit vector). Rotation adds its angle;
+/// a flip mirrors the direction (flip H: 180-deg, flip V: -deg).
+pub fn transform_direction_deg(degrees: f32, axis_x: Point, axis_y: Point) -> f32 {
+    let (sin, cos) = degrees.to_radians().sin_cos();
+    let x = cos * axis_x.x + sin * axis_y.x;
+    let y = cos * axis_x.y + sin * axis_y.y;
+    let value = y.atan2(x).to_degrees().rem_euclid(360.0);
+    // Avoid 359.99999 for exact quarter turns.
+    if (value - value.round()).abs() < 0.0001 {
+        value.round().rem_euclid(360.0)
+    } else {
+        value
+    }
+}
+
+/// Resize factors for one selection handle (0..8 clockwise from
+/// top-left). `start`/`point` are the press/current points in the
+/// object's unrotated frame, `anchor` the opposite handle, `bounds`
+/// the unrotated bounds at press time. Shift resizes symmetrically
+/// around the bounds centre; Ctrl snaps the resulting size to a
+/// 5 document-pixel grid. Returns (fx, fy, scale_anchor).
+pub fn resize_factors(
+    index: usize,
+    start: Point,
+    point: Point,
+    anchor: Point,
+    bounds: RectF,
+    ctrl_snap: bool,
+    shift_symmetric: bool,
+) -> (f32, f32, Point) {
+    let scale_anchor = if shift_symmetric {
+        bounds.center()
+    } else {
+        anchor
+    };
+    let factor = |current: f32, from: f32, origin: f32, size: f32, locked: bool| -> f32 {
+        if locked || size <= 0.0 || (from - origin).abs() < 0.0001 {
+            return 1.0;
+        }
+        let mut value = ((current - origin) / (from - origin)).clamp(0.05, 20.0);
+        if ctrl_snap {
+            // Snap the resulting dimension to the nearest 5 px.
+            let snapped = (size * value / 5.0).round() * 5.0;
+            if snapped > 0.0 {
+                value = (snapped / size).clamp(0.05, 20.0);
+            }
+        }
+        value
+    };
+    let fx = factor(
+        point.x,
+        start.x,
+        scale_anchor.x,
+        bounds.width,
+        matches!(index, 1 | 5),
+    );
+    let fy = factor(
+        point.y,
+        start.y,
+        scale_anchor.y,
+        bounds.height,
+        matches!(index, 3 | 7),
+    );
+    (fx, fy, scale_anchor)
+}
+
+/// Clamp pan so at least `margin` screen pixels of the image stay
+/// inside the canvas on each axis; the image can never be panned
+/// completely out of sight. All values are screen pixels; `pan` is
+/// the offset from the centred position.
+pub fn clamp_pan(
+    pan: (f32, f32),
+    canvas: (f32, f32),
+    image: (f32, f32),
+    margin: f32,
+) -> (f32, f32) {
+    let clamp_axis = |pan: f32, canvas: f32, image: f32| -> f32 {
+        // Centred origin is (canvas-image)/2 + pan; keep the image
+        // overlapping the canvas by at least `margin`.
+        let lo = margin - image - (canvas - image) / 2.0;
+        let hi = canvas - margin - (canvas - image) / 2.0;
+        if lo <= hi {
+            pan.clamp(lo, hi)
+        } else {
+            pan
+        }
+    };
+    (
+        clamp_axis(pan.0, canvas.0, image.0),
+        clamp_axis(pan.1, canvas.1, image.1),
+    )
 }
 
 /// Rasio kontras WCAG 2.x antara dua warna sRGB (1,0..=21,0).
@@ -691,10 +819,52 @@ pub struct EditorObject {
 }
 
 impl EditorObject {
-    pub fn bounds(&self) -> RectF {
+    /// Blur/Pixelate are axis-aligned censor regions: rotation is
+    /// not offered for them, because rotating the blurred patch
+    /// would expose unblurred corners of the original.
+    pub fn is_censor(&self) -> bool {
+        matches!(self.shape, Shape::Blur { .. } | Shape::Pixelate { .. })
+    }
+
+    /// Bounds before object rotation, expanded by half the stroke.
+    pub fn unrotated_bounds(&self) -> RectF {
         self.shape
             .bounds()
             .expanded((self.thickness / 2.0).max(1.0))
+    }
+
+    pub fn center(&self) -> Point {
+        self.unrotated_bounds().center()
+    }
+
+    /// The four bounds corners after rotation, clockwise from the
+    /// unrotated top-left. The selection frame draws these.
+    pub fn rotated_corners(&self) -> [Point; 4] {
+        let b = self.unrotated_bounds();
+        let center = b.center();
+        [
+            Point::new(b.x, b.y),
+            Point::new(b.right(), b.y),
+            Point::new(b.right(), b.bottom()),
+            Point::new(b.x, b.bottom()),
+        ]
+        .map(|corner| rotate_point_around(corner, center, self.rotation_deg))
+    }
+
+    /// Axis-aligned bounds of the rotated object.
+    pub fn bounds(&self) -> RectF {
+        if self.rotation_deg.abs() < 0.01 {
+            return self.unrotated_bounds();
+        }
+        let corners = self.rotated_corners();
+        points_bounds(&corners)
+    }
+
+    /// Hit test in document space: inverse-rotate the point into
+    /// the object's unrotated frame, then test the plain bounds.
+    pub fn contains_point(&self, point: Point, tolerance: f32) -> bool {
+        let local = rotate_point_around(point, self.center(), -self.rotation_deg);
+        self.unrotated_bounds().contains(local, tolerance)
     }
 }
 
@@ -914,6 +1084,9 @@ impl EditorDocument {
     }
 
     pub fn set_flip(&mut self, horizontal: bool, vertical: bool) {
+        if horizontal == self.state.flip_horizontal && vertical == self.state.flip_vertical {
+            return;
+        }
         self.remap_objects(|document| {
             document.state.flip_horizontal = horizontal;
             document.state.flip_vertical = vertical;
@@ -934,8 +1107,12 @@ impl EditorDocument {
 
     /// Resize scale relative to document space, clamped to 0.05..=8.
     pub fn set_scale(&mut self, scale: f32) {
+        let scale = scale.clamp(0.05, 8.0);
+        if (scale - self.state.scale).abs() < f32::EPSILON {
+            return;
+        }
         self.record_history();
-        self.state.scale = scale.clamp(0.05, 8.0);
+        self.state.scale = scale;
     }
 
     /// Sets the scale so the output width (before padding) matches `width`.
@@ -947,6 +1124,9 @@ impl EditorDocument {
     }
 
     pub fn set_padding(&mut self, padding: Padding) {
+        if padding == self.state.padding {
+            return;
+        }
         self.record_history();
         self.state.padding = padding;
     }
@@ -1006,7 +1186,7 @@ impl EditorDocument {
             .objects
             .iter()
             .rev()
-            .find(|o| o.bounds().contains(point, 2.0))
+            .find(|o| o.contains_point(point, 2.0))
             .map(|o| o.id);
         self.selection = hit;
         hit
@@ -1055,15 +1235,22 @@ impl EditorDocument {
 
     /// Putar objek terpilih; Shift snap 15 derajat.
     pub fn rotate_selected(&mut self, degrees: f32, snap_15: bool) -> bool {
-        let Some(id) = self.selection else {
+        let Some(object) = self.selected_object() else {
             return false;
         };
+        if object.is_censor() {
+            return false;
+        }
+        let mut value = (object.rotation_deg + degrees).rem_euclid(360.0);
+        if snap_15 {
+            value = ((value / 15.0).round() * 15.0).rem_euclid(360.0);
+        }
+        if (value - object.rotation_deg).abs() < 0.0001 {
+            return false;
+        }
+        let id = object.id;
         self.record_history();
         if let Some(object) = self.state.objects.iter_mut().find(|o| o.id == id) {
-            let mut value = (object.rotation_deg + degrees).rem_euclid(360.0);
-            if snap_15 {
-                value = (value / 15.0).round() * 15.0;
-            }
             object.rotation_deg = value;
             true
         } else {
@@ -1076,9 +1263,15 @@ impl EditorDocument {
             return false;
         };
         if let Some(object) = self.state.objects.iter_mut().find(|o| o.id == id) {
+            if object.is_censor() {
+                return false;
+            }
             let mut value = degrees.rem_euclid(360.0);
             if snap_15 {
-                value = (value / 15.0).round() * 15.0;
+                value = ((value / 15.0).round() * 15.0).rem_euclid(360.0);
+            }
+            if (value - object.rotation_deg).abs() < 0.0001 {
+                return false;
             }
             object.rotation_deg = value;
             self.mark_dirty();
@@ -1140,6 +1333,9 @@ impl EditorDocument {
     }
 
     pub fn clear_objects(&mut self) {
+        if self.state.objects.is_empty() {
+            return;
+        }
         self.record_history();
         self.state.objects.clear();
         self.selection = None;
@@ -1950,7 +2146,7 @@ fn draw_object_rotated(
         _ => 0.0,
     };
     let bounds = object
-        .bounds()
+        .unrotated_bounds()
         .expanded(8.0 + object.thickness.max(0.0) + text_pad);
     let overlay_w = bounds.width.ceil().clamp(1.0, 16384.0) as u32;
     let overlay_h = bounds.height.ceil().clamp(1.0, 16384.0) as u32;
@@ -1958,7 +2154,7 @@ fn draw_object_rotated(
     let mut shifted = object.clone();
     shifted.shape.translate(-bounds.x, -bounds.y);
     draw_object(&mut overlay, &shifted, rasterizer);
-    let center = object.bounds().center();
+    let center = object.center();
     let angle = object.rotation_deg.to_radians();
     let (sin, cos) = angle.sin_cos();
     let reach = (bounds.width.hypot(bounds.height) / 2.0 + 4.0).ceil() as i32;
@@ -3437,6 +3633,32 @@ impl EditorTopBarLayout {
         self.copy_width = fit(self.copy_width, labels.copy);
         self.copy_copied_width = fit(self.copy_copied_width, labels.copied);
     }
+
+    /// After `widen_to_fit`, shrink the flexible parts (spacing,
+    /// then tool/icon buttons, never the measured action labels)
+    /// until the bar fits `available_width`. At 992 px the real
+    /// Indonesian labels widen the old compact layout past the
+    /// 972 px content width and Save scrolled out of view; this
+    /// keeps every control visible without overlap. Floors keep
+    /// buttons clickable; below them the caller's ScrollArea is
+    /// the last-resort safety net.
+    pub fn shrink_to_fit(&mut self, available_width: f32) {
+        let mut guard = 0;
+        while self.required_content_width(true) > available_width && guard < 64 {
+            guard += 1;
+            if self.spacing > 3.0 {
+                self.spacing = (self.spacing - 0.5).max(3.0);
+            } else if self.tool_width > 24.0 || self.icon_width > 24.0 {
+                self.tool_width = (self.tool_width - 1.0).max(24.0);
+                if self.compact {
+                    self.crop_width = self.tool_width;
+                }
+                self.icon_width = (self.icon_width - 1.0).max(24.0);
+            } else {
+                break;
+            }
+        }
+    }
     /// Lebar isi yang dibutuhkan layout ini (di luar margin
     /// panel 10 px kiri/kanan). Susunan: Menu Utama, pemisah,
     /// 11 alat (Crop + 10 ikon), pemisah, Undo/Redo/Pin, lalu
@@ -3472,21 +3694,21 @@ impl EditorTopBarLayout {
         if available_width >= normal.required_content_width(true) {
             return normal;
         }
-        // RC10 S240: jendela 992 (layar 1024) isi tersedia
-        // 972 px. RC11: label "Simpan Sebagai..." (17 karakter,
-        // font 14,5) terpangkas di tombol 116 px, jadi tombol
-        // itu dilebarkan ke 134 px dan alat/ikon dirampingkan
-        // 32 -> 30 px: total tersalin tetap <= 972.
+        // 992 px window = 972 px content. The budgets below leave
+        // headroom for the measured Indonesian labels ("Menu
+        // Utama", "Simpan Sebagai", "Tersalin") that widen_to_fit
+        // applies on top: tools/icons 28 px and 4 px spacing buy
+        // the label width instead of scrolling Save off-screen.
         Self {
             compact: true,
-            spacing: 6.0,
-            menu_width: 100.0,
-            tool_width: 30.0,
-            crop_width: 30.0,
-            icon_width: 30.0,
+            spacing: 4.0,
+            menu_width: 104.0,
+            tool_width: 28.0,
+            crop_width: 28.0,
+            icon_width: 28.0,
             copy_width: 72.0,
-            copy_copied_width: 100.0,
-            save_as_width: 134.0,
+            copy_copied_width: 112.0,
+            save_as_width: 140.0,
             save_width: 84.0,
         }
     }
@@ -4496,7 +4718,7 @@ mod rc12_top_bar_tests {
         assert!(layout.save_as_width >= 140.0 + TOP_BAR_BUTTON_PADDING);
         // Tombol lain tidak diukur (0) tetap pada anggaran semula.
         assert_eq!(layout.save_width, 84.0);
-        assert_eq!(layout.menu_width, 100.0);
+        assert_eq!(layout.menu_width, 104.0);
     }
 
     #[test]
@@ -4550,7 +4772,7 @@ mod rc10_tests {
         // S240 persis: 992 isi 972, Simpan utuh termasuk tersalin.
         let layout = EditorTopBarLayout::for_available_width(972.0);
         assert!(layout.compact);
-        assert!(layout.spacing >= 6.0);
+        assert!(layout.spacing >= 4.0);
         assert!(layout.required_content_width(true) <= 972.0);
     }
 
@@ -4983,67 +5205,85 @@ impl EditorDocument {
         }
     }
 
-    fn objects_to_base(&self, geometry: Geometry) -> Vec<EditorObject> {
-        let (base_width, base_height) = (self.base_width, self.base_height);
-        self.state
-            .objects
-            .iter()
-            .map(|object| EditorObject {
-                id: object.id,
-                shape: object.shape.map_points(&|point| {
-                    doc_point_to_base(
-                        point,
-                        geometry.crop,
-                        geometry.rotation,
-                        geometry.flip_h,
-                        geometry.flip_v,
-                        base_width,
-                        base_height,
-                    )
-                }),
-                color: object.color,
-                thickness: object.thickness,
-                rotation_deg: object.rotation_deg,
-            })
-            .collect()
-    }
-
-    fn objects_from_base(
-        &self,
-        objects: Vec<EditorObject>,
-        geometry: Geometry,
-    ) -> Vec<EditorObject> {
-        let (base_width, base_height) = (self.base_width, self.base_height);
-        objects
-            .into_iter()
-            .map(|object| EditorObject {
-                id: object.id,
-                shape: object.shape.map_points(&|point| {
-                    base_point_to_doc(
-                        point,
-                        geometry.crop,
-                        geometry.rotation,
-                        geometry.flip_h,
-                        geometry.flip_v,
-                        base_width,
-                        base_height,
-                    )
-                }),
-                color: object.color,
-                thickness: object.thickness,
-                rotation_deg: object.rotation_deg,
-            })
-            .collect()
-    }
-
-    /// Terapkan perubahan geometri dokumen dan bawa anotasi ikut bergerak.
+    /// Apply a document geometry change (crop / rotate / flip) and
+    /// carry every annotation with the image content.
+    ///
+    /// The relative transform is doc-before -> base -> doc-after, an
+    /// orthogonal map. Points map directly, but two things need
+    /// more than point mapping:
+    /// - Text: only its anchor used to move, so a flipped label
+    ///   landed a whole text-width off (partly off-canvas) and a
+    ///   rotated label kept reading horizontally. The text box
+    ///   centre is mapped instead and the anchor rebuilt from the
+    ///   unchanged extent, so the box stays glued to its content.
+    /// - `rotation_deg`: the object's own direction is mapped
+    ///   through the same transform (rotate adds 90/180/270, flip H
+    ///   mirrors to 180-deg, flip V to -deg), instead of being
+    ///   copied unchanged. Censor regions stay axis-aligned at 0:
+    ///   their rect corners already encode the new geometry.
     fn remap_objects(&mut self, apply: impl FnOnce(&mut EditorDocument)) {
         let before = self.geometry();
-        let base = self.objects_to_base(before);
         self.record_history();
         apply(self);
         let after = self.geometry();
-        self.state.objects = self.objects_from_base(base, after);
+        let (base_width, base_height) = (self.base_width, self.base_height);
+        let map = |point: Point| -> Point {
+            let base = doc_point_to_base(
+                point,
+                before.crop,
+                before.rotation,
+                before.flip_h,
+                before.flip_v,
+                base_width,
+                base_height,
+            );
+            base_point_to_doc(
+                base,
+                after.crop,
+                after.rotation,
+                after.flip_h,
+                after.flip_v,
+                base_width,
+                base_height,
+            )
+        };
+        // Linear part of the relative transform, from basis vectors.
+        let origin = map(Point::new(0.0, 0.0));
+        let axis_x = {
+            let p = map(Point::new(1.0, 0.0));
+            Point::new(p.x - origin.x, p.y - origin.y)
+        };
+        let axis_y = {
+            let p = map(Point::new(0.0, 1.0));
+            Point::new(p.x - origin.x, p.y - origin.y)
+        };
+        for object in &mut self.state.objects {
+            object.shape = match &object.shape {
+                Shape::Text {
+                    position,
+                    text,
+                    font_size,
+                    background,
+                    style,
+                } => {
+                    let (w, h) = text_extent(text, *font_size);
+                    let centre = map(Point::new(position.x + w / 2.0, position.y + h / 2.0));
+                    Shape::Text {
+                        position: Point::new(centre.x - w / 2.0, centre.y - h / 2.0),
+                        text: text.clone(),
+                        font_size: *font_size,
+                        background: *background,
+                        style: *style,
+                    }
+                }
+                shape => shape.map_points(&map),
+            };
+            object.rotation_deg = if object.is_censor() {
+                0.0
+            } else {
+                transform_direction_deg(object.rotation_deg, axis_x, axis_y)
+            };
+        }
     }
 }
 
@@ -5263,5 +5503,269 @@ mod rc12_constrain_tests {
         for tool in [EditorTool::Pen, EditorTool::Highlighter] {
             assert_eq!(ToolSettings::constrain_drag(tool, start, raw, true), raw);
         }
+    }
+}
+
+#[cfg(test)]
+mod batch12_14_tests {
+    use super::*;
+
+    fn text_shape(x: f32, y: f32) -> Shape {
+        Shape::Text {
+            position: Point::new(x, y),
+            text: "Halo".to_string(),
+            font_size: 20.0,
+            background: None,
+            style: TextStyle::default(),
+        }
+    }
+
+    #[test]
+    fn text_box_flips_as_a_box_not_an_anchor() {
+        // Audit example: text at x=10 in a 100 px canvas must land
+        // with its whole box mirrored, not start at x=90.
+        let mut doc = EditorDocument::new(100, 100);
+        doc.add_object(text_shape(10.0, 10.0), Color::BLACK, 1.0);
+        let (w, _) = text_extent("Halo", 20.0);
+        doc.toggle_flip_horizontal();
+        let object = &doc.objects()[0];
+        let bounds = object.unrotated_bounds();
+        assert!(
+            (bounds.right() - (100.0 - 10.0 + 1.0)).abs() < 0.01,
+            "right edge {} should mirror the old left edge",
+            bounds.right()
+        );
+        assert!(bounds.x >= 0.0 && bounds.right() <= 101.0);
+        assert!((bounds.width - (w + 2.0)).abs() < 0.01);
+        // Direction mirrors too: reading direction now points left.
+        assert_eq!(object.rotation_deg, 180.0);
+        // Flipping back restores position and direction exactly.
+        doc.toggle_flip_horizontal();
+        let object = &doc.objects()[0];
+        assert_eq!(object.rotation_deg, 0.0);
+        assert!((object.unrotated_bounds().x - 9.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn text_rotates_with_document_and_keeps_centre() {
+        let mut doc = EditorDocument::new(100, 50);
+        doc.add_object(text_shape(10.0, 10.0), Color::BLACK, 1.0);
+        let (w, h) = text_extent("Halo", 20.0);
+        let centre_before = Point::new(10.0 + w / 2.0, 10.0 + h / 2.0);
+        doc.rotate_cw();
+        let object = &doc.objects()[0];
+        assert_eq!(object.rotation_deg, 90.0);
+        // Centre maps like any point: (x, y) -> (50 - y, x).
+        let centre = object.center();
+        assert!((centre.x - (50.0 - centre_before.y)).abs() < 0.01);
+        assert!((centre.y - centre_before.x).abs() < 0.01);
+        // Rotated AABB swaps width/height.
+        let aabb = object.bounds();
+        assert!((aabb.width - (h + 2.0)).abs() < 0.01);
+        assert!((aabb.height - (w + 2.0)).abs() < 0.01);
+    }
+
+    #[test]
+    fn object_rotation_deg_follows_document_transforms() {
+        let mut doc = EditorDocument::new(100, 100);
+        doc.add_object(
+            Shape::Rectangle {
+                rect: RectF::new(10.0, 10.0, 40.0, 20.0),
+                filled: false,
+            },
+            Color::RED,
+            2.0,
+        );
+        assert!(doc.rotate_selected(30.0, false));
+        doc.rotate_cw();
+        assert_eq!(doc.objects()[0].rotation_deg, 120.0);
+        doc.toggle_flip_horizontal();
+        assert_eq!(doc.objects()[0].rotation_deg, 60.0); // 180 - 120
+        doc.toggle_flip_vertical();
+        assert_eq!(doc.objects()[0].rotation_deg, 300.0); // -60
+        doc.rotate_ccw();
+        assert_eq!(doc.objects()[0].rotation_deg, 210.0);
+    }
+
+    #[test]
+    fn censor_rotation_stays_zero_and_unoffered() {
+        let mut doc = EditorDocument::new(100, 100);
+        doc.add_object(
+            Shape::Blur {
+                rect: RectF::new(10.0, 10.0, 40.0, 20.0),
+                radius: 8,
+            },
+            Color::BLACK,
+            1.0,
+        );
+        assert!(!doc.rotate_selected(45.0, false));
+        assert!(!doc.set_selected_rotation_live(45.0, false));
+        doc.rotate_cw();
+        assert_eq!(doc.objects()[0].rotation_deg, 0.0);
+        // Rect corners still remap: 40x20 becomes 20x40.
+        let bounds = doc.objects()[0].unrotated_bounds();
+        assert!((bounds.width - 22.0).abs() < 0.01);
+        assert!((bounds.height - 42.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn rotated_hit_test_and_selection() {
+        let mut doc = EditorDocument::new(200, 200);
+        let id = doc.add_object(
+            Shape::Rectangle {
+                rect: RectF::new(50.0, 90.0, 100.0, 20.0),
+                filled: true,
+            },
+            Color::RED,
+            1.0,
+        );
+        assert!(doc.rotate_selected(90.0, false));
+        // Visual bar is now vertical around x=100: a point near the
+        // top end hits, the old horizontal end misses.
+        assert_eq!(doc.select_at(Point::new(100.0, 55.0)), Some(id));
+        assert_eq!(doc.select_at(Point::new(55.0, 100.0)), None);
+        let object = &doc.objects()[0];
+        assert!(object.contains_point(Point::new(100.0, 145.0), 0.0));
+        assert!(!object.contains_point(Point::new(145.0, 100.0), 0.0));
+    }
+
+    #[test]
+    fn set_flip_noop_records_no_history() {
+        let mut doc = EditorDocument::new(100, 100);
+        doc.add_object(text_shape(10.0, 10.0), Color::BLACK, 1.0);
+        let before = doc.revision();
+        doc.set_flip(false, false);
+        assert_eq!(doc.revision(), before);
+        doc.set_scale(1.0);
+        doc.set_padding(Padding::default());
+        assert_eq!(doc.revision(), before);
+    }
+
+    #[test]
+    fn resize_ctrl_snaps_and_shift_is_symmetric() {
+        let bounds = RectF::new(0.0, 0.0, 100.0, 50.0);
+        let anchor = Point::new(0.0, 0.0);
+        let start = Point::new(100.0, 50.0);
+        // Plain drag: exact factors, opposite corner anchored.
+        let (fx, fy, a) = resize_factors(
+            4,
+            start,
+            Point::new(137.0, 63.0),
+            anchor,
+            bounds,
+            false,
+            false,
+        );
+        assert!((fx - 1.37).abs() < 0.001 && (fy - 1.26).abs() < 0.001);
+        assert_eq!(a, anchor);
+        // Ctrl: resulting size snaps to a 5 px grid (135 x 65).
+        let (fx, fy, _) = resize_factors(
+            4,
+            start,
+            Point::new(137.0, 63.0),
+            anchor,
+            bounds,
+            true,
+            false,
+        );
+        assert!((100.0 * fx - 135.0).abs() < 0.01);
+        assert!((50.0 * fy - 65.0).abs() < 0.01);
+        // Shift: centre anchored, both sides grow equally.
+        let (fx, fy, a) = resize_factors(
+            4,
+            start,
+            Point::new(150.0, 75.0),
+            anchor,
+            bounds,
+            false,
+            true,
+        );
+        assert_eq!(a, bounds.center());
+        assert!((fx - 2.0).abs() < 0.001 && (fy - 2.0).abs() < 0.001);
+        // Edge handle locks the other axis.
+        let (fx, fy, _) = resize_factors(
+            1,
+            Point::new(50.0, 0.0),
+            Point::new(50.0, -25.0),
+            Point::new(50.0, 50.0),
+            bounds,
+            false,
+            false,
+        );
+        assert_eq!(fx, 1.0);
+        assert!((fy - 1.5).abs() < 0.001);
+    }
+
+    #[test]
+    fn pan_clamp_keeps_image_visible() {
+        // 800x600 canvas, 400x300 image, 64 px must stay visible.
+        let (x, y) = clamp_pan((10_000.0, -10_000.0), (800.0, 600.0), (400.0, 300.0), 64.0);
+        // Origin x = 200 + pan <= 800 - 64; origin y = 150 + pan >= 64 - 300.
+        assert!((200.0 + x - 736.0).abs() < 0.01);
+        assert!((150.0 + y - (64.0 - 300.0)).abs() < 0.01);
+        assert_eq!(
+            clamp_pan((10.0, -5.0), (800.0, 600.0), (400.0, 300.0), 64.0),
+            (10.0, -5.0)
+        );
+    }
+
+    #[test]
+    fn top_bar_992_fits_measured_indonesian_labels() {
+        // Realistic galley widths at 14.5/15 px for the Indonesian
+        // labels; widened buttons must still fit 972 px content
+        // after shrink_to_fit, with Save fully visible.
+        let mut layout = EditorTopBarLayout::for_available_width(972.0);
+        layout.widen_to_fit(TopBarLabelWidths {
+            menu: 86.0,
+            save: 52.0,
+            save_as: 128.0,
+            copy: 42.0,
+            copied: 98.0,
+        });
+        layout.shrink_to_fit(972.0);
+        assert!(
+            layout.required_content_width(true) <= 972.0,
+            "needs {}",
+            layout.required_content_width(true)
+        );
+        assert!(layout.save_as_width >= 128.0 + TOP_BAR_BUTTON_PADDING);
+        assert!(layout.tool_width >= 24.0);
+    }
+
+    #[test]
+    fn text_and_stamp_scale_use_geometric_mean() {
+        let mut shape = text_shape(0.0, 0.0);
+        shape.scale(Point::new(0.0, 0.0), 4.0, 1.0);
+        match shape {
+            Shape::Text { font_size, .. } => assert!((font_size - 40.0).abs() < 0.01),
+            _ => panic!("text"),
+        }
+        let mut stamp = Shape::Stamp {
+            center: Point::new(10.0, 10.0),
+            radius: 20.0,
+            kind: StampKind::Check,
+        };
+        stamp.scale(Point::new(0.0, 0.0), 4.0, 1.0);
+        match stamp {
+            Shape::Stamp { radius, .. } => assert!((radius - 40.0).abs() < 0.01),
+            _ => panic!("stamp"),
+        }
+    }
+
+    #[test]
+    fn direction_transform_matches_audit_formulas() {
+        // Flip H linear part, flip V, rotate CW.
+        assert_eq!(
+            transform_direction_deg(30.0, Point::new(-1.0, 0.0), Point::new(0.0, 1.0)),
+            150.0
+        );
+        assert_eq!(
+            transform_direction_deg(30.0, Point::new(1.0, 0.0), Point::new(0.0, -1.0)),
+            330.0
+        );
+        assert_eq!(
+            transform_direction_deg(30.0, Point::new(0.0, 1.0), Point::new(-1.0, 0.0)),
+            120.0
+        );
     }
 }

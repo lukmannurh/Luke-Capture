@@ -1,11 +1,11 @@
 #ifndef AppVersion
-  #define AppVersion "2.0.0-rc10"
+  #define AppVersion "2.0.0-rc15"
 #endif
 ; Versi numerik x.x.x.x untuk VersionInfoVersion (AppVersion boleh
 ; mengandung suffix -rcN). build-release-assets.ps1 menghitungnya:
 ; 2.0.0-rc10 -> 2.0.0.10.
 #ifndef AppVersionNumeric
-  #define AppVersionNumeric "2.0.0.10"
+  #define AppVersionNumeric "2.0.0.15"
 #endif
 #ifndef SourceDir
   #define SourceDir "..\dist"
@@ -24,7 +24,7 @@
 AppId={{7F3D2E4A-9B61-4C2D-8E5A-1A2B3C4D5E6F}
 ; Sama persis dengan mutex single-instance di aplikasi; installer tahu
 ; aplikasi sedang berjalan dan CloseApplications menutupnya dengan rapi.
-AppMutex=Local\LukeCapture.Tray.SingleInstance
+AppMutex=Local\LukeCapture.Tray.SingleInstance,Local\LukeCapture.Hub.SingleInstance
 AppName={#AppName}
 AppVersion={#AppVersion}
 AppPublisher={#AppPublisher}
@@ -212,17 +212,25 @@ begin
 end;
 
 function InitializeSetup: Boolean;
+var
+  MsiInstalled: Cardinal;
 begin
   WasUpgradeInstall := IsUpgradeInstall;
   Result := True;
-  { RC12 B09-N7: AppMutex hanya memuat mutex tray. Jendela Hub
-    memakai mutex sendiri, jadi instalasi bisa berjalan saat Hub
-    terbuka dan berkas terkunci. Periksa keduanya di sini. }
-  if CheckForMutexes('Local\LukeCapture.Hub.SingleInstance') then
+  { AppMutex now lists both the tray and Hub mutexes, and
+    CloseApplications closes the running app. The old manual Hub
+    check aborted before CloseApplications could run, which broke
+    silent updates while the Hub was open. }
+  { One uninstall entry only: refuse to install over an MSI
+    installation. The MSI package records Software\LukeCapture;
+    the user uninstalls that first, keeping config and media. }
+  if (not WasUpgradeInstall) and
+     RegQueryDWordValue(HKCU, 'Software\LukeCapture', 'installed', MsiInstalled) and
+     (MsiInstalled = 1) then
   begin
     MsgBox(PickText(
-      'Luke Capture sedang berjalan. Tutup aplikasi dulu, lalu jalankan pemasangan lagi.',
-      'Luke Capture is running. Close the application, then run the installer again.'),
+      'Luke Capture terpasang lewat MSI. Copot instalasi MSI dulu, lalu jalankan pemasangan ini. Konfigurasi dan hasil Anda tidak dihapus.',
+      'Luke Capture is installed through MSI. Uninstall the MSI installation first, then run this installer. Your configuration and results are kept.'),
       mbError, MB_OK);
     Result := False;
   end;
@@ -261,12 +269,32 @@ begin
     (Copy(Lower, Length(Lower) - 19, 20) = '\program files (x86)');
 end;
 
+{ Probe with a name that does not exist yet: an existing file with
+  a predictable probe name is never truncated or deleted. }
+function WriteProbe(const Dir: String): Boolean;
+var
+  ProbeFile: String;
+  I: Integer;
+begin
+  Result := False;
+  for I := 0 to 99 do
+  begin
+    ProbeFile := AddBackslash(Dir) + '.luke-capture-write-probe-' + IntToStr(I);
+    if not FileExists(ProbeFile) then
+    begin
+      Result := SaveStringToFile(ProbeFile, 'probe', False);
+      if Result then
+        DeleteFile(ProbeFile);
+      Exit;
+    end;
+  end;
+end;
+
 { Uji tulis nyata pada leluhur terdekat yang sudah ada (folder
   instalasi sendiri mungkin belum dibuat pada instalasi baru). }
 function InstallDirWritable(const Path: String): Boolean;
 var
   Dir: String;
-  ProbeFile: String;
 begin
   Dir := RemoveBackslashUnlessRoot(Path);
   while (Dir <> '') and (not DirExists(Dir)) do
@@ -274,10 +302,7 @@ begin
   Result := False;
   if Dir = '' then
     Exit;
-  ProbeFile := AddBackslash(Dir) + '.luke-capture-write-probe';
-  Result := SaveStringToFile(ProbeFile, 'probe', False);
-  if Result then
-    DeleteFile(ProbeFile);
+  Result := WriteProbe(Dir);
 end;
 
 procedure CurPageChanged(CurPageID: Integer);
@@ -308,16 +333,14 @@ end;
 function NextButtonClick(CurPageID: Integer): Boolean;
 var
   CapturesDir: String;
-  ProbeFile: String;
 begin
   Result := True;
   if (MediaPage <> nil) and (CurPageID = MediaPage.ID) and
      (MediaPage.SelectedValueIndex = 0) then
   begin
     CapturesDir := AddBackslash(WizardDirValue) + 'Captures';
-    ProbeFile := CapturesDir + '\.luke-capture-write-probe';
     if (not ForceDirectories(CapturesDir)) or
-       (not SaveStringToFile(ProbeFile, 'probe', False)) then
+       (not WriteProbe(CapturesDir)) then
     begin
       MsgBox(PickText(
         'Folder instalasi tidak dapat ditulis tanpa Admin, jadi Captures di folder instalasi tidak dapat dipakai. Pilih Pictures\Luke Capture atau ubah lokasi instalasi.',
@@ -326,7 +349,6 @@ begin
       Result := False;
       Exit;
     end;
-    DeleteFile(ProbeFile);
     CreatedMediaDir := CapturesDir;
   end;
 end;
@@ -364,8 +386,10 @@ end;
 function RunValueTarget(const Value: String): String;
 var
   Tail: String;
+  Lower: String;
   EndQuote: Integer;
-  SpacePos: Integer;
+  SearchFrom: Integer;
+  ExePos: Integer;
 begin
   Result := '';
   if Length(Value) = 0 then
@@ -378,16 +402,30 @@ begin
       Result := Copy(Tail, 1, EndQuote - 1);
     Exit;
   end;
-  SpacePos := Pos(' ', Value);
-  if SpacePos > 0 then
-    Result := Copy(Value, 1, SpacePos - 1)
-  else
-    Result := Value;
+  { Unquoted with spaces: the target ends at its .exe, not at the
+    first space. Truncating at the first space made another
+    program's value look like a missing file and deleted it. }
+  Lower := Lowercase(Value);
+  SearchFrom := 1;
+  while SearchFrom <= Length(Lower) do
+  begin
+    ExePos := Pos('.exe', Copy(Lower, SearchFrom, Length(Lower) - SearchFrom + 1));
+    if ExePos = 0 then
+      Break;
+    ExePos := SearchFrom + ExePos - 1;
+    if (ExePos + 4 > Length(Value)) or (Value[ExePos + 4] = ' ') then
+    begin
+      Result := Copy(Value, 1, ExePos + 3);
+      Exit;
+    end;
+    SearchFrom := ExePos + 4;
+  end;
+  Result := Value;
 end;
 
-{ Hapus Run\LukeCapture hanya bila exe yang ditunjuk sudah tidak ada
-  atau memang exe produk ini. Nilai milik produk lain yang masih
-  terpasang dibiarkan. }
+{ Remove Run\LukeCapture only when it belongs to this install:
+  it points at this exe, or at a LukeCapture.exe that no longer
+  exists. Another program's value is kept, existing or not. }
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   RunValue: String;
@@ -398,8 +436,9 @@ begin
   if not RegQueryStringValue(HKCU, RunKey, 'LukeCapture', RunValue) then
     Exit;
   Target := RunValueTarget(RunValue);
-  if (Target = '') or (not FileExists(Target)) or
-     (CompareText(Target, ExpandConstant('{app}\{#AppExeName}')) = 0) then
+  if (CompareText(Target, ExpandConstant('{app}\{#AppExeName}')) = 0) or
+     ((CompareText(ExtractFileName(Target), '{#AppExeName}') = 0) and
+      (not FileExists(Target))) then
   begin
     if RegDeleteValue(HKCU, RunKey, 'LukeCapture') then
       Log('Run\LukeCapture dicabut: ' + RunValue)
@@ -407,7 +446,7 @@ begin
       Log('Run\LukeCapture gagal dicabut: ' + RunValue);
   end
   else
-    Log('Run\LukeCapture dibiarkan, menunjuk exe lain yang masih ada: ' + Target);
+    Log('Run\LukeCapture dibiarkan, menunjuk exe lain: ' + Target);
 end;
 
 { RC10: wizard dibatalkan -> folder Captures kosong yang
@@ -487,5 +526,12 @@ begin
     Log('LukeCapture media config: output default diserahkan ke FOLDERID_Pictures aplikasi');
   Log('LukeCapture media config: menulis ' + ConfigPath +
     ' language=' + LanguageCode);
-  SaveStringToFile(ConfigPath, ConfigText, False);
+  if not SaveStringToFile(ConfigPath, ConfigText, False) then
+  begin
+    Log('LukeCapture media config: GAGAL menulis ' + ConfigPath);
+    MsgBox(PickText(
+      'Konfigurasi awal tidak dapat ditulis ke folder instalasi. Luke Capture tetap terpasang dan akan memakai pengaturan bawaan; periksa izin folder instalasi.',
+      'The initial configuration could not be written to the install folder. Luke Capture is installed and will use default settings; check the install folder permissions.'),
+      mbError, MB_OK);
+  end;
 end;

@@ -11,7 +11,8 @@ use crate::editor_video::windows_audio_preview::AudioPreview;
 use crate::editor_video::windows_export::{audio_peaks, export_gif_native, export_mp4_native};
 use crate::editor_video::windows_reader::SourceReader;
 use crate::editor_video::{
-    PlaybackSpeed, TimeRange, TimelineState, VideoEdit, format_mm_ss, same_path, segment_at,
+    PlaybackSpeed, TimeRange, TimelineState, VideoEdit, duration_from_hns, format_mm_ss,
+    same_path, segment_at,
 };
 use crate::encode::{
     CommandSpec, LosslessTrimRequest, RemuxKind, RemuxRequest, WebmRequest, ffmpeg_candidates,
@@ -65,6 +66,9 @@ struct CropDrag {
     mode: CropDragMode,
     start_pointer: egui::Pos2,
     start_crop: SourceRect,
+    /// Undo snapshot is taken lazily on the first real change,
+    /// not on drag start / entering crop mode.
+    undo_taken: bool,
 }
 
 pub struct VideoEditorApp {
@@ -117,6 +121,13 @@ pub struct VideoEditorApp {
     /// Status kegagalan audio hanya ditampilkan sekali agar
     /// tidak menimpa toast aksi lain berulang-ulang.
     audio_error_shown: bool,
+    /// Floating toast overlay mirroring the latest status.
+    toast: Option<(String, Instant)>,
+    last_status_seen: String,
+    /// Playhead position when audio was paused, for resume.
+    audio_paused_at: Option<Duration>,
+    last_volume_change: Option<Instant>,
+    trim_undo_taken: bool,
 }
 
 impl VideoEditorApp {
@@ -185,7 +196,7 @@ impl VideoEditorApp {
                         for _ in 0..8 {
                             match reader.next_sample() {
                                 Ok(Some((timestamp, frame))) => {
-                                    let at = Duration::from_nanos(timestamp.max(0) as u64 * 100);
+                                    let at = duration_from_hns(timestamp);
                                     decoder_pos = Some(at);
                                     if at + Duration::from_millis(15) >= time {
                                         decoded = Some(Ok(frame));
@@ -214,6 +225,10 @@ impl VideoEditorApp {
                             result
                         }
                     };
+                    // Proxy preview: cap the texture width so
+                    // scrubbing a 4K source does not upload
+                    // full-resolution frames every request.
+                    let frame = frame.map(|image| image.downscale_max_width(1280));
                     if preview_tx.send(PreviewMsg::Frame(id, frame)).is_err() {
                         break;
                     }
@@ -326,6 +341,11 @@ impl VideoEditorApp {
             audio_preview: None,
             last_audio_resync: None,
             audio_error_shown: false,
+            toast: None,
+            last_status_seen: String::new(),
+            audio_paused_at: None,
+            last_volume_change: None,
+            trim_undo_taken: false,
         })
     }
 
@@ -334,12 +354,32 @@ impl VideoEditorApp {
     }
 
     fn push_undo(&mut self) {
+        // Dedupe: pushing a state identical to the top entry
+        // (same speed re-clicked, click without drag, entering
+        // crop mode) must not create a phantom undo step.
+        if self
+            .undo_stack
+            .last()
+            .is_some_and(|(edit, splits)| *edit == self.edit && *splits == self.split_points)
+        {
+            return;
+        }
         self.undo_stack
             .push((self.edit.clone(), self.split_points.clone()));
         if self.undo_stack.len() > 50 {
             self.undo_stack.remove(0);
         }
         self.redo_stack.clear();
+    }
+
+    /// After undo/redo the playhead may sit in a removed range
+    /// or outside the restored trim; snap it before audio or
+    /// preview use it.
+    fn snap_playhead_to_kept(&mut self) {
+        self.playhead = self
+            .edit
+            .snap_to_kept(self.playhead.clamp(self.edit.trim_start, self.edit.trim_end));
+        self.request_frame(true);
     }
 
     fn undo(&mut self) {
@@ -352,6 +392,7 @@ impl VideoEditorApp {
             self.edit = edit;
             self.split_points = splits;
             self.status = self.t("Undo berhasil.", "Undo done.").to_string();
+            self.snap_playhead_to_kept();
             self.restart_audio_if_playing();
         }
     }
@@ -366,6 +407,7 @@ impl VideoEditorApp {
             self.edit = edit;
             self.split_points = splits;
             self.status = self.t("Redo berhasil.", "Redo done.").to_string();
+            self.snap_playhead_to_kept();
             self.restart_audio_if_playing();
         }
     }
@@ -394,7 +436,12 @@ impl VideoEditorApp {
             }
             return;
         }
-        match AudioPreview::start(&self.source, self.playhead, self.volume_percent()) {
+        match AudioPreview::start_with_speed(
+            &self.source,
+            self.playhead,
+            self.volume_percent(),
+            self.edit.speed.factor(),
+        ) {
             Ok(preview) => {
                 self.audio_preview = Some(preview);
                 self.audio_error_shown = false;
@@ -416,6 +463,7 @@ impl VideoEditorApp {
     }
 
     fn pause_audio_preview(&mut self) {
+        self.audio_paused_at = Some(self.playhead);
         if let Some(preview) = &mut self.audio_preview {
             preview.pause();
         }
@@ -527,10 +575,25 @@ impl VideoEditorApp {
             } else if jumped_removed {
                 // Audio ikut melompat melewati bagian terhapus.
                 self.sync_audio_to_playhead();
+            } else if self.audio_preview.as_ref().is_some_and(|p| p.ended()) {
+                // Audio ended/failed early: stop drift-seeking
+                // it, surface once, keep video playing silently.
+                self.audio_preview = None;
+                if !self.audio_error_shown
+                    && self.playhead + Duration::from_secs(1) < self.edit.trim_end
+                {
+                    self.audio_error_shown = true;
+                    self.status = self
+                        .t(
+                            "Audio pratinjau berhenti; video tetap berjalan tanpa suara.",
+                            "Preview audio stopped; video keeps running silently.",
+                        )
+                        .to_string();
+                }
             } else if let Some(preview) = &self.audio_preview {
-                // Jaga sinkron: kecepatan preview ≠1x membuat
-                // audio (selalu 1x) bergeser dari playhead;
-                // selisih >0,5 detik di-seek ulang ke playhead.
+                // Jaga sinkron: selisih >0,5 detik di-seek ulang
+                // ke playhead (audio kini ikut kecepatan edit,
+                // jadi ini hanya jaring pengaman).
                 let drift = preview.position().abs_diff(self.playhead);
                 let cooldown_done = self
                     .last_audio_resync
@@ -634,8 +697,8 @@ impl VideoEditorApp {
                                 "{} {} ({})",
                                 crate::app::pick(
                                     &language,
-                                    "✓ Video berhasil disimpan:",
-                                    "✓ Video saved successfully:"
+                                    "Video berhasil disimpan:",
+                                    "Video saved successfully:"
                                 ),
                                 output.display(),
                                 crate::app::pick(
@@ -649,8 +712,8 @@ impl VideoEditorApp {
                                 "{} {}",
                                 crate::app::pick(
                                     &language,
-                                    "✓ Video berhasil disimpan:",
-                                    "✓ Video saved successfully:"
+                                    "Video berhasil disimpan:",
+                                    "Video saved successfully:"
                                 ),
                                 output.display()
                             )
@@ -664,8 +727,8 @@ impl VideoEditorApp {
                             "{} {}",
                             crate::app::pick(
                                 &language,
-                                "✓ Video berhasil disimpan:",
-                                "✓ Video saved successfully:"
+                                "Video berhasil disimpan:",
+                                "Video saved successfully:"
                             ),
                             output.display()
                         )
@@ -849,27 +912,62 @@ impl VideoEditorApp {
         }
     }
 
+    /// Spawn another Luke Capture mode and report failure.
+    /// The shared helper only logs/shows a box and returns
+    /// nothing, so the editor closed even when the next window
+    /// never opened. Here the editor stays open on failure.
+    fn spawn_mode(&mut self, mode: &str, arguments: &[&str]) -> bool {
+        let result = std::env::current_exe().and_then(|exe| {
+            let mut command = std::process::Command::new(exe);
+            command.arg(mode);
+            for argument in arguments {
+                if !argument.is_empty() {
+                    command.arg(argument);
+                }
+            }
+            command.spawn()
+        });
+        match result {
+            Ok(child) => {
+                assign_child_to_supervisor_job(&child);
+                true
+            }
+            Err(error) => {
+                self.status = format!(
+                    "{} {mode}: {error}",
+                    self.t("Gagal membuka", "Could not open")
+                );
+                false
+            }
+        }
+    }
+
     fn go_back(&mut self, ctx: &egui::Context) {
-        self.audio_preview = None;
-        self.playing = false;
         let path = self.source.display().to_string();
-        if self.from_review {
+        let spawned = if self.from_review {
             if self.saved {
-                crate::app::windows::spawn_mode_args_list("--review", &[&path, "--saved"]);
+                self.spawn_mode("--review", &[&path, "--saved"])
             } else {
-                crate::app::windows::spawn_mode_args_list("--review", &[&path]);
+                self.spawn_mode("--review", &[&path])
             }
         } else {
-            crate::app::windows::spawn_mode_args_list("--hub", &[]);
+            self.spawn_mode("--hub", &[])
+        };
+        if !spawned {
+            return;
         }
+        self.audio_preview = None;
+        self.playing = false;
         self.finished = true;
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
 
     fn go_home(&mut self, ctx: &egui::Context) {
+        if !self.spawn_mode("--hub", &[]) {
+            return;
+        }
         self.audio_preview = None;
         self.playing = false;
-        crate::app::windows::spawn_mode_args_list("--hub", &[]);
         self.finished = true;
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
@@ -1074,11 +1172,9 @@ impl VideoEditorApp {
         // Baris transport: Play/Pause besar, waktu mm:ss,
         // volume/mute hasil export.
         ui.horizontal(|ui| {
-            let play_label = if self.playing { "❚❚" } else { "▶" };
-            // RC14: tombol putar bulat, seperti pemutar video.
-            // `Button` bawaan egui selalu persegi, itu yang membuat
-            // baris transport terasa kaku.
-            if round_transport_button(ui, play_label, 46.0)
+            // Vector play/pause drawn with the painter; the
+            // Unicode glyphs risk tofu boxes on some fonts.
+            if round_transport_button(ui, self.playing, 46.0)
                 .on_hover_text(if self.playing {
                     self.t("Jeda", "Pause")
                 } else {
@@ -1088,16 +1184,7 @@ impl VideoEditorApp {
             {
                 self.toggle_play();
             }
-            let output_time = self
-                .edit
-                .source_to_output(self.playhead)
-                .unwrap_or_else(|| {
-                    if self.playhead <= self.edit.trim_start {
-                        Duration::ZERO
-                    } else {
-                        self.edit.output_duration()
-                    }
-                });
+            let output_time = self.edit.source_to_output_nearest(self.playhead);
             ui.label(
                 egui::RichText::new(format!(
                     "{} / {}",
@@ -1127,6 +1214,21 @@ impl VideoEditorApp {
                             self.volume_undo_taken = false;
                         }
                         if percent != before {
+                            // Keyboard changes never fire
+                            // drag_stopped, so the undo flag
+                            // would stay set forever and later
+                            // changes would lose their snapshot.
+                            // Coalesce bursts within 800 ms,
+                            // then take a fresh snapshot.
+                            let now = Instant::now();
+                            if self.volume_undo_taken
+                                && self.last_volume_change.is_some_and(|at| {
+                                    now.duration_since(at) > Duration::from_millis(800)
+                                })
+                            {
+                                self.volume_undo_taken = false;
+                            }
+                            self.last_volume_change = Some(now);
                             if !self.volume_undo_taken {
                                 self.push_undo();
                                 self.volume_undo_taken = true;
@@ -1177,9 +1279,22 @@ impl VideoEditorApp {
             self.playhead = snapped;
             self.playing = true;
             self.last_tick = None;
-            // RC11: Play memulai audio nyata dari playhead
-            // (waktu sumber), bukan hanya frame video.
-            self.start_audio_preview();
+            // Resume the paused preview when the playhead has
+            // not moved; otherwise start fresh from the
+            // playhead (source time).
+            let can_resume = self.audio_preview.is_some()
+                && self.audio_paused_at == Some(self.playhead)
+                && !self.audio_preview.as_ref().is_some_and(|p| p.ended());
+            if can_resume {
+                if let Some(preview) = &mut self.audio_preview {
+                    preview.set_volume(self.volume_percent());
+                    preview.set_speed(self.edit.speed.factor());
+                    preview.resume();
+                }
+            } else {
+                self.start_audio_preview();
+            }
+            self.audio_paused_at = None;
         }
     }
 
@@ -1284,11 +1399,13 @@ impl VideoEditorApp {
             if mode == CropDragMode::Move && !crop_rect.contains(pointer) {
                 self.crop_drag = None;
             } else {
-                self.push_undo();
+                // No undo snapshot yet: a click without a real
+                // crop change must not create an undo step.
                 self.crop_drag = Some(CropDrag {
                     mode,
                     start_pointer: pointer,
                     start_crop: crop,
+                    undo_taken: false,
                 });
             }
         }
@@ -1362,12 +1479,23 @@ impl VideoEditorApp {
             top = top.clamp(0, (self.source_height as i32 - height).max(0));
             left -= left % 2;
             top -= top % 2;
-            let _ = self.edit.set_crop(Some(SourceRect {
+            let new_crop = SourceRect {
                 x: left,
                 y: top,
                 width: width as u32,
                 height: height as u32,
-            }));
+            };
+            if self.edit.crop != Some(new_crop) {
+                if !self.crop_drag.as_ref().is_some_and(|drag| drag.undo_taken) {
+                    self.push_undo();
+                    if let Some(drag) = &mut self.crop_drag {
+                        drag.undo_taken = true;
+                    }
+                }
+                if let Err(error) = self.edit.set_crop(Some(new_crop)) {
+                    self.status = error.display_lang(&self.language);
+                }
+            }
         }
         if response.drag_stopped() {
             self.crop_drag = None;
@@ -1489,7 +1617,7 @@ impl VideoEditorApp {
             let label = if hole.width() > 74.0 {
                 self.t("dibuang", "removed").to_string()
             } else if hole.width() > 26.0 {
-                "\u{2716}".to_string()
+                "x".to_string()
             } else {
                 String::new()
             };
@@ -1672,14 +1800,61 @@ impl VideoEditorApp {
             egui::Color32::from_rgb(0xEF, 0x44, 0x44),
         );
 
+        // Scrubber hover: enlarged playhead head, hover line
+        // and a time pill, so the seek target is readable
+        // before clicking.
+        if response.hovered()
+            && let Some(pointer) = response.hover_pos()
+        {
+            let hover_time = self.x_to_time(rect, pointer.x);
+            painter.line_segment(
+                [
+                    egui::pos2(pointer.x, rect.top()),
+                    egui::pos2(pointer.x, rect.bottom()),
+                ],
+                egui::Stroke::new(
+                    1.5,
+                    egui::Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 140),
+                ),
+            );
+            painter.circle_filled(
+                egui::pos2(playhead_x, rect.top() + 7.0),
+                9.0,
+                egui::Color32::from_rgb(0xEF, 0x44, 0x44),
+            );
+            let label = format_mm_ss(hover_time);
+            let label_width = label.len() as f32 * 7.0 + 12.0;
+            let label_x = pointer
+                .x
+                .clamp(rect.left() + label_width / 2.0, rect.right() - label_width / 2.0);
+            let label_rect = egui::Rect::from_center_size(
+                egui::pos2(label_x, rect.bottom() - 12.0),
+                egui::vec2(label_width, 18.0),
+            );
+            painter.rect_filled(
+                label_rect,
+                4.0,
+                egui::Color32::from_rgba_unmultiplied(0x11, 0x18, 0x27, 230),
+            );
+            painter.text(
+                label_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                label,
+                egui::FontId::proportional(11.5),
+                egui::Color32::WHITE,
+            );
+        }
+        let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+
         if response.drag_started()
             && let Some(pointer) = response.interact_pointer_pos()
         {
+            // Trim undo is lazy (first real change), so a click
+            // on a handle without moving adds no undo step.
+            self.trim_undo_taken = false;
             self.timeline_drag = Some(if (pointer.x - trim_left).abs() <= 12.0 {
-                self.push_undo();
                 TimelineDrag::TrimStart
             } else if (pointer.x - trim_right).abs() <= 12.0 {
-                self.push_undo();
                 TimelineDrag::TrimEnd
             } else {
                 TimelineDrag::Seek
@@ -1693,9 +1868,9 @@ impl VideoEditorApp {
             let time = self.x_to_time(rect, pointer.x);
             match self.timeline_drag.unwrap_or(TimelineDrag::Seek) {
                 TimelineDrag::Seek => {
-                    self.playhead = time;
-                    // Klik seek saat Play: audio ikut lompat.
-                    // (Seret scrub menghentikan Play di atas.)
+                    // Snap out of removed ranges / outside the
+                    // trim to the nearest kept boundary.
+                    self.playhead = self.edit.nearest_kept_time(time);
                     self.sync_audio_to_playhead();
                 }
                 TimelineDrag::TrimStart => {
@@ -1704,19 +1879,47 @@ impl VideoEditorApp {
                             .trim_end
                             .saturating_sub(Duration::from_millis(200)),
                     );
-                    let _ = self.edit.set_trim(start, self.edit.trim_end);
-                    self.playhead = self.playhead.max(start);
+                    if start != self.edit.trim_start {
+                        if !self.trim_undo_taken {
+                            self.push_undo();
+                            self.trim_undo_taken = true;
+                        }
+                        match self.edit.set_trim(start, self.edit.trim_end) {
+                            Ok(()) => {
+                                self.playhead = self
+                                    .edit
+                                    .nearest_kept_time(self.playhead.max(start));
+                            }
+                            Err(error) => {
+                                self.status = error.display_lang(&self.language);
+                            }
+                        }
+                    }
                 }
                 TimelineDrag::TrimEnd => {
                     let end = time.max(self.edit.trim_start + Duration::from_millis(200));
-                    let _ = self.edit.set_trim(self.edit.trim_start, end);
-                    self.playhead = self.playhead.min(end);
+                    if end != self.edit.trim_end {
+                        if !self.trim_undo_taken {
+                            self.push_undo();
+                            self.trim_undo_taken = true;
+                        }
+                        match self.edit.set_trim(self.edit.trim_start, end) {
+                            Ok(()) => {
+                                self.playhead =
+                                    self.edit.nearest_kept_time(self.playhead.min(end));
+                            }
+                            Err(error) => {
+                                self.status = error.display_lang(&self.language);
+                            }
+                        }
+                    }
                 }
             }
             self.request_frame(true);
         }
         if response.drag_stopped() {
             self.timeline_drag = None;
+            self.trim_undo_taken = false;
         }
     }
 
@@ -1749,11 +1952,23 @@ impl VideoEditorApp {
         let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), sense);
         let pointer_down = response.is_pointer_button_down_on();
         let hovered = enabled && response.hovered();
+        // Theme-aware colours with readable contrast in both
+        // themes (the old white-on-translucent fill vanished
+        // on the light theme, and gray-96 disabled text was
+        // below 4.5:1 on dark).
+        let dark = ui.visuals().dark_mode;
         let (fill, text_color) = if !enabled {
-            (
-                egui::Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 10),
-                egui::Color32::from_gray(96),
-            )
+            if dark {
+                (
+                    egui::Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 10),
+                    egui::Color32::from_gray(170),
+                )
+            } else {
+                (
+                    egui::Color32::from_rgba_unmultiplied(0x00, 0x00, 0x00, 14),
+                    egui::Color32::from_gray(90),
+                )
+            }
         } else if active {
             (
                 egui::Color32::from_rgb(0x0F, 0x76, 0x6E),
@@ -1762,17 +1977,30 @@ impl VideoEditorApp {
         } else if pointer_down {
             (
                 egui::Color32::from_rgba_unmultiplied(0x2D, 0xD4, 0xBF, 90),
-                egui::Color32::WHITE,
+                if dark {
+                    egui::Color32::WHITE
+                } else {
+                    egui::Color32::from_rgb(0x05, 0x2E, 0x2A)
+                },
             )
         } else if hovered {
             (
                 egui::Color32::from_rgba_unmultiplied(0x2D, 0xD4, 0xBF, 48),
-                egui::Color32::WHITE,
+                if dark {
+                    egui::Color32::WHITE
+                } else {
+                    egui::Color32::from_rgb(0x05, 0x2E, 0x2A)
+                },
+            )
+        } else if dark {
+            (
+                egui::Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 14),
+                egui::Color32::from_gray(230),
             )
         } else {
             (
-                egui::Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 14),
-                egui::Color32::from_gray(220),
+                egui::Color32::from_rgba_unmultiplied(0x00, 0x00, 0x00, 16),
+                egui::Color32::from_gray(30),
             )
         };
         let painter = ui.painter();
@@ -1806,6 +2034,7 @@ impl VideoEditorApp {
         ui.horizontal_wrapped(|ui| {
             let split_enabled = self.playhead > self.edit.trim_start
                 && self.playhead < self.edit.trim_end
+                && self.edit.source_to_output(self.playhead).is_some()
                 && !self
                     .split_points
                     .iter()
@@ -1862,7 +2091,18 @@ impl VideoEditorApp {
             ) && let Some(segment) = selected_segment
             {
                 let mut trial = self.edit.clone();
-                if trial.add_cut(segment).is_ok() {
+                match trial.add_cut(segment) {
+                    Err(error) => {
+                        // Never fail silently: show the reason
+                        // (duplicate / outside trim / nothing
+                        // kept) in the UI language.
+                        self.status = format!(
+                            "{}: {}",
+                            self.t("Bagian tidak dapat dihapus", "Part could not be removed"),
+                            error.display_lang(&self.language)
+                        );
+                    }
+                    Ok(()) => {
                     self.push_undo();
                     self.edit = trial;
                     self.status = format!(
@@ -1876,9 +2116,12 @@ impl VideoEditorApp {
                     // terhapus ikut hilang.
                     self.split_points
                         .retain(|point| *point <= segment.start || *point >= segment.end);
-                    self.playhead = segment.end.min(self.edit.trim_end);
+                    self.playhead = self
+                        .edit
+                        .snap_to_kept(segment.end.min(self.edit.trim_end));
                     self.sync_audio_to_playhead();
                     self.request_frame(true);
+                    }
                 }
             }
             ui.menu_button(
@@ -1897,9 +2140,13 @@ impl VideoEditorApp {
                         if ui
                             .selectable_label(self.edit.speed == speed, speed.label())
                             .clicked()
+                            && self.edit.speed != speed
                         {
                             self.push_undo();
                             self.edit.speed = speed;
+                            if let Some(preview) = &mut self.audio_preview {
+                                preview.set_speed(speed.factor());
+                            }
                             self.status = format!(
                                 "{} {}",
                                 self.t("Kecepatan hasil", "Output speed"),
@@ -1936,15 +2183,10 @@ impl VideoEditorApp {
                 ),
             ) {
                 self.crop_mode = !self.crop_mode;
-                if self.crop_mode && self.edit.crop.is_none() {
-                    self.push_undo();
-                    let _ = self.edit.set_crop(Some(SourceRect {
-                        x: 0,
-                        y: 0,
-                        width: self.source_width,
-                        height: self.source_height,
-                    }));
-                }
+                // Entering crop mode alone changes nothing: the
+                // overlay defaults to the full frame, and the
+                // crop (plus its undo step) is only created by
+                // the first real drag.
                 self.status = if self.crop_mode {
                     self.t(
                         "Mode Crop aktif: seret sudut kotak di pratinjau.",
@@ -1968,7 +2210,9 @@ impl VideoEditorApp {
                 )
             {
                 self.push_undo();
-                let _ = self.edit.set_crop(None);
+                if let Err(error) = self.edit.set_crop(None) {
+                    self.status = error.display_lang(&self.language);
+                }
                 self.crop_mode = false;
                 self.status = self
                     .t("Crop direset ke ukuran penuh.", "Crop reset to full size.")
@@ -2088,11 +2332,18 @@ impl eframe::App for VideoEditorApp {
             } else if space || k {
                 self.toggle_play();
             } else if j {
-                self.playhead = self.playhead.saturating_sub(Duration::from_secs(5));
+                // Clamp to the trim and snap out of removed
+                // ranges (backward, so J never jumps forward).
+                let target = self
+                    .playhead
+                    .saturating_sub(Duration::from_secs(5))
+                    .max(self.edit.trim_start);
+                self.playhead = self.edit.snap_to_kept_backward(target);
                 self.sync_audio_to_playhead();
                 self.request_frame(true);
             } else if l {
-                self.playhead = (self.playhead + Duration::from_secs(5)).min(self.duration);
+                let target = (self.playhead + Duration::from_secs(5)).min(self.edit.trim_end);
+                self.playhead = self.edit.snap_to_kept(target);
                 self.sync_audio_to_playhead();
                 self.request_frame(true);
             }
@@ -2100,6 +2351,25 @@ impl eframe::App for VideoEditorApp {
         self.poll_preview(ctx);
         self.poll_export();
         self.advance_playback();
+        // One playhead source of truth: TimelineState only
+        // carries zoom/viewport, mirrored from the real one.
+        self.timeline.playhead = self.playhead;
+        // Toast overlay mirrors every status change.
+        if self.status != self.last_status_seen {
+            self.last_status_seen = self.status.clone();
+            if !self.status.is_empty() {
+                self.toast = Some((self.status.clone(), Instant::now()));
+            }
+        }
+        if self
+            .toast
+            .as_ref()
+            .is_some_and(|(_, at)| at.elapsed() > Duration::from_secs(4))
+        {
+            self.toast = None;
+        } else if self.toast.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(250));
+        }
         self.request_frame(false);
         // RC9 7: idle diam tanpa repaint continuous. Polling
         // 250 ms hanya selama worker preview/thumbnail/FFmpeg
@@ -2114,6 +2384,7 @@ impl eframe::App for VideoEditorApp {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
 
+        let window_width = root_ui.ctx().content_rect().width();
         egui::Panel::top("editor-header")
             .exact_size(52.0)
             .show(root_ui, |ui| {
@@ -2133,11 +2404,18 @@ impl eframe::App for VideoEditorApp {
                             .show_percentage()
                             .desired_width(ui.available_width() - 130.0),
                     );
-                    if self.export_cancel.is_some()
+                    // Cancel covers both the native export
+                    // flag and an FFmpeg child process; without
+                    // this the close guard left no way out.
+                    if (self.export_cancel.is_some() || self.child.is_some())
                         && ui.button(self.t("Batalkan", "Cancel")).clicked()
-                        && let Some(cancel) = &self.export_cancel
                     {
-                        cancel.store(true, Ordering::Relaxed);
+                        if let Some(cancel) = &self.export_cancel {
+                            cancel.store(true, Ordering::Relaxed);
+                        }
+                        if let Some(child) = &mut self.child {
+                            let _ = child.kill();
+                        }
                         self.status = self
                             .t("Membatalkan export...", "Cancelling export...")
                             .to_string();
@@ -2145,13 +2423,36 @@ impl eframe::App for VideoEditorApp {
                 });
             }
             ui.label(egui::RichText::new(&self.status).size(14.0));
+            if window_width < 800.0 {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "Trim {}–{} · {} {} · {} {} · Volume {:.0}% · {} {}",
+                        format_mm_ss(self.edit.trim_start),
+                        format_mm_ss(self.edit.trim_end),
+                        self.t("Hasil", "Output"),
+                        format_mm_ss(self.edit.output_duration()),
+                        self.t("Kecepatan", "Speed"),
+                        self.edit.speed.label(),
+                        self.edit.effective_volume() * 100.0,
+                        self.t("Terhapus", "Removed"),
+                        self.edit.removed_ranges.len()
+                    ))
+                    .size(12.5),
+                );
+            }
             if let Some(path) = self.last_export.clone() {
                 ui.horizontal(|ui| {
                     if ui.button(self.t("Buka Folder", "Open Folder")).clicked() {
                         let select = crate::utils::explorer_select_argument(&path);
-                        let _ = std::process::Command::new("explorer.exe")
+                        if let Err(error) = std::process::Command::new("explorer.exe")
                             .arg(select)
-                            .spawn();
+                            .spawn()
+                        {
+                            self.status = format!(
+                                "{}: {error}",
+                                self.t("Folder tidak dapat dibuka", "Could not open folder")
+                            );
+                        }
                     }
                     if ui.button(self.t("Putar", "Play")).clicked()
                         && let Err(error) = crate::app::record::play_video(&path) {
@@ -2172,7 +2473,14 @@ impl eframe::App for VideoEditorApp {
                                 .button(format!("{} {label}", self.t("Putar di", "Play in")))
                                 .clicked()
                         {
-                            let _ = std::process::Command::new(exe).arg(&path).spawn();
+                            if let Err(error) =
+                                std::process::Command::new(exe).arg(&path).spawn()
+                            {
+                                self.status = format!(
+                                    "{} {label}: {error}",
+                                    self.t("Gagal membuka", "Could not open")
+                                );
+                            }
                         }
                     }
                     if ui.button(self.t("Salin Path", "Copy Path")).clicked() {
@@ -2185,9 +2493,14 @@ impl eframe::App for VideoEditorApp {
             }
             ui.add_space(4.0);
         });
-        if root_ui.ctx().content_rect().width() >= 1080.0 {
+        // Inspector stays available at narrow logical widths
+        // (1366 px at 150% DPI is about 910 logical px): a
+        // slimmer panel from 800 px, full panel from 1080 px,
+        // and a compact summary line in the bottom panel
+        // below that (drawn with the status).
+        if window_width >= 800.0 {
             egui::Panel::right("editor-inspector")
-                .exact_size(232.0)
+                .exact_size(if window_width >= 1080.0 { 232.0 } else { 184.0 })
                 .show(root_ui, |ui| {
                     ui.add_space(8.0);
                     ui.heading(self.t("Inspector", "Inspector"));
@@ -2244,6 +2557,32 @@ impl eframe::App for VideoEditorApp {
         egui::CentralPanel::default().show(root_ui, |ui| {
             self.preview(ui);
         });
+        // Floating, non-blocking toast overlay (the status
+        // label at the bottom remains for reference).
+        if let Some((message, _)) = &self.toast {
+            let message = message.clone();
+            egui::Area::new(egui::Id::new("editor-toast"))
+                .order(egui::Order::Foreground)
+                .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 64.0))
+                .interactable(false)
+                .show(ctx, |ui| {
+                    egui::Frame::new()
+                        .fill(egui::Color32::from_rgba_unmultiplied(0x11, 0x18, 0x27, 235))
+                        .stroke(egui::Stroke::new(
+                            1.0,
+                            egui::Color32::from_rgb(0x2D, 0xD4, 0xBF),
+                        ))
+                        .corner_radius(8)
+                        .inner_margin(egui::Margin::symmetric(14, 9))
+                        .show(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new(message)
+                                    .size(14.0)
+                                    .color(egui::Color32::WHITE),
+                            );
+                        });
+                });
+        }
     }
 }
 
@@ -2267,7 +2606,7 @@ impl Drop for VideoEditorApp {
 /// Tombol transport bulat (rc14). `egui::Button` selalu persegi;
 /// tombol putar pemutar video harus bulat, dengan reaksi hover dan
 /// tekan yang jelas.
-fn round_transport_button(ui: &mut egui::Ui, glyph: &str, diameter: f32) -> egui::Response {
+fn round_transport_button(ui: &mut egui::Ui, playing: bool, diameter: f32) -> egui::Response {
     let (rect, response) =
         ui.allocate_exact_size(egui::vec2(diameter, diameter), egui::Sense::click());
     let radius = diameter / 2.0;
@@ -2290,12 +2629,61 @@ fn round_transport_button(ui: &mut egui::Ui, glyph: &str, diameter: f32) -> egui
             egui::Stroke::new(2.0, egui::Color32::WHITE),
         );
     }
-    painter.text(
-        rect.center(),
-        egui::Align2::CENTER_CENTER,
-        glyph,
-        egui::FontId::proportional(diameter * 0.4),
-        egui::Color32::from_rgb(0x05, 0x14, 0x12),
-    );
+    // Vector icon: triangle for play, two bars for pause.
+    // Unicode glyphs can render as tofu on some fonts.
+    let icon = egui::Color32::from_rgb(0x05, 0x14, 0x12);
+    let center = rect.center();
+    let half = diameter * 0.18;
+    if playing {
+        for offset in [-half * 0.75, half * 0.75] {
+            painter.rect_filled(
+                egui::Rect::from_center_size(
+                    egui::pos2(center.x + offset, center.y),
+                    egui::vec2(diameter * 0.11, half * 2.0),
+                ),
+                1.5,
+                icon,
+            );
+        }
+    } else {
+        painter.add(egui::Shape::convex_polygon(
+            vec![
+                egui::pos2(center.x - half * 0.7, center.y - half),
+                egui::pos2(center.x - half * 0.7, center.y + half),
+                egui::pos2(center.x + half, center.y),
+            ],
+            icon,
+            egui::Stroke::NONE,
+        ));
+    }
     response
+}
+
+/// Assign a spawned mode to the tray supervisor job when one
+/// exists, mirroring the shared spawn helper so tray exit
+/// still closes every Luke Capture window.
+fn assign_child_to_supervisor_job(child: &std::process::Child) {
+    use std::os::windows::io::AsRawHandle;
+    // SAFETY: named Local\ job object for this user session;
+    // the job handle is closed on the same path and no pointer
+    // escapes. An invalid job handle simply means no tray.
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn OpenJobObjectW(access: u32, inherit: i32, name: *const u16) -> *mut std::ffi::c_void;
+        fn AssignProcessToJobObject(job: *mut std::ffi::c_void, process: *mut std::ffi::c_void) -> i32;
+        fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+    }
+    const JOB_OBJECT_ASSIGN_PROCESS: u32 = 0x0001;
+    let name: Vec<u16> = "Local\\LukeCapture.Job"
+        .encode_utf16()
+        .chain([0])
+        .collect();
+    unsafe {
+        let job = OpenJobObjectW(JOB_OBJECT_ASSIGN_PROCESS, 0, name.as_ptr());
+        if job.is_null() || job as isize == -1 {
+            return;
+        }
+        let _ = AssignProcessToJobObject(job, child.as_raw_handle());
+        let _ = CloseHandle(job);
+    }
 }

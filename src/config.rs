@@ -23,12 +23,10 @@ pub struct Config {
     /// Tema manual: "system" (ikuti Windows), "light", atau "dark".
     pub theme: ThemeMode,
     pub image_format: ImageFormat,
-    pub filename_pattern: String,
     pub delay_seconds: u32,
     pub include_cursor: bool,
     pub copy_to_clipboard: bool,
     pub open_editor_after_capture: bool,
-    pub cleanup_temp_files: bool,
     pub tray_left_click: String,
     /// RC6 anti-background: false (default) = tombol X / Keluar menutup
     /// Luke Capture sepenuhnya, tidak ada proses tray tersisa. true =
@@ -195,12 +193,10 @@ impl Default for Config {
             update_channel: UpdateChannel::default(),
             theme: ThemeMode::default(),
             image_format: ImageFormat::Png,
-            filename_pattern: "LukeCapture_%Y-%m-%d_%H-%M-%S".to_string(),
             delay_seconds: 0,
             include_cursor: false,
             copy_to_clipboard: true,
             open_editor_after_capture: true,
-            cleanup_temp_files: true,
             tray_left_click: "hub".to_string(),
             close_to_tray: false,
             run_at_startup: false,
@@ -275,12 +271,10 @@ const KNOWN_TOP_LEVEL_KEYS: &[&str] = &[
     "update_channel",
     "theme",
     "image_format",
-    "filename_pattern",
     "delay_seconds",
     "include_cursor",
     "copy_to_clipboard",
     "open_editor_after_capture",
-    "cleanup_temp_files",
     "tray_left_click",
     "close_to_tray",
     "run_at_startup",
@@ -317,29 +311,49 @@ const KNOWN_RECORDING_KEYS: &[&str] = &[
 /// Teks TOML rusak menghasilkan daftar kosong (error parse-nya
 /// ditangani jalur K1, bukan di sini). Logika murni, diuji unit test.
 pub fn unknown_config_keys(text: &str) -> Vec<String> {
+    // A UTF-8 BOM must not hide the warning: the TOML parser used
+    // here rejects a BOM, while Config::parse strips it.
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let Ok(table) = text.parse::<toml::Table>() else {
         return Vec::new();
     };
-    let mut unknown = Vec::new();
-    for (key, value) in &table {
-        if !KNOWN_TOP_LEVEL_KEYS.contains(&key.as_str()) {
-            unknown.push(key.clone());
-            continue;
-        }
-        let known_nested = match key.as_str() {
-            "hotkeys" => Some(KNOWN_HOTKEY_KEYS),
-            "recording" => Some(KNOWN_RECORDING_KEYS),
-            _ => None,
-        };
-        if let (Some(known), Some(nested)) = (known_nested, value.as_table()) {
-            for nested_key in nested.keys() {
-                if !known.contains(&nested_key.as_str()) {
-                    unknown.push(format!("{key}.{nested_key}"));
-                }
+    fn walk(
+        table: &toml::Table,
+        prefix: &str,
+        known: Option<&[&str]>,
+        unknown: &mut Vec<String>,
+    ) {
+        for (key, value) in table {
+            let path = if prefix.is_empty() {
+                key.clone()
+            } else {
+                format!("{prefix}.{key}")
+            };
+            let is_known = known.is_some_and(|keys| keys.contains(&key.as_str()));
+            if !is_known {
+                unknown.push(path.clone());
+            }
+            if let Some(nested) = value.as_table() {
+                // Recurse at every depth: hotkeys/recording are flat,
+                // so anything nested below them (or below an unknown
+                // or scalar key) is reported with its full path.
+                let nested_known = if prefix.is_empty() && is_known {
+                    match key.as_str() {
+                        "hotkeys" => Some(KNOWN_HOTKEY_KEYS),
+                        "recording" => Some(KNOWN_RECORDING_KEYS),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                walk(nested, &path, nested_known, unknown);
             }
         }
     }
+    let mut unknown = Vec::new();
+    walk(&table, "", Some(KNOWN_TOP_LEVEL_KEYS), &mut unknown);
     unknown.sort();
+    unknown.dedup();
     unknown
 }
 
@@ -383,7 +397,10 @@ pub enum ConfigLoad {
 
 impl ConfigLoad {
     pub fn dialog_title(&self) -> &'static str {
-        "Konfigurasi Luke Capture rusak"
+        tr(
+            "Konfigurasi Luke Capture rusak",
+            "Luke Capture configuration is damaged",
+        )
     }
 
     /// Pesan siap tampil di dialog peringatan (berisi error TOML
@@ -445,31 +462,91 @@ pub fn config_backup_path(path: &Path) -> PathBuf {
 }
 
 fn backup_config_file(path: &Path) -> Option<PathBuf> {
-    // RC10: .bak lama tidak ditimpa; pakai suffix timestamp bila
-    // .bak sudah ada.
-    let mut backup = config_backup_path(path);
-    if backup.exists() {
-        let stamp = crate::utils::timestamp_stem("%Y%m%d-%H%M%S");
-        backup = PathBuf::from(format!("{}.{stamp}.bak", path.display()));
+    // Reuse an existing backup with identical contents. Repeated
+    // load_or_report calls on the same corrupt file must not pile up
+    // a new .bak every time.
+    let source = fs::read(path).ok()?;
+    let plain = config_backup_path(path);
+    let mut candidates = vec![plain.clone()];
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+        let prefix = format!("{}.", name.to_string_lossy());
+        if let Ok(entries) = fs::read_dir(parent) {
+            for entry in entries.flatten() {
+                let entry_name = entry.file_name().to_string_lossy().into_owned();
+                if entry_name.starts_with(&prefix) && entry_name.ends_with(".bak") {
+                    candidates.push(entry.path());
+                }
+            }
+        }
     }
-    fs::copy(path, &backup).ok().map(|_| backup)
+    for candidate in &candidates {
+        if fs::read(candidate).is_ok_and(|bytes| bytes == source) {
+            return Some(candidate.clone());
+        }
+    }
+    // Create the backup with create_new under a unique name: an
+    // existing .bak is never overwritten, and two processes backing
+    // up in the same second cannot collide.
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    for attempt in 0..100 {
+        let candidate = if attempt == 0 && !plain.exists() {
+            plain.clone()
+        } else {
+            let stamp = crate::utils::timestamp_stem("%Y%m%d-%H%M%S");
+            let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
+            PathBuf::from(format!(
+                "{}.{stamp}-{}-{unique}.bak",
+                path.display(),
+                std::process::id()
+            ))
+        };
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(mut file) => {
+                if file.write_all(&source).is_ok() && file.sync_all().is_ok() {
+                    return Some(candidate);
+                }
+                let _ = fs::remove_file(&candidate);
+                return None;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return None,
+        }
+    }
+    None
 }
 
 /// RC10/B14-N1: deduplikasi peringatan config yang sama per
 /// proses. Mengembalikan true hanya pada kemunculan pertama
 /// (yang benar-benar ditulis ke log).
 fn log_warning_once(message: &str) -> bool {
-    use std::collections::HashSet;
+    use std::collections::HashMap;
     use std::sync::Mutex;
-    static SEEN: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+    use std::time::{Duration, Instant};
+    // Dedupe within a window, not forever: a long-lived tray process
+    // must log the same corruption again when it recurs later.
+    const WINDOW: Duration = Duration::from_secs(600);
+    static SEEN: Mutex<Option<HashMap<String, Instant>>> = Mutex::new(None);
     let mut guard = SEEN.lock().unwrap_or_else(|poison| poison.into_inner());
-    let seen = guard.get_or_insert_with(HashSet::new);
-    if seen.insert(message.to_string()) {
-        crate::logging::log(message);
-        true
-    } else {
-        false
+    let seen = guard.get_or_insert_with(HashMap::new);
+    let now = Instant::now();
+    if seen
+        .get(message)
+        .is_some_and(|last| now.duration_since(*last) < WINDOW)
+    {
+        return false;
     }
+    if seen.len() >= 256 {
+        seen.retain(|_, last| now.duration_since(*last) < WINDOW);
+    }
+    seen.insert(message.to_string(), now);
+    crate::logging::log(message);
+    true
 }
 
 /// Snap countdown ke pilihan UI 0/3/5 (seri memilih lebih kecil).
@@ -490,6 +567,16 @@ fn sanitize_negative_numbers(text: &str) -> String {
         return text.to_string();
     };
     let mut changed = false;
+    if let Some(value) = table.get_mut("delay_seconds")
+        && let Some(number) = value.as_integer()
+        && number < 0
+    {
+        log_warning_once(&format!(
+            "config: delay_seconds={number} negatif, di-clamp ke 0"
+        ));
+        *value = toml::Value::Integer(0);
+        changed = true;
+    }
     if let Some(recording) = table
         .get_mut("recording")
         .and_then(|value| value.as_table_mut())
@@ -529,11 +616,50 @@ pub enum CloseAction {
     HideToTray,
 }
 
+/// Read a config file as text, decoding UTF-16 LE/BE with BOM (what
+/// Windows Notepad writes) as well as UTF-8. Invalid UTF-16 is an
+/// I/O error, never a silent default.
+pub fn read_config_text(path: &Path) -> Result<String, std::io::Error> {
+    let bytes = fs::read(path)?;
+    decode_config_bytes(&bytes)
+}
+
+pub fn decode_config_bytes(bytes: &[u8]) -> Result<String, std::io::Error> {
+    let invalid = |message: &str| {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, message.to_string())
+    };
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        return decode_utf16(rest, true).ok_or_else(|| invalid("config is not valid UTF-16LE"));
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        return decode_utf16(rest, false).ok_or_else(|| invalid("config is not valid UTF-16BE"));
+    }
+    String::from_utf8(bytes.to_vec())
+        .map_err(|_| invalid("config is not valid UTF-8 or UTF-16 with BOM"))
+}
+
+fn decode_utf16(bytes: &[u8], little_endian: bool) -> Option<String> {
+    if bytes.len() % 2 != 0 {
+        return None;
+    }
+    let units: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|pair| {
+            if little_endian {
+                u16::from_le_bytes([pair[0], pair[1]])
+            } else {
+                u16::from_be_bytes([pair[0], pair[1]])
+            }
+        })
+        .collect();
+    String::from_utf16(&units).ok()
+}
+
 impl Config {
     /// Muat config. File tidak ada = default (bukan error); error parse
     /// TOML dan error I/O dibedakan lewat `ConfigError`.
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
-        match fs::read_to_string(path) {
+        match read_config_text(path) {
             Ok(text) => Self::parse(&text),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(error) => Err(ConfigError::Io(error)),
@@ -543,7 +669,7 @@ impl Config {
     /// Muat config untuk UI (K1): bila TOML rusak, buat `.bak`, laporkan
     /// error untuk dialog, dan JANGAN mengubah file asli.
     pub fn load_or_report(path: &Path) -> ConfigLoad {
-        match fs::read_to_string(path) {
+        match read_config_text(path) {
             Ok(text) => match Self::parse(&text) {
                 Ok(config) => ConfigLoad::Loaded(config),
                 Err(error) => ConfigLoad::Corrupt {
@@ -587,6 +713,20 @@ impl Config {
     pub fn parse(text: &str) -> Result<Self, ConfigError> {
         // RC10: BOM UTF-8 ditoleransi.
         let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+        // A zero-byte file is a truncated write, not a valid empty
+        // config: report it as corrupt (with .bak) instead of
+        // silently loading defaults and overwriting it on save.
+        if text.is_empty() {
+            let error = "config file is empty (0 bytes)".to_string();
+            log_warning_once(&format!("config: parse TOML gagal: {error}"));
+            // Reuse the TOML error type through a synthetic parse so
+            // callers keep one error shape.
+            let parse_error = match "=".parse::<toml::Table>() {
+                Err(error) => error,
+                Ok(_) => return Ok(Self::default()),
+            };
+            return Err(ConfigError::Parse(parse_error));
+        }
         // RC10: nilai negatif untuk field u32 di-clamp ke 0 dengan
         // peringatan, bukan menggagalkan seluruh config.
         let sanitized = sanitize_negative_numbers(text);
@@ -637,10 +777,48 @@ impl Config {
             ));
             config.recording.countdown_seconds = countdown;
         }
+        config.normalize_values();
         if let Some(warning) = unknown_keys_warning(text) {
             log_warning_once(&warning);
         }
         Ok(config)
+    }
+
+    /// Clamp/normalise values that deserialisation alone cannot:
+    /// delay is capped at 60 s (the CLI --delay limit), the preset
+    /// and tray click strings are canonicalised, and unknown values
+    /// fall back with a log warning instead of reaching the UI.
+    pub fn normalize_values(&mut self) {
+        if self.delay_seconds > 60 {
+            log_warning_once(&format!(
+                "config: delay_seconds={} di luar rentang 0-60, di-clamp ke 60",
+                self.delay_seconds
+            ));
+            self.delay_seconds = 60;
+        }
+        let preset = match self.recording.preset.trim().to_ascii_lowercase().as_str() {
+            "hemat" | "efficient" | "low" => "hemat",
+            "seimbang" | "balanced" | "medium" => "seimbang",
+            "tajam" | "sharp" | "high" | "native" => "tajam",
+            other => {
+                log_warning_once(&format!(
+                    "config: recording.preset={other} tidak dikenal, memakai hemat"
+                ));
+                "hemat"
+            }
+        };
+        self.recording.preset = preset.to_string();
+        let tray = match self.tray_left_click.trim().to_ascii_lowercase().as_str() {
+            "hub" => "hub",
+            "snip" => "snip",
+            other => {
+                log_warning_once(&format!(
+                    "config: tray_left_click={other} tidak dikenal, memakai hub"
+                ));
+                "hub"
+            }
+        };
+        self.tray_left_click = tray.to_string();
     }
 
     /// Simpan config. K1: bila file yang ada di disk RUSAK (gagal parse),
@@ -649,20 +827,33 @@ impl Config {
     /// adalah konfirmasi eksplisit Reset ke Default
     /// (`reset_to_default` / `save_after_explicit_reset`).
     pub fn save(&self, path: &Path) -> Result<(), ConfigError> {
-        if let Ok(existing) = fs::read_to_string(path) {
-            // RC7 1.4: kunci asing pada berkas lama diperingatkan di
-            // log sebelum save menimpanya (non-blocking, save lanjut);
-            // banner-nya ditampilkan Hub dari unknown_keys_warning.
-            if let Some(warning) = unknown_keys_warning(&existing) {
-                log_warning_once(&format!("config save {}: {warning}", path.display()));
+        match read_config_text(path) {
+            Ok(existing) => {
+                // Unknown keys, comments and key order cannot survive
+                // a struct re-serialise. Warn, and keep a backup of
+                // the file as it was so nothing is silently lost.
+                if let Some(warning) = unknown_keys_warning(&existing) {
+                    log_warning_once(&format!("config save {}: {warning}", path.display()));
+                    if let Some(backup) = backup_config_file(path) {
+                        log_warning_once(&format!(
+                            "config save {}: salinan sebelum simpan di {}",
+                            path.display(),
+                            backup.display()
+                        ));
+                    }
+                }
+                if let Err(error) = Self::parse(&existing) {
+                    return Err(ConfigError::CorruptExisting {
+                        path: path.to_path_buf(),
+                        backup_path: backup_config_file(path),
+                        error: error.to_string(),
+                    });
+                }
             }
-            if let Err(error) = Self::parse(&existing) {
-                return Err(ConfigError::CorruptExisting {
-                    path: path.to_path_buf(),
-                    backup_path: backup_config_file(path),
-                    error: error.to_string(),
-                });
-            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            // An existing file we cannot read (permissions, invalid
+            // encoding, a directory) is never overwritten blind.
+            Err(error) => return Err(ConfigError::Io(error)),
         }
         self.write_atomic(path)
     }
@@ -670,8 +861,16 @@ impl Config {
     /// Tulis config ini menimpa file rusak HANYA setelah pengguna secara
     /// eksplisit mengonfirmasi Reset ke Default di dialog K1.
     pub fn save_after_explicit_reset(&self, path: &Path) -> Result<(), ConfigError> {
-        if path.exists() {
-            let _ = backup_config_file(path);
+        if path.exists() && backup_config_file(path).is_none() {
+            // The backup is the only copy of the user's old settings.
+            // If it cannot be made, do not overwrite the original.
+            return Err(ConfigError::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                self.language.pick(
+                    "tidak dapat mencadangkan config yang ada sebelum reset",
+                    "could not back up the existing config before reset",
+                ),
+            )));
         }
         self.write_atomic(path)
     }
@@ -696,14 +895,63 @@ impl Config {
             crate::audio::clamp_mic_volume_percent(clamped.recording.microphone_volume_percent);
         clamped.recording.system_volume_percent =
             crate::audio::clamp_volume_percent(clamped.recording.system_volume_percent);
+        clamped.normalize_values();
         let text = toml::to_string_pretty(&clamped)?;
-        let temp = path.with_extension("toml.tmp");
-        fs::write(&temp, text)?;
-        // rename menimpa tujuan di Windows maupun Unix untuk file biasa;
-        // hapus tujuan dulu hanya bila rename gagal karena tujuan ada.
-        if fs::rename(&temp, path).is_err() {
-            let _ = fs::remove_file(path);
-            fs::rename(&temp, path)?;
+        // Unique temp file in the same directory, created with
+        // create_new: two processes saving at once never share a
+        // temp path, and a pre-planted symlink is never followed.
+        use std::io::Write;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let mut temp = None;
+        for _ in 0..100 {
+            let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let candidate = path.with_extension(format!(
+                "toml.tmp-{}-{unique}",
+                std::process::id()
+            ));
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+            {
+                Ok(mut file) => {
+                    let written = file
+                        .write_all(text.as_bytes())
+                        .and_then(|()| file.sync_all());
+                    drop(file);
+                    if let Err(error) = written {
+                        let _ = fs::remove_file(&candidate);
+                        return Err(ConfigError::Io(error));
+                    }
+                    temp = Some(candidate);
+                    break;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(ConfigError::Io(error)),
+            }
+        }
+        let Some(temp) = temp else {
+            return Err(ConfigError::Io(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                self.language.pick(
+                    "tidak dapat membuat berkas temp config unik",
+                    "could not create a unique config temp file",
+                ),
+            )));
+        };
+        // Rename over the destination. The destination is never
+        // deleted first: a crash or a failed rename must leave the
+        // old config in place, not no config at all.
+        if let Err(error) = fs::rename(&temp, path) {
+            let _ = fs::remove_file(&temp);
+            return Err(ConfigError::Io(error));
+        }
+        #[cfg(unix)]
+        if let Some(parent) = path.parent()
+            && let Ok(dir) = fs::File::open(parent)
+        {
+            let _ = dir.sync_all();
         }
         Ok(())
     }
@@ -751,20 +999,32 @@ pub fn default_output_directory() -> PathBuf {
 }
 
 pub fn default_config_path() -> PathBuf {
+    let app_data_config = app_data_directory().join("config.toml");
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
     {
         let portable = dir.join("config.toml");
-        if portable.exists() || directory_is_writable(dir) {
+        if portable.exists() {
+            return portable;
+        }
+        // An existing AppData config wins over creating a new
+        // portable one: settings must not split between locations
+        // just because the exe folder happens to be writable.
+        if !app_data_config.exists() && directory_is_writable(dir) {
             return portable;
         }
     }
-    app_data_directory().join("config.toml")
+    app_data_config
 }
 
 pub fn app_data_directory() -> PathBuf {
     if let Some(appdata) = std::env::var_os("APPDATA") {
-        return PathBuf::from(appdata).join("LukeCapture");
+        let appdata = PathBuf::from(appdata);
+        // An empty or relative APPDATA would scatter config into the
+        // working directory; fall back to temp instead.
+        if appdata.is_absolute() {
+            return appdata.join("LukeCapture");
+        }
     }
     std::env::temp_dir().join("LukeCapture")
 }
@@ -776,7 +1036,10 @@ fn default_pictures_directory() -> PathBuf {
         return pictures.join("Luke Capture");
     }
     if let Some(profile) = std::env::var_os("USERPROFILE") {
-        return PathBuf::from(profile).join("Pictures").join("Luke Capture");
+        let profile = PathBuf::from(profile);
+        if profile.is_absolute() {
+            return profile.join("Pictures").join("Luke Capture");
+        }
     }
     std::env::temp_dir().join("Luke Capture")
 }
@@ -823,23 +1086,46 @@ fn known_folder_pictures() -> Option<PathBuf> {
 fn directory_is_writable(dir: &Path) -> bool {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
-    static CACHE: OnceLock<Mutex<HashMap<PathBuf, bool>>> = OnceLock::new();
+    use std::time::{Duration, Instant};
+    // Cached per directory, but only briefly: permission changes in
+    // a long-lived tray process are picked up again.
+    const TTL: Duration = Duration::from_secs(60);
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, (bool, Instant)>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(guard) = cache.lock()
-        && let Some(writable) = guard.get(dir)
+        && let Some((writable, checked_at)) = guard.get(dir)
+        && checked_at.elapsed() < TTL
     {
         return *writable;
     }
-    let probe = dir.join(".luke-capture-write-test");
-    let writable = match fs::write(&probe, b"") {
-        Ok(()) => {
-            let _ = fs::remove_file(probe);
-            true
+    // Unique probe name with create_new: an existing file with a
+    // predictable probe name is never truncated or deleted.
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let mut writable = false;
+    for _ in 0..100 {
+        let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let probe = dir.join(format!(
+            ".luke-capture-write-test-{}-{unique}",
+            std::process::id()
+        ));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&probe)
+        {
+            Ok(file) => {
+                drop(file);
+                let _ = fs::remove_file(&probe);
+                writable = true;
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => break,
         }
-        Err(_) => false,
-    };
+    }
     if let Ok(mut guard) = cache.lock() {
-        guard.insert(dir.to_path_buf(), writable);
+        guard.insert(dir.to_path_buf(), (writable, Instant::now()));
     }
     writable
 }
@@ -861,21 +1147,46 @@ pub enum ConfigError {
 impl std::fmt::Display for ConfigError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Io(error) => write!(f, "Konfigurasi tidak dapat diakses: {error}"),
-            Self::Parse(error) => write!(f, "Konfigurasi TOML tidak valid: {error}"),
-            Self::Serialize(error) => write!(f, "Konfigurasi tidak dapat ditulis: {error}"),
+            Self::Io(error) => write!(
+                f,
+                "{}: {error}",
+                tr(
+                    "Konfigurasi tidak dapat diakses",
+                    "Configuration cannot be accessed"
+                )
+            ),
+            Self::Parse(error) => write!(
+                f,
+                "{}: {error}",
+                tr("Konfigurasi TOML tidak valid", "Invalid TOML configuration")
+            ),
+            Self::Serialize(error) => write!(
+                f,
+                "{}: {error}",
+                tr(
+                    "Konfigurasi tidak dapat ditulis",
+                    "Configuration cannot be written"
+                )
+            ),
             Self::CorruptExisting {
                 path,
                 backup_path,
                 error,
             } => write!(
                 f,
-                "Konfigurasi di {} rusak dan TIDAK ditimpa ({error}). Cadangan: {}. Pilih Reset ke Default secara eksplisit untuk menulis ulang.",
-                path.display(),
-                backup_path
-                    .as_ref()
-                    .map(|path| path.display().to_string())
-                    .unwrap_or_else(|| "(gagal dibuat)".to_string())
+                "{}",
+                tr_format(
+                    "Konfigurasi di {} rusak dan TIDAK ditimpa ({}). Cadangan: {}. Pilih Reset ke Default secara eksplisit untuk menulis ulang.",
+                    "The configuration at {} is damaged and was NOT overwritten ({}). Backup: {}. Choose Reset to Default explicitly to rewrite it.",
+                    &[
+                        &path.display().to_string(),
+                        &error.to_string(),
+                        &backup_path
+                            .as_ref()
+                            .map(|path| path.display().to_string())
+                            .unwrap_or_else(|| tr("(gagal dibuat)", "(could not be created)").to_string()),
+                    ],
+                )
             ),
         }
     }
@@ -962,28 +1273,41 @@ pub fn process_language() -> Language {
         // lewat Config::parse: parse sendiri dapat memanggil
         // tr() (peringatan kunci asing) dan OnceLock yang
         // re-entrant akan deadlock.
-        let Ok(text) = fs::read_to_string(default_config_path()) else {
+        let Ok(text) = read_config_text(&default_config_path()) else {
             return Language::default();
         };
-        for line in text.lines() {
-            let line = line.trim();
-            if line.starts_with('[') {
-                break;
-            }
-            if let Some((name, value)) = line.split_once('=')
-                && name.trim() == "language"
-            {
-                let value = value
-                    .split('#')
-                    .next()
-                    .unwrap_or(value)
-                    .trim()
-                    .trim_matches('"');
-                return Language::parse(value).unwrap_or_default();
-            }
-        }
-        Language::default()
+        language_from_config_text(&text).unwrap_or_default()
     })
+}
+
+/// Extract the top-level `language` value from config text without a
+/// full parse. Tolerates a UTF-8 BOM, single-quoted TOML strings,
+/// quoted keys, and trailing comments.
+pub fn language_from_config_text(text: &str) -> Option<Language> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            break;
+        }
+        let Some((name, value)) = line.split_once('=') else {
+            continue;
+        };
+        let name = name.trim().trim_matches('"').trim_matches('\'');
+        if name != "language" {
+            continue;
+        }
+        let value = value.trim();
+        let value = if let Some(rest) = value.strip_prefix('"') {
+            rest.split('"').next().unwrap_or(rest)
+        } else if let Some(rest) = value.strip_prefix('\'') {
+            rest.split('\'').next().unwrap_or(rest)
+        } else {
+            value.split('#').next().unwrap_or(value).trim()
+        };
+        return Language::parse(value);
+    }
+    None
 }
 
 /// Pintasan dwibahasa backend: pilih teks ID/EN mengikuti
@@ -997,10 +1321,25 @@ pub fn tr(id: &'static str, en: &'static str) -> &'static str {
 /// lewat [`tr`] lalu tiap `{}` diganti argumen berikutnya
 /// (argumen sudah diformat pemanggil bila perlu presisi/hex).
 pub fn tr_format(id: &'static str, en: &'static str, args: &[&str]) -> String {
-    let mut out = tr(id, en).to_string();
-    for arg in args {
-        out = out.replacen("{}", arg, 1);
+    format_template(tr(id, en), args)
+}
+
+/// Replace `{}` placeholders left to right in one pass. Inserted
+/// arguments are never rescanned, so an argument containing `{}`
+/// cannot consume the next placeholder.
+pub fn format_template(template: &str, args: &[&str]) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    let mut args = args.iter();
+    while let Some(at) = rest.find("{}") {
+        out.push_str(&rest[..at]);
+        match args.next() {
+            Some(arg) => out.push_str(arg),
+            None => out.push_str("{}"),
+        }
+        rest = &rest[at + 2..];
     }
+    out.push_str(rest);
     out
 }
 
@@ -1751,7 +2090,9 @@ mod tests {
         assert!(!config.auto_save_screenshots, "auto-save default OFF");
         assert!(!config.should_auto_save_capture());
         assert_eq!(config.language, Language::Id);
-        assert!(config.filename_pattern.starts_with("LukeCapture_"));
+        // Dead keys filename_pattern/cleanup_temp_files were removed;
+        // old files carrying them now get the unknown-key warning.
+        assert!(unknown_config_keys("filename_pattern = \"x\"\ncleanup_temp_files = true\n").len() == 2);
         // Config lama tanpa field RC6 tetap aman (serde default).
         let old: Config = toml::from_str("image_format = \"png\"\n").unwrap();
         assert!(!old.close_to_tray && !old.run_at_startup && !old.auto_save_screenshots);
@@ -2077,5 +2418,122 @@ mod rc10_config_tests {
             directory_is_writable(&dir),
             "hasil cache harus dipakai, bukan probe ulang"
         );
+    }
+
+    fn temp_config_path(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "luke-capture-config-test-{}-{tag}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir.join("config.toml")
+    }
+
+    #[test]
+    fn utf16_bom_config_decodes() {
+        let text = "language = \"en\"\n";
+        let mut le = vec![0xFF, 0xFE];
+        le.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+        assert_eq!(decode_config_bytes(&le).unwrap(), text);
+        let mut be = vec![0xFE, 0xFF];
+        be.extend(text.encode_utf16().flat_map(u16::to_be_bytes));
+        assert_eq!(decode_config_bytes(&be).unwrap(), text);
+        assert!(decode_config_bytes(&[0xFF, 0xFE, 0x61]).is_err());
+        assert!(decode_config_bytes(&[0xFF, 0xFE, 0x00, 0xD8]).is_err());
+    }
+
+    #[test]
+    fn zero_byte_config_is_corrupt_not_default() {
+        assert!(Config::parse("").is_err());
+        let path = temp_config_path("zero-byte");
+        fs::write(&path, b"").unwrap();
+        assert!(Config::load_or_report(&path).is_corrupt());
+        assert!(Config::default().save(&path).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"");
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn bom_unknown_keys_still_warn_and_nested_paths_reported() {
+        assert_eq!(
+            unknown_config_keys("\u{feff}kunci_asing = 1\n"),
+            vec!["kunci_asing".to_string()]
+        );
+        let keys = unknown_config_keys(
+            "[recording.extra]\ndeep = 1\n[asing]\nchild = 2\n",
+        );
+        assert!(keys.contains(&"recording.extra".to_string()), "{keys:?}");
+        assert!(keys.contains(&"recording.extra.deep".to_string()), "{keys:?}");
+        assert!(keys.contains(&"asing.child".to_string()), "{keys:?}");
+    }
+
+    #[test]
+    fn delay_and_string_values_normalised() {
+        let config = Config::parse(
+            "delay_seconds = -5\ntray_left_click = \"SNIP\"\n[recording]\npreset = \"sharp\"\n",
+        )
+        .unwrap();
+        assert_eq!(config.delay_seconds, 0);
+        assert_eq!(config.tray_left_click, "snip");
+        assert_eq!(config.recording.preset, "tajam");
+        let config = Config::parse(
+            "delay_seconds = 99999\ntray_left_click = \"terbang\"\n[recording]\npreset = \"aneh\"\n",
+        )
+        .unwrap();
+        assert_eq!(config.delay_seconds, 60);
+        assert_eq!(config.tray_left_click, "hub");
+        assert_eq!(config.recording.preset, "hemat");
+    }
+
+    #[test]
+    fn language_text_bom_and_single_quotes() {
+        assert_eq!(
+            language_from_config_text("\u{feff}language = 'en' # english\n"),
+            Some(Language::En)
+        );
+        assert_eq!(
+            language_from_config_text("language = \"en\"\n[hotkeys]\nlanguage = \"id\"\n"),
+            Some(Language::En)
+        );
+        assert_eq!(language_from_config_text("[hotkeys]\n"), None);
+    }
+
+    #[test]
+    fn tr_format_arguments_with_braces_are_not_rescanned() {
+        assert_eq!(
+            format_template("{} lalu {}", &["{}", "kedua"]),
+            "{} lalu kedua"
+        );
+        assert_eq!(format_template("{} {}", &["satu"]), "satu {}");
+    }
+
+    #[test]
+    fn backup_reuses_identical_and_never_overwrites() {
+        let path = temp_config_path("backup-reuse");
+        fs::write(&path, "rusak satu").unwrap();
+        let first = backup_config_file(&path).unwrap();
+        let second = backup_config_file(&path).unwrap();
+        assert_eq!(first, second, "identical backup must be reused");
+        fs::write(&path, "rusak dua").unwrap();
+        let third = backup_config_file(&path).unwrap();
+        assert_ne!(third, first);
+        assert_eq!(fs::read_to_string(&first).unwrap(), "rusak satu");
+        assert_eq!(fs::read_to_string(&third).unwrap(), "rusak dua");
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn save_with_unknown_keys_keeps_a_backup() {
+        let path = temp_config_path("unknown-backup");
+        fs::write(&path, "language = \"id\"\nkunci_asing = 1 # komentar\n").unwrap();
+        Config::default().save(&path).unwrap();
+        let backup = config_backup_path(&path);
+        assert!(backup.exists(), "pre-save backup must exist");
+        assert!(
+            fs::read_to_string(&backup).unwrap().contains("kunci_asing"),
+            "unknown key must survive in the backup"
+        );
+        let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 }

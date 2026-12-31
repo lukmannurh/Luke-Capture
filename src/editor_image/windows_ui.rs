@@ -22,8 +22,8 @@ use crate::editor_image::{
     Color as EditorColor, CropHandle, CropPreset, CropSession, EditorDocument, EditorTool,
     EditorTopBarLayout, FontFamily, Padding, Point, RectF, SaveDecision, Shape, StampKind,
     TextAlign, TextMask, TextRasterRequest, ToolSettings, TopBarLabelWidths, canvas_press_is_pan,
-    decide_save, format_bytes_id, hsv_to_rgb, parse_hex_color, preview_uses_nearest, rgb_to_hsv,
-    screenshot_filename_wib, slider_fill_color,
+    clamp_pan, decide_save, format_bytes_id, hsv_to_rgb, parse_hex_color, preview_uses_nearest,
+    resize_factors, rgb_to_hsv, rotate_point_around, screenshot_filename_wib, slider_fill_color,
 };
 use crate::image_buffer::ImageBuffer;
 use eframe::egui;
@@ -104,8 +104,21 @@ fn editor_to_egui(color: EditorColor) -> egui::Color32 {
 /// Keluarga egui untuk objek teks: nama font sistem yang sama
 /// dengan ekspor GDI, terdaftar di FontDefinitions oleh
 /// `register_editor_fonts` (bukan Name tanpa registrasi).
-fn editor_font_family(family: FontFamily) -> egui::FontFamily {
-    egui::FontFamily::Name(family.label().into())
+/// Registered family name for one weight/style variant. Export
+/// (GDI) renders bold at weight 700 and synthesises italic; the
+/// preview must use the matching system font files or italic
+/// text previewed upright and bold was faked with a 1 px offset.
+fn editor_font_variant_name(family: FontFamily, bold: bool, italic: bool) -> String {
+    match (bold, italic) {
+        (false, false) => family.label().to_string(),
+        (true, false) => format!("{} Bold", family.label()),
+        (false, true) => format!("{} Italic", family.label()),
+        (true, true) => format!("{} Bold Italic", family.label()),
+    }
+}
+
+fn editor_font_family(family: FontFamily, bold: bool, italic: bool) -> egui::FontFamily {
+    egui::FontFamily::Name(editor_font_variant_name(family, bold, italic).into())
 }
 
 /// Daftarkan Segoe UI / Georgia / Consolas dari folder Fonts
@@ -119,10 +132,34 @@ fn register_editor_fonts(ctx: &egui::Context) {
     let fonts_dir = std::env::var_os("WINDIR")
         .map(|windir| PathBuf::from(windir).join("Fonts"))
         .unwrap_or_else(|| PathBuf::from(r"C:\Windows\Fonts"));
+    // Regular + bold + italic + bold-italic files per family, so
+    // preview matches the GDI export weight/style. A missing
+    // variant file falls back to the regular family chain below.
     for (name, file, fallback) in [
         ("Segoe UI", "segoeui.ttf", egui::FontFamily::Proportional),
+        ("Segoe UI Bold", "segoeuib.ttf", egui::FontFamily::Proportional),
+        ("Segoe UI Italic", "segoeuii.ttf", egui::FontFamily::Proportional),
+        (
+            "Segoe UI Bold Italic",
+            "segoeuiz.ttf",
+            egui::FontFamily::Proportional,
+        ),
         ("Georgia", "georgia.ttf", egui::FontFamily::Proportional),
+        ("Georgia Bold", "georgiab.ttf", egui::FontFamily::Proportional),
+        ("Georgia Italic", "georgiai.ttf", egui::FontFamily::Proportional),
+        (
+            "Georgia Bold Italic",
+            "georgiaz.ttf",
+            egui::FontFamily::Proportional,
+        ),
         ("Consolas", "consola.ttf", egui::FontFamily::Monospace),
+        ("Consolas Bold", "consolab.ttf", egui::FontFamily::Monospace),
+        ("Consolas Italic", "consolai.ttf", egui::FontFamily::Monospace),
+        (
+            "Consolas Bold Italic",
+            "consolaz.ttf",
+            egui::FontFamily::Monospace,
+        ),
     ] {
         if !definitions.font_data.contains_key(name)
             && let Ok(bytes) = std::fs::read(fonts_dir.join(file))
@@ -133,11 +170,22 @@ fn register_editor_fonts(ctx: &egui::Context) {
                 std::sync::Arc::new(egui::FontData::from_owned(bytes)),
             );
         }
-        let fallback_chain = definitions
+        let mut fallback_chain = definitions
             .families
             .get(&fallback)
             .cloned()
             .unwrap_or_default();
+        // Variant families fall back to their regular family first
+        // (e.g. "Segoe UI Italic" -> "Segoe UI"), not straight to
+        // the generic proportional chain.
+        if let Some(base) = name
+            .strip_suffix(" Bold Italic")
+            .or_else(|| name.strip_suffix(" Bold"))
+            .or_else(|| name.strip_suffix(" Italic"))
+            && definitions.font_data.contains_key(base)
+        {
+            fallback_chain.insert(0, base.to_string());
+        }
         let chain = definitions
             .families
             .entry(egui::FontFamily::Name(name.into()))
@@ -146,6 +194,10 @@ fn register_editor_fonts(ctx: &egui::Context) {
             chain.insert(0, name.to_string());
         }
         if chain.is_empty() {
+            *chain = fallback_chain;
+        } else if !definitions.font_data.contains_key(name) {
+            // Variant file absent on this Windows install: use the
+            // regular family chain instead of an empty one.
             *chain = fallback_chain;
         }
     }
@@ -386,7 +438,9 @@ struct DragState {
     shift_down: bool,
     /// RC10: seret 8 handle resize: (jangkar lawan, bounds awal,
     /// bentuk awal, indeks handle 0..8 searah jarum jam dari kiri-atas).
-    resizing: Option<(Point, super::RectF, super::Shape, usize)>,
+    /// (unrotated anchor, unrotated bounds, start shape, handle
+    /// index, object rotation, object centre)
+    resizing: Option<(Point, super::RectF, super::Shape, usize, f32, Point)>,
 }
 
 /// Sesi edit teks inline di kanvas (master 3.10): kotak editor
@@ -499,15 +553,22 @@ pub struct ImageEditorApp {
     nudge_burst: bool,
     color_before_custom: Option<EditorColor>,
     show_text_style: bool,
-    rotated_rx: Option<std::sync::mpsc::Receiver<(u64, Option<ImageBuffer>)>>,
-    rotated_texture: Option<egui::TextureHandle>,
+    /// Last HEX input was invalid: show the error and keep the
+    /// typed text instead of silently resetting it.
+    hex_error: bool,
+    /// Remembered picker hue: grey/black have no hue of their own,
+    /// so the SV box keeps the last chosen hue instead of snapping
+    /// to red (hue 0).
+    picker_hue: f32,
+    /// (revision, format, quality) the current/last estimate was
+    /// computed for; identical requests do not respawn the worker.
+    estimate_key: Option<(u64, u8, u8)>,
     /// Filter tekstur preview aktif: true = NEAREST (zoom >=100%).
     preview_nearest: bool,
     /// Scene screenshot CI dari env LUKE_CAPTURE_EDITOR_CI_SCENE
     /// (select | inline-text | color-picker), diterapkan sekali.
     ci_scene: Option<String>,
     ci_scene_applied: bool,
-    rotated_revision: Option<u64>,
     pub cleanup: Option<crate::handoff::HandoffCleanup>,
     copy_callback: fn(&ImageBuffer) -> Result<(), String>,
 }
@@ -596,14 +657,14 @@ impl ImageEditorApp {
             nudge_burst: false,
             color_before_custom: None,
             show_text_style: false,
-            rotated_rx: None,
-            rotated_texture: None,
+            hex_error: false,
+            picker_hue: 0.0,
+            estimate_key: None,
             preview_nearest: false,
             ci_scene: std::env::var("LUKE_CAPTURE_EDITOR_CI_SCENE")
                 .ok()
                 .filter(|value| !value.trim().is_empty()),
             ci_scene_applied: false,
-            rotated_revision: None,
             cleanup,
             copy_callback,
         }
@@ -684,19 +745,19 @@ impl ImageEditorApp {
         ctx.request_repaint_after(std::time::Duration::from_millis(360));
     }
 
-    /// K2 single helper: every document mutation marks the canvas texture
-    /// dirty and schedules the debounced size estimate. Call after add,
-    /// move, property change, delete, crop, undo/redo, rotate/flip, padding.
+    /// Geometry mutation (crop/rotate/flip/padding/undo): the base
+    /// texture must re-render. The document mutation itself already
+    /// bumped the revision, so this helper must not bump it again
+    /// (double revision churn made every estimate look stale).
     fn mark_dirty(&mut self, ctx: &egui::Context) {
-        self.document.mark_dirty();
         self.texture_dirty = true;
         self.schedule_estimate(ctx);
     }
 
-    /// RC10: mutasi objek saja (teks/warna/geser) tidak me-render
-    /// ulang tekstur base besar; objek adalah overlay vektor.
+    /// Object-only mutation (add/move/recolour/thickness/delete/
+    /// text): objects are a vector overlay, so the large base
+    /// texture is NOT re-rendered; only the estimate is rescheduled.
     fn mark_objects_dirty(&mut self, ctx: &egui::Context) {
-        self.document.mark_dirty();
         self.schedule_estimate(ctx);
     }
 
@@ -726,8 +787,26 @@ impl ImageEditorApp {
         if let Some(due) = self.estimate_due {
             let now = ctx.input(|input| input.time);
             if now >= due {
+                // Single-flight: never spawn a second encode while
+                // one is running (concurrent full renders on the
+                // target i3); retry shortly after it finishes.
+                if self.estimate_rx.is_some() {
+                    self.estimate_due = Some(now + 0.2);
+                    ctx.request_repaint_after(std::time::Duration::from_millis(210));
+                    return;
+                }
                 self.estimate_due = None;
                 let revision = self.document.revision();
+                let format_key = match self.format {
+                    ImageFormat::Png => 0u8,
+                    ImageFormat::Jpeg => 1,
+                    ImageFormat::Webp => 2,
+                };
+                let key = (revision, format_key, self.jpeg_quality);
+                if self.estimate_key == Some(key) && self.estimate_bytes.is_some() {
+                    return;
+                }
+                self.estimate_key = Some(key);
                 let document = self.document.clone();
                 let base = self.base.clone();
                 let (format, quality, lossless) =
@@ -799,63 +878,6 @@ impl ImageEditorApp {
         }
         if !self.document.has_censor_objects() {
             self.censor_revision = None;
-        }
-    }
-
-    /// RC10: objek terotasi dirender worker (WYSIWYG dengan
-    /// ekspor); overlay vektor dilewati selama tekstur siap.
-    fn poll_rotated_preview(&mut self, ctx: &egui::Context) {
-        if let Some(rx) = &self.rotated_rx {
-            match rx.try_recv() {
-                Ok((revision, image)) => {
-                    if revision == self.document.revision()
-                        && let Some(image) = image
-                    {
-                        let color_image = egui::ColorImage::from_rgba_unmultiplied(
-                            [image.width as usize, image.height as usize],
-                            &image.rgba,
-                        );
-                        match &mut self.rotated_texture {
-                            Some(texture) => texture
-                                .set(color_image, preview_texture_options(self.preview_nearest)),
-                            None => {
-                                self.rotated_texture = Some(ctx.load_texture(
-                                    "luke-capture-editor-rotated",
-                                    color_image,
-                                    preview_texture_options(self.preview_nearest),
-                                ));
-                            }
-                        }
-                        self.rotated_revision = Some(revision);
-                    }
-                    self.rotated_rx = None;
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => {
-                    ctx.request_repaint_after(std::time::Duration::from_millis(60));
-                }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.rotated_rx = None,
-            }
-        }
-        let has_rotated = self
-            .document
-            .objects()
-            .iter()
-            .any(|object| object.rotation_deg.abs() > 0.01);
-        if !has_rotated {
-            self.rotated_revision = None;
-            return;
-        }
-        let revision = self.document.revision();
-        if self.rotated_rx.is_none() && self.rotated_revision != Some(revision) {
-            let document = self.document.clone();
-            let base = self.base.clone();
-            let (tx, rx) = std::sync::mpsc::channel();
-            self.rotated_rx = Some(rx);
-            std::thread::spawn(move || {
-                let image = render_export(&document, &base).ok();
-                let _ = tx.send((revision, image));
-            });
-            ctx.request_repaint_after(std::time::Duration::from_millis(60));
         }
     }
 
@@ -1009,20 +1031,30 @@ impl ImageEditorApp {
                 .and_then(|image| {
                     let dir = std::env::temp_dir().join("LukeCapture");
                     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+                    sweep_old_pin_files(&dir);
                     let stamp = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_millis())
+                        .map(|d| d.as_nanos())
                         .unwrap_or(0);
                     let path = dir.join(format!("pin-{}-{stamp}.png", std::process::id()));
                     image
                         .save(&path, crate::config::ImageFormat::Png)
                         .map_err(|e| e.to_string())?;
-                    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-                    std::process::Command::new(exe)
-                        .arg("--pin")
-                        .arg(&path)
-                        .spawn()
-                        .map_err(|e| e.to_string())?;
+                    // Orphan guard: if the pin window cannot start,
+                    // remove the temp image instead of leaving it
+                    // behind until some later sweep.
+                    let spawned = std::env::current_exe()
+                        .and_then(|exe| {
+                            std::process::Command::new(exe)
+                                .arg("--pin")
+                                .arg(&path)
+                                .spawn()
+                        })
+                        .map(|_| ());
+                    if let Err(error) = spawned {
+                        let _ = std::fs::remove_file(&path);
+                        return Err(error.to_string());
+                    }
                     Ok(())
                 });
             let _ = tx.send(match result {
@@ -1144,16 +1176,28 @@ impl ImageEditorApp {
                 .map(|e| e.to_string_lossy().into_owned())
                 .unwrap_or_default();
             path.set_extension(self.format.extension());
-            if !old.is_empty() {
-                notice = Some(format!(
+            notice = Some(if old.is_empty() {
+                format!(
+                    "{} .{}",
+                    self.t("Ekstensi ditambahkan", "Extension added"),
+                    self.format.extension()
+                )
+            } else {
+                format!(
                     "{} .{} → .{}",
                     self.t("Ekstensi disesuaikan", "Extension adjusted"),
                     old,
                     self.format.extension()
-                ));
-            }
+                )
+            });
         }
-        if self.format == ImageFormat::Jpeg && self.base_has_alpha {
+        let objects_have_alpha = self
+            .document
+            .objects()
+            .iter()
+            .any(|object| object.color.a < 255)
+            || self.document.padding().background.a < 255;
+        if self.format == ImageFormat::Jpeg && (self.base_has_alpha || objects_have_alpha) {
             let warn = self
                 .t(
                     "JPEG tidak mendukung transparansi; latar putih dipakai",
@@ -1182,10 +1226,9 @@ impl ImageEditorApp {
                         .map_err(|e| e.to_string())
                 })
                 .and_then(|bytes| {
-                    if let Some(parent) = path.parent() {
-                        let _ = std::fs::create_dir_all(parent);
-                    }
-                    std::fs::write(&path, &bytes)
+                    // Atomic replace: a failed write keeps the
+                    // previous file intact.
+                    crate::image_buffer::write_atomically(&path, &bytes)
                         .map(|()| bytes.len() as u64)
                         .map_err(|e| format!("{fail}: {e}"))
                 });
@@ -1385,7 +1428,11 @@ impl ImageEditorApp {
         let font_screen = (self.settings.font_size * view.doc_scale * view.px).clamp(13.0, 160.0);
         let font_id = egui::FontId::new(
             font_screen,
-            editor_font_family(self.settings.text_style.family),
+            editor_font_family(
+                self.settings.text_style.family,
+                self.settings.text_style.bold,
+                self.settings.text_style.italic,
+            ),
         );
         let text_color = editor_to_egui(self.settings.color);
         let placeholder = crate::app::pick(
@@ -1568,7 +1615,7 @@ impl ImageEditorApp {
             })
         {
             self.finish_inline_text();
-            self.mark_dirty(ctx);
+            self.mark_objects_dirty(ctx);
             return;
         }
         // Enter polos di TextEdit multiline = baris baru; fokus
@@ -1668,7 +1715,12 @@ impl ImageEditorApp {
                 || input.key_down(egui::Key::ArrowDown);
             (delta, held)
         });
-        if nudge.0 != (0.0, 0.0) {
+        // A focused widget (slider/button) owns the arrow keys:
+        // nudging as well would move the object AND change the
+        // slider in one press. Clicking the canvas surrenders
+        // widget focus, which re-enables nudging.
+        let widget_focused = ctx.memory(|memory| memory.focused().is_some());
+        if nudge.0 != (0.0, 0.0) && !widget_focused {
             let (dx_nudge, dy_nudge) = nudge.0;
             if !self.nudge_burst {
                 self.document.record_history_snapshot();
@@ -1714,7 +1766,7 @@ impl ImageEditorApp {
         }) && self.document.delete_selected()
         {
             self.set_status(self.t("Objek dihapus", "Object deleted"), false);
-            self.mark_dirty(ctx);
+            self.mark_objects_dirty(ctx);
         }
         if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
             self.document.select(None);
@@ -1739,13 +1791,8 @@ impl ImageEditorApp {
         if !self.confirm_close {
             return;
         }
-        let en = self.language == "en";
         let mut action: Option<&str> = None;
-        egui::Window::new(if en {
-            "Unsaved changes"
-        } else {
-            "Perubahan belum disimpan"
-        })
+        egui::Window::new(self.t("Perubahan belum disimpan", "Unsaved changes"))
         .collapsible(false)
         .resizable(false)
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
@@ -1754,7 +1801,7 @@ impl ImageEditorApp {
             ui.horizontal(|ui| {
                 if self.action_button(
                     ui,
-                    if en { "Save" } else { "Simpan" },
+                    self.t("Simpan", "Save"),
                     egui::vec2(96.0, 36.0),
                     1,
                     true,
@@ -1764,11 +1811,7 @@ impl ImageEditorApp {
                 }
                 if self.action_button(
                     ui,
-                    if en {
-                        "Discard & Close"
-                    } else {
-                        "Buang & Keluar"
-                    },
+                    self.t("Buang & Keluar", "Discard & Close"),
                     egui::vec2(140.0, 36.0),
                     0,
                     true,
@@ -1778,7 +1821,7 @@ impl ImageEditorApp {
                 }
                 if self.action_button(
                     ui,
-                    if en { "Cancel" } else { "Batal" },
+                    self.t("Batal", "Cancel"),
                     egui::vec2(88.0, 36.0),
                     0,
                     true,
@@ -1825,6 +1868,36 @@ impl ImageEditorApp {
         self.saved_revision = self.document.revision();
         self.source_is_temp = false;
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+}
+
+/// A pin temp file is stale when it is a `pin-*.png` older than
+/// 24 hours. Pure decision so it can be unit-tested.
+fn pin_file_is_stale(name: &str, age: std::time::Duration) -> bool {
+    name.starts_with("pin-")
+        && name.ends_with(".png")
+        && age > std::time::Duration::from_secs(24 * 60 * 60)
+}
+
+/// Best-effort sweep of stale pin temp images in `dir`. Files of
+/// live pin windows are younger than 24 h in practice and are
+/// never touched; other files are ignored entirely.
+fn sweep_old_pin_files(dir: &std::path::Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let age = entry
+            .metadata()
+            .and_then(|metadata| metadata.modified())
+            .ok()
+            .and_then(|modified| modified.elapsed().ok());
+        if let Some(age) = age
+            && pin_file_is_stale(&name, age)
+        {
+            let _ = std::fs::remove_file(entry.path());
+        }
     }
 }
 
@@ -2239,6 +2312,7 @@ impl ImageEditorApp {
                     copy: measure(copy_label, 14.5),
                     copied: measure(copied_label, 15.0),
                 });
+                layout.shrink_to_fit(available);
                 if available < layout.required_content_width(true) {
                     egui::ScrollArea::horizontal()
                         .auto_shrink([false, true])
@@ -2548,7 +2622,11 @@ impl ImageEditorApp {
                 // RC9 1.2: ScrollArea horizontal pengaman saat
                 // jendela sangat kecil; Hapus Objek/format tidak
                 // pernah tertimpa atau keluar layar.
-                if ui.available_width() < 900.0 {
+                // Compact sub-bar content fits the 972 px content
+                // width of a 992 px window; scroll is only the
+                // safety net below that, not a 900-1056 px overlap
+                // gap.
+                if ui.available_width() < 940.0 {
                     egui::ScrollArea::horizontal()
                         .auto_shrink([false, true])
                         .show(ui, |ui| self.sub_bar_contents(ui));
@@ -2696,13 +2774,16 @@ impl ImageEditorApp {
         // Draft #HEX mengikuti warna aktif selama tidak sedang
         // diketik, jadi popup utama selalu menunjukkan kode
         // warna sekarang (S055).
-        let mut hex_draft = if self.subbar_text_focused {
+        let mut hex_draft = if self.subbar_text_focused || self.hex_error {
             self.hex_input.clone()
         } else {
             format!("#{:02X}{:02X}{:02X}", current.r, current.g, current.b)
         };
         let mut hex_focused = false;
+        let mut hex_error = self.hex_error;
+        let picker_alpha = self.picker_alpha.round().clamp(0.0, 255.0) as u8;
         let mut alpha = self.picker_alpha;
+        let mut remembered_hue = self.picker_hue;
         let mut cancel_custom = false;
         let recent = self.recent_colors.clone();
         let pal2 = pal;
@@ -2745,7 +2826,9 @@ impl ImageEditorApp {
                             .on_hover_text(format!("#{r:02X}{g:02X}{b:02X}"))
                             .clicked()
                         {
-                            picked = Some(EditorColor::rgb(r, g, b));
+                            // Presets keep the chosen opacity instead
+                            // of resetting it to fully opaque.
+                            picked = Some(EditorColor::rgba(r, g, b, picker_alpha));
                         }
                     }
                 });
@@ -2760,15 +2843,39 @@ impl ImageEditorApp {
                     egui::TextEdit::singleline(&mut hex_draft).hint_text("#RRGGBB"),
                 );
                 hex_focused = resp.has_focus();
-                if ui
+                if resp.changed() {
+                    hex_error = false;
+                }
+                // Enter in the HEX field applies it, same as the
+                // Apply button; invalid input shows an error and
+                // keeps the typed text instead of failing silently.
+                let enter_pressed = resp.lost_focus()
+                    && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                let apply_clicked = ui
                     .button(crate::app::pick(&lang, "Terapkan", "Apply"))
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .clicked()
-                    && let Some((r, g, b)) = parse_hex_color(&hex_draft)
-                {
-                    picked = Some(EditorColor::rgba(r, g, b, current.a));
+                    .clicked();
+                if apply_clicked || enter_pressed {
+                    match parse_hex_color(&hex_draft) {
+                        Some((r, g, b)) => {
+                            hex_error = false;
+                            picked = Some(EditorColor::rgba(r, g, b, picker_alpha));
+                        }
+                        None => hex_error = true,
+                    }
                 }
             });
+            if hex_error {
+                ui.label(
+                    egui::RichText::new(crate::app::pick(
+                        &lang,
+                        "Kode HEX tidak valid, pakai #RRGGBB",
+                        "Invalid HEX code, use #RRGGBB",
+                    ))
+                    .size(12.0)
+                    .color(egui::Color32::from_rgb(0xDC, 0x26, 0x26)),
+                );
+            }
             ui.label(
                 egui::RichText::new(crate::app::pick(
                     &lang,
@@ -2811,7 +2918,14 @@ impl ImageEditorApp {
             }
             if show_custom {
                 // RC10: kotak gradien HSV 2D (S horizontal, V vertikal).
-                let (hue, sat, val) = rgb_to_hsv(custom[0], custom[1], custom[2]);
+                let (raw_hue, sat, val) = rgb_to_hsv(custom[0], custom[1], custom[2]);
+                // Grey/black carry no hue; keep the last chosen hue
+                // so dragging saturation back up does not snap to red.
+                let hue = if sat > 0.01 && val > 0.01 {
+                    raw_hue
+                } else {
+                    remembered_hue
+                };
                 let (box_rect, box_resp) =
                     ui.allocate_exact_size(egui::vec2(168.0, 112.0), egui::Sense::click_and_drag());
                 {
@@ -2897,6 +3011,7 @@ impl ImageEditorApp {
                 {
                     let new_hue =
                         ((pos.x - hue_rect.left()) / hue_rect.width()).clamp(0.0, 1.0) * 360.0;
+                    remembered_hue = new_hue;
                     let (r, g, b) = hsv_to_rgb(new_hue, sat.max(0.01), val.max(0.01));
                     custom = [r, g, b];
                     custom_changed = true;
@@ -2940,6 +3055,14 @@ impl ImageEditorApp {
             self.hex_input = format!("#{:02X}{:02X}{:02X}", current.r, current.g, current.b);
         }
         self.show_custom_color = show_custom;
+        self.hex_error = hex_error;
+        if custom_changed {
+            let (h, sat, val) = rgb_to_hsv(custom[0], custom[1], custom[2]);
+            if sat > 0.01 && val > 0.01 {
+                remembered_hue = h;
+            }
+        }
+        self.picker_hue = remembered_hue;
         self.hex_input = hex_draft;
         self.subbar_text_focused = hex_focused;
         self.picker_alpha = alpha;
@@ -2968,7 +3091,11 @@ impl ImageEditorApp {
         }
         // Pipet: klik lalu klik kanvas mengambil warna asli.
         let eyedropper_label = if self.eyedropper_active {
-            self.t("Klik gambar...", "Click the image...")
+            if compact {
+                self.t("Klik…", "Click…")
+            } else {
+                self.t("Klik gambar...", "Click the image...")
+            }
         } else {
             self.t("Pipet", "Eyedropper")
         };
@@ -2977,9 +3104,9 @@ impl ImageEditorApp {
             eyedropper_label,
             egui::vec2(
                 if self.eyedropper_active {
-                    if compact { 104.0 } else { 118.0 }
+                    if compact { 76.0 } else { 118.0 }
                 } else if compact {
-                    68.0
+                    60.0
                 } else {
                     76.0
                 },
@@ -3007,7 +3134,12 @@ impl ImageEditorApp {
         if self.eyedropper_active
             && let Some(preview) = self.eyedropper_preview
         {
-            let (rect, _) = ui.allocate_exact_size(egui::vec2(26.0, 26.0), egui::Sense::hover());
+            let (rect, swatch_response) =
+                ui.allocate_exact_size(egui::vec2(26.0, 26.0), egui::Sense::hover());
+            swatch_response.on_hover_text(format!(
+                "#{:02X}{:02X}{:02X}",
+                preview.r, preview.g, preview.b
+            ));
             ui.painter()
                 .rect_filled(rect, egui::CornerRadius::same(6), editor_to_egui(preview));
             ui.painter().rect_stroke(
@@ -3016,14 +3148,18 @@ impl ImageEditorApp {
                 egui::Stroke::new(1.0, pal.border),
                 egui::StrokeKind::Inside,
             );
-            ui.label(
-                egui::RichText::new(format!(
-                    "#{:02X}{:02X}{:02X}",
-                    preview.r, preview.g, preview.b
-                ))
-                .size(13.0)
-                .color(pal.text),
-            );
+            // Compact: swatch only, so the sub-bar cannot overflow
+            // at 992 px; the hex value is in the tooltip.
+            if !compact {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "#{:02X}{:02X}{:02X}",
+                        preview.r, preview.g, preview.b
+                    ))
+                    .size(13.0)
+                    .color(pal.text),
+                );
+            }
         }
     }
 
@@ -3041,8 +3177,12 @@ impl ImageEditorApp {
                 // petunjuk singkat ada di tooltip tiap tombol.
                 if self.action_button(
                     ui,
-                    self.t("Putar 90°", "Rotate 90°"),
-                    egui::vec2(if compact { 76.0 } else { 88.0 }, 32.0),
+                    if compact {
+                        "↻ 90°"
+                    } else {
+                        self.t("Putar 90°", "Rotate 90°")
+                    },
+                    egui::vec2(if compact { 56.0 } else { 88.0 }, 32.0),
                     0,
                     true,
                     self.t("Putar gambar 90 derajat", "Rotate image 90 degrees"),
@@ -3054,7 +3194,7 @@ impl ImageEditorApp {
                 if self.action_button(
                     ui,
                     "Flip H",
-                    egui::vec2(if compact { 60.0 } else { 68.0 }, 32.0),
+                    egui::vec2(if compact { 52.0 } else { 68.0 }, 32.0),
                     0,
                     true,
                     self.t("Balik horizontal", "Flip horizontally"),
@@ -3066,7 +3206,7 @@ impl ImageEditorApp {
                 if self.action_button(
                     ui,
                     "Flip V",
-                    egui::vec2(if compact { 60.0 } else { 68.0 }, 32.0),
+                    egui::vec2(if compact { 52.0 } else { 68.0 }, 32.0),
                     0,
                     true,
                     self.t("Balik vertikal", "Flip vertically"),
@@ -3078,8 +3218,12 @@ impl ImageEditorApp {
                 let has_selection = self.document.selection().is_some();
                 if self.action_button(
                     ui,
-                    self.t("Hapus Objek", "Delete Object"),
-                    egui::vec2(if compact { 104.0 } else { 112.0 }, 32.0),
+                    if compact {
+                        self.t("Hapus", "Delete")
+                    } else {
+                        self.t("Hapus Objek", "Delete Object")
+                    },
+                    egui::vec2(if compact { 64.0 } else { 112.0 }, 32.0),
                     0,
                     has_selection,
                     self.t(
@@ -3094,7 +3238,7 @@ impl ImageEditorApp {
                 if self.action_button(
                     ui,
                     "⧉",
-                    egui::vec2(if compact { 36.0 } else { 40.0 }, 32.0),
+                    egui::vec2(if compact { 30.0 } else { 40.0 }, 32.0),
                     0,
                     has_selection,
                     self.t("Duplikat objek (Ctrl+D)", "Duplicate object (Ctrl+D)"),
@@ -3106,7 +3250,7 @@ impl ImageEditorApp {
                 if self.action_button(
                     ui,
                     "↑",
-                    egui::vec2(if compact { 30.0 } else { 34.0 }, 32.0),
+                    egui::vec2(if compact { 26.0 } else { 34.0 }, 32.0),
                     0,
                     has_selection,
                     self.t("Layer naik (PageUp)", "Bring forward (PageUp)"),
@@ -3118,7 +3262,7 @@ impl ImageEditorApp {
                 if self.action_button(
                     ui,
                     "↓",
-                    egui::vec2(if compact { 30.0 } else { 34.0 }, 32.0),
+                    egui::vec2(if compact { 26.0 } else { 34.0 }, 32.0),
                     0,
                     has_selection,
                     self.t("Layer turun (PageDown)", "Send backward (PageDown)"),
@@ -3130,7 +3274,7 @@ impl ImageEditorApp {
                 // RC10: stempel vektor di tengah gambar.
                 let mut stamp_pick: Option<StampKind> = None;
                 egui::ComboBox::from_id_salt("editor-stamp")
-                    .width(if compact { 84.0 } else { 96.0 })
+                    .width(if compact { 76.0 } else { 96.0 })
                     .selected_text(self.t("Stempel", "Stamp"))
                     .show_ui(ui, |ui| {
                         for kind in [
@@ -3185,7 +3329,14 @@ impl ImageEditorApp {
                 // di trek terang hampir tak terlihat (temuan
                 // screenshot CI slider Ukuran).
                 let (slider_changed, _) =
-                    contrast_slider(ui, &pal, &mut self.settings.font_size, 14.0, 72.0, 100.0);
+                    contrast_slider(
+                    ui,
+                    &pal,
+                    &mut self.settings.font_size,
+                    14.0,
+                    72.0,
+                    if compact { 72.0 } else { 100.0 },
+                );
                 if slider_changed {
                     edited = true;
                 }
@@ -3196,8 +3347,12 @@ impl ImageEditorApp {
                 );
                 if self.action_button(
                     ui,
-                    self.t("Gaya Teks", "Text Style"),
-                    egui::vec2(92.0, 32.0),
+                    if compact {
+                        self.t("Gaya", "Style")
+                    } else {
+                        self.t("Gaya Teks", "Text Style")
+                    },
+                    egui::vec2(if compact { 56.0 } else { 92.0 }, 32.0),
                     if self.show_text_style { 1 } else { 0 },
                     true,
                     self.t(
@@ -3227,7 +3382,7 @@ impl ImageEditorApp {
                     if self.action_button(
                         ui,
                         label,
-                        egui::vec2(80.0, 32.0),
+                        egui::vec2(if compact { 72.0 } else { 80.0 }, 32.0),
                         if selected { 1 } else { 0 },
                         true,
                         self.t("Mode sensor area", "Area censor mode"),
@@ -3242,7 +3397,7 @@ impl ImageEditorApp {
                 );
                 if self.tool == EditorTool::Blur {
                     let mut radius = self.settings.blur_radius as f32;
-                    let (changed, _) = contrast_slider(ui, &pal, &mut radius, 4.0, 32.0, 100.0);
+                    let (changed, _) = contrast_slider(ui, &pal, &mut radius, 4.0, 32.0, if compact { 72.0 } else { 100.0 });
                     if changed {
                         self.settings.blur_radius = radius.round().clamp(4.0, 32.0) as u32;
                     }
@@ -3253,7 +3408,7 @@ impl ImageEditorApp {
                     );
                 } else {
                     let mut block = self.settings.pixelate_block as f32;
-                    let (changed, _) = contrast_slider(ui, &pal, &mut block, 4.0, 40.0, 100.0);
+                    let (changed, _) = contrast_slider(ui, &pal, &mut block, 4.0, 40.0, if compact { 72.0 } else { 100.0 });
                     if changed {
                         self.settings.pixelate_block = block.round().clamp(4.0, 40.0) as u32;
                     }
@@ -3278,7 +3433,7 @@ impl ImageEditorApp {
                     &mut self.settings.number_radius,
                     10.0,
                     40.0,
-                    100.0,
+                    if compact { 72.0 } else { 100.0 },
                 );
                 ui.label(
                     egui::RichText::new(format!("{:.0}", self.settings.number_radius))
@@ -3474,7 +3629,7 @@ impl ImageEditorApp {
             self.document
                 .set_selected_thickness_live(self.settings.thickness);
             let ctx = ui.ctx().clone();
-            self.mark_dirty(&ctx);
+            self.mark_objects_dirty(&ctx);
         }
         if finished {
             self.property_snapshot_taken = false;
@@ -3540,7 +3695,11 @@ impl ImageEditorApp {
             if ui
                 .checkbox(
                     &mut self.always_ask_location,
-                    crate::app::pick(&lang, "Tanya lokasi", "Ask location"),
+                    if compact {
+                        crate::app::pick(&lang, "Tanya", "Ask")
+                    } else {
+                        crate::app::pick(&lang, "Tanya lokasi", "Ask location")
+                    },
                 )
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                 .on_hover_text(self.t(
@@ -3555,7 +3714,7 @@ impl ImageEditorApp {
             if self.action_button(
                 ui,
                 "Padding",
-                egui::vec2(if compact { 72.0 } else { 84.0 }, 32.0),
+                egui::vec2(if compact { 64.0 } else { 84.0 }, 32.0),
                 if padding_on { 1 } else { 0 },
                 true,
                 self.t("Padding 24 px + bingkai teal", "24 px padding + teal frame"),
@@ -3584,7 +3743,7 @@ impl ImageEditorApp {
                         &mut quality,
                         95.0,
                         100.0,
-                        if compact { 88.0 } else { 110.0 },
+                        if compact { 56.0 } else { 110.0 },
                     );
                     if changed {
                         self.jpeg_quality = quality.round().clamp(95.0, 100.0) as u8;
@@ -3592,30 +3751,43 @@ impl ImageEditorApp {
                         self.schedule_estimate(&ctx);
                     }
                     ui.label(
-                        egui::RichText::new(format!(
-                            "{} {}",
-                            self.t("Kualitas", "Quality"),
-                            self.jpeg_quality
-                        ))
+                        egui::RichText::new(if compact {
+                            format!("{}", self.jpeg_quality)
+                        } else {
+                            format!(
+                                "{} {}",
+                                self.t("Kualitas", "Quality"),
+                                self.jpeg_quality
+                            )
+                        })
                         .size(14.0)
                         .color(pal.muted),
-                    );
+                    )
+                    .on_hover_text(self.t("Kualitas JPEG", "JPEG quality"));
                 }
                 ImageFormat::Webp => {
-                    if ui
-                        .checkbox(&mut self.webp_lossless, "Lossless")
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .changed()
-                    {
-                        let ctx = ui.ctx().clone();
-                        self.schedule_estimate(&ctx);
-                    }
+                    // Honest UI: the WebP encoder is lossless-only,
+                    // so this is a checked, disabled indicator, not
+                    // a toggle that silently does nothing.
+                    self.webp_lossless = true;
+                    let mut always_lossless = true;
+                    ui.add_enabled(
+                        false,
+                        egui::Checkbox::new(
+                            &mut always_lossless,
+                            self.t("Lossless (selalu)", "Lossless (always)"),
+                        ),
+                    )
+                    .on_hover_text(self.t(
+                        "WebP selalu lossless; mode lossy tidak tersedia",
+                        "WebP is always lossless; no lossy mode",
+                    ));
                 }
                 ImageFormat::Png => {}
             }
             let previous = self.format;
             egui::ComboBox::from_id_salt("editor-format")
-                .width(if compact { 72.0 } else { 84.0 })
+                .width(if compact { 68.0 } else { 84.0 })
                 .selected_text(match self.format {
                     ImageFormat::Png => "PNG",
                     ImageFormat::Jpeg => "JPEG",
@@ -3646,6 +3818,11 @@ impl ImageEditorApp {
                     .inner_margin(egui::Margin::symmetric(10, 4)),
             )
             .show(ui, |ui| {
+                // At 992 px each column is ~324 px; the full zoom
+                // cluster alone needs more, so compact mode drops
+                // the duplicate 100% button (the percent button
+                // already jumps to 100%) and shrinks the rest.
+                let compact = ui.available_width() < 1180.0;
                 ui.columns(3, |columns| {
                     // Left: dimensions + zoom controls.
                     columns[0].horizontal_centered(|ui| {
@@ -3661,7 +3838,7 @@ impl ImageEditorApp {
                         if self.action_button(
                             ui,
                             "−",
-                            egui::vec2(30.0, 28.0),
+                            egui::vec2(if compact { 26.0 } else { 30.0 }, 28.0),
                             0,
                             self.last_effective_scale > 0.101,
                             self.t("Perkecil", "Zoom out"),
@@ -3672,7 +3849,7 @@ impl ImageEditorApp {
                         if self.action_button(
                             ui,
                             &format!("{percent}%"),
-                            egui::vec2(60.0, 28.0),
+                            egui::vec2(if compact { 52.0 } else { 60.0 }, 28.0),
                             0,
                             true,
                             "Zoom 100%",
@@ -3683,28 +3860,30 @@ impl ImageEditorApp {
                         if self.action_button(
                             ui,
                             "+",
-                            egui::vec2(30.0, 28.0),
+                            egui::vec2(if compact { 26.0 } else { 30.0 }, 28.0),
                             0,
                             self.last_effective_scale < 7.99,
                             self.t("Perbesar", "Zoom in"),
                         ) {
                             self.zoom = Some((self.last_effective_scale * 1.25).clamp(0.1, 8.0));
                         }
-                        if self.action_button(
-                            ui,
-                            "100%",
+                        if !compact
+                            && self.action_button(
+                                ui,
+                                "100%",
                             egui::vec2(52.0, 28.0),
                             if self.zoom == Some(1.0) { 1 } else { 0 },
                             true,
-                            self.t("Zoom 100% (1:1 tajam)", "Zoom 100% (sharp 1:1)"),
-                        ) {
+                                self.t("Zoom 100% (1:1 tajam)", "Zoom 100% (sharp 1:1)"),
+                            )
+                        {
                             self.zoom = Some(1.0);
                             self.pan = egui::Vec2::ZERO;
                         }
                         if self.action_button(
                             ui,
                             "Fit",
-                            egui::vec2(48.0, 28.0),
+                            egui::vec2(if compact { 42.0 } else { 48.0 }, 28.0),
                             if self.zoom.is_none() { 1 } else { 0 },
                             true,
                             self.t("Pas ke jendela", "Fit to window"),
@@ -3722,18 +3901,18 @@ impl ImageEditorApp {
                         let text = match self.format {
                             ImageFormat::Png => format!("PNG • {estimate}"),
                             ImageFormat::Jpeg => {
-                                format!(
-                                    "JPEG • {} {} • {estimate}",
-                                    self.t("Kualitas", "Quality"),
-                                    self.jpeg_quality
-                                )
+                                if compact {
+                                    format!("JPEG {} • {estimate}", self.jpeg_quality)
+                                } else {
+                                    format!(
+                                        "JPEG • {} {} • {estimate}",
+                                        self.t("Kualitas", "Quality"),
+                                        self.jpeg_quality
+                                    )
+                                }
                             }
                             ImageFormat::Webp => {
-                                if self.webp_lossless {
-                                    format!("WebP • Lossless • {estimate}")
-                                } else {
-                                    format!("WebP • {estimate}")
-                                }
+                                format!("WebP • Lossless • {estimate}")
                             }
                         };
                         ui.label(egui::RichText::new(text).size(14.0).color(pal.muted));
@@ -3743,7 +3922,7 @@ impl ImageEditorApp {
                         egui::Layout::right_to_left(egui::Align::Center),
                         |ui| {
                             ui.spacing_mut().item_spacing.x = 8.0;
-                            if let Some(path) = &self.saved_path {
+                            if !compact && let Some(path) = &self.saved_path {
                                 let short = path
                                     .file_name()
                                     .map(|name| name.to_string_lossy().into_owned())
@@ -4062,10 +4241,18 @@ impl ImageEditorApp {
                     self.texture_dirty = true;
                     self.base_texture = None;
                     self.censor_revision = None;
-                    self.rotated_revision = None;
                 }
                 self.refresh_textures(&ctx);
                 let canvas_size = egui::vec2(image_width as f32 * px, image_height as f32 * px);
+                // Pan clamp: at least 64 screen px of the image
+                // always stays inside the canvas.
+                let (pan_x, pan_y) = clamp_pan(
+                    (self.pan.x, self.pan.y),
+                    (available.x, available.y),
+                    (canvas_size.x, canvas_size.y),
+                    64.0,
+                );
+                self.pan = egui::vec2(pan_x, pan_y);
                 let (rect, response) =
                     ui.allocate_exact_size(available, egui::Sense::click_and_drag());
                 // Origin dibulatkan ke piksel bulat agar teks
@@ -4102,12 +4289,11 @@ impl ImageEditorApp {
                 }
                 let censor_ready = self.censor_revision == Some(self.document.revision())
                     && self.document.has_censor_objects();
-                let rotated_ready = self.rotated_revision == Some(self.document.revision())
-                    && self.rotated_texture.is_some();
+                // Rotated objects preview as rotated vectors (see
+                // draw_shape), so no full-canvas worker render is
+                // needed and dragging rotation has no stale jump.
                 let texture = if self.crop.is_some() {
                     self.base_texture.as_ref().or(self.texture.as_ref())
-                } else if rotated_ready {
-                    self.rotated_texture.as_ref().or(self.texture.as_ref())
                 } else if censor_ready {
                     self.censor_texture.as_ref().or(self.texture.as_ref())
                 } else {
@@ -4135,6 +4321,75 @@ impl ImageEditorApp {
                 }
 
                 self.canvas_pointer(ui, &response, &view, rect);
+                // Right-click quick colour popup (Flameshot pattern):
+                // presets + recent colours at the cursor, keeping
+                // the chosen opacity.
+                if self.crop.is_none() {
+                    let mut picked: Option<EditorColor> = None;
+                    let picker_alpha =
+                        self.picker_alpha.round().clamp(0.0, 255.0) as u8;
+                    let recent = self.recent_colors.clone();
+                    let lang = self.language.clone();
+                    response.context_menu(|ui| {
+                        ui.label(crate::app::pick(&lang, "Warna", "Colour"));
+                        for row in COLOR_PRESETS.chunks(4) {
+                            ui.horizontal(|ui| {
+                                for &(r, g, b) in row {
+                                    let (swatch, swatch_response) = ui
+                                        .allocate_exact_size(
+                                            egui::vec2(28.0, 28.0),
+                                            egui::Sense::click(),
+                                        );
+                                    ui.painter().rect_filled(
+                                        swatch,
+                                        egui::CornerRadius::same(6),
+                                        egui::Color32::from_rgb(r, g, b),
+                                    );
+                                    if swatch_response
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .on_hover_text(format!("#{r:02X}{g:02X}{b:02X}"))
+                                        .clicked()
+                                    {
+                                        picked =
+                                            Some(EditorColor::rgba(r, g, b, picker_alpha));
+                                        ui.close();
+                                    }
+                                }
+                            });
+                        }
+                        if !recent.is_empty() {
+                            ui.separator();
+                            ui.label(crate::app::pick(
+                                &lang,
+                                "Terakhir dipakai",
+                                "Recently used",
+                            ));
+                            ui.horizontal(|ui| {
+                                for color in &recent {
+                                    let (swatch, resp) = ui.allocate_exact_size(
+                                        egui::vec2(24.0, 24.0),
+                                        egui::Sense::click(),
+                                    );
+                                    ui.painter().rect_filled(
+                                        swatch,
+                                        egui::CornerRadius::same(5),
+                                        editor_to_egui(*color),
+                                    );
+                                    if resp
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .clicked()
+                                    {
+                                        picked = Some(*color);
+                                        ui.close();
+                                    }
+                                }
+                            });
+                        }
+                    });
+                    if let Some(color) = picked {
+                        self.apply_picked_color(color, &ctx);
+                    }
+                }
                 // Kotak editor inline tepat di titik klik teks.
                 if self.crop.is_none() {
                     self.inline_text_overlay(&ctx, &view, rect);
@@ -4193,12 +4448,7 @@ impl ImageEditorApp {
         } else {
             None
         };
-        let rotated_ready = self.rotated_revision == Some(self.document.revision())
-            && self.rotated_texture.is_some();
         for object in self.document.objects() {
-            if rotated_ready {
-                continue;
-            }
             if Some(object.id) == editing_text_id {
                 continue;
             }
@@ -4217,6 +4467,8 @@ impl ImageEditorApp {
                 &object.shape,
                 editor_to_egui(object.color),
                 object.thickness,
+                object.rotation_deg,
+                object.center(),
             );
         }
         // Draft shape while dragging, in the picker colour.
@@ -4238,6 +4490,8 @@ impl ImageEditorApp {
                 &shape,
                 editor_to_egui(self.settings.color_for(self.tool)),
                 thickness,
+                0.0,
+                Point::default(),
             );
         }
         // Selection border (also the visible box around a placed text).
@@ -4248,51 +4502,47 @@ impl ImageEditorApp {
         if editing_text_id.is_none()
             && let Some(object) = self.document.selected_object()
         {
-            let bounds = object.bounds();
-            let min = view.doc_to_screen(Point::new(bounds.x, bounds.y));
-            let max = view.doc_to_screen(Point::new(bounds.right(), bounds.bottom()));
-            let rect = egui::Rect::from_two_pos(min, max).expand(4.0);
-            painter.rect_stroke(
-                rect,
-                egui::CornerRadius::same(2),
-                egui::Stroke::new(1.5, TEAL_ACCENT),
-                egui::StrokeKind::Outside,
-            );
-            for corner in [
-                rect.left_top(),
-                egui::pos2(rect.center().x, rect.top()),
-                rect.right_top(),
-                egui::pos2(rect.right(), rect.center().y),
-                rect.right_bottom(),
-                egui::pos2(rect.center().x, rect.bottom()),
-                rect.left_bottom(),
-                egui::pos2(rect.left(), rect.center().y),
-            ] {
+            // Frame follows the rotated bounds, not the axis-aligned
+            // box, so handles sit on the visible object.
+            let centre = view.doc_to_screen(object.center());
+            let frame = selection_frame_screen(object, view);
+            for i in 0..4 {
+                painter.line_segment(
+                    [frame[i], frame[(i + 1) % 4]],
+                    egui::Stroke::new(1.5, TEAL_ACCENT),
+                );
+            }
+            let handles = selection_handle_positions(&frame);
+            for handle in handles {
                 painter.rect_filled(
-                    egui::Rect::from_center_size(corner, egui::vec2(7.0, 7.0)),
+                    egui::Rect::from_center_size(handle, egui::vec2(7.0, 7.0)),
                     egui::CornerRadius::same(1),
                     TEAL_ACCENT,
                 );
             }
-            // Handle rotasi di atas tengah + garis penghubung.
-            let rotate_handle = egui::pos2(rect.center().x, rect.top() - 26.0);
-            painter.line_segment(
-                [egui::pos2(rect.center().x, rect.top()), rotate_handle],
-                egui::Stroke::new(1.5, TEAL_ACCENT),
-            );
-            painter.circle_filled(rotate_handle, 8.0, TEAL_ACCENT);
-            painter.circle_stroke(
-                rotate_handle,
-                8.0,
-                egui::Stroke::new(2.0, egui::Color32::WHITE),
-            );
-            painter.text(
-                rotate_handle,
-                egui::Align2::CENTER_CENTER,
-                "↻",
-                egui::FontId::new(12.0, egui::FontFamily::Proportional),
-                egui::Color32::WHITE,
-            );
+            if !object.is_censor() {
+                // Rotate handle above the top edge midpoint, along
+                // the edge's outward normal.
+                let top_mid = handles[1];
+                let rotate_handle = rotate_handle_screen(&frame, centre);
+                painter.line_segment(
+                    [top_mid, rotate_handle],
+                    egui::Stroke::new(1.5, TEAL_ACCENT),
+                );
+                painter.circle_filled(rotate_handle, 8.0, TEAL_ACCENT);
+                painter.circle_stroke(
+                    rotate_handle,
+                    8.0,
+                    egui::Stroke::new(2.0, egui::Color32::WHITE),
+                );
+                painter.text(
+                    rotate_handle,
+                    egui::Align2::CENTER_CENTER,
+                    "↻",
+                    egui::FontId::new(12.0, egui::FontFamily::Proportional),
+                    egui::Color32::WHITE,
+                );
+            }
         }
     }
 
@@ -4410,15 +4660,17 @@ impl ImageEditorApp {
         let ctx = ui.ctx().clone();
         let hover = response.hover_pos();
         let interact = response.interact_pointer_pos();
-        let (pressed, released, middle_pressed, space_down, scroll) = ui.input(|input| {
-            (
-                input.pointer.button_pressed(egui::PointerButton::Primary),
-                input.pointer.button_released(egui::PointerButton::Primary),
-                input.pointer.button_pressed(egui::PointerButton::Middle),
-                input.key_down(egui::Key::Space),
-                input.smooth_scroll_delta.y,
-            )
-        });
+        let (pressed, released, middle_pressed, space_down, scroll, alt_down) =
+            ui.input(|input| {
+                (
+                    input.pointer.button_pressed(egui::PointerButton::Primary),
+                    input.pointer.button_released(egui::PointerButton::Primary),
+                    input.pointer.button_pressed(egui::PointerButton::Middle),
+                    input.key_down(egui::Key::Space),
+                    input.smooth_scroll_delta.y,
+                    input.modifiers.alt,
+                )
+            });
         let typing = ctx.egui_wants_keyboard_input();
         // RC8 2.1 (root cause kotak muncul-hilang): klik DI DALAM
         // kotak edit inline tidak boleh mencapai canvas_press,
@@ -4443,7 +4695,22 @@ impl ImageEditorApp {
         if let Some(pos) = hover
             && canvas_rect.contains(pos)
         {
-            if scroll != 0.0 {
+            if scroll != 0.0 && alt_down {
+                // Alt+wheel adjusts stroke thickness (plain wheel
+                // stays zoom-to-cursor).
+                let step = if scroll > 0.0 { 1.0 } else { -1.0 };
+                self.settings.thickness =
+                    (self.settings.thickness + step).clamp(1.0, 24.0);
+                if self.document.selection().is_some() {
+                    if !self.property_snapshot_taken {
+                        self.document.record_history_snapshot();
+                        self.property_snapshot_taken = true;
+                    }
+                    self.document
+                        .set_selected_thickness_live(self.settings.thickness);
+                    self.mark_objects_dirty(&ctx);
+                }
+            } else if scroll != 0.0 {
                 // RC10: zoom ke kursor, titik dokumen di bawah
                 // kursor tetap di tempat; rentang 10%..800%.
                 let new_px = (view.px * (scroll * 0.0015).exp()).clamp(0.1, 8.0);
@@ -4545,7 +4812,8 @@ impl ImageEditorApp {
         if self.eyedropper_active && !pan {
             let sampled = self.sample_at_screen(view, pos);
             if let Some(color) = sampled {
-                self.apply_picked_color(color, ctx);
+                let alpha = self.picker_alpha.round().clamp(0.0, 255.0) as u8;
+                self.apply_picked_color(color.with_alpha(alpha), ctx);
             }
             self.eyedropper_active = false;
             self.eyedropper_preview = None;
@@ -4561,7 +4829,7 @@ impl ImageEditorApp {
                 return;
             }
             self.finish_inline_text();
-            self.mark_dirty(ctx);
+            self.mark_objects_dirty(ctx);
         }
         // Canvas takes keyboard focus so Space pans instead of
         // re-triggering the last clicked button.
@@ -4618,25 +4886,24 @@ impl ImageEditorApp {
         );
         match self.tool {
             EditorTool::Select => {
-                // RC10: 8 handle resize objek terpilih.
+                // 8 resize handles on the rotated frame; resize
+                // maths runs in the object's unrotated frame.
                 if let Some(object) = self.document.selected_object() {
-                    let bounds = object.bounds();
-                    let min = view.doc_to_screen(Point::new(bounds.x, bounds.y));
-                    let max = view.doc_to_screen(Point::new(bounds.right(), bounds.bottom()));
-                    let rect = egui::Rect::from_two_pos(min, max).expand(4.0);
-                    let corners = [
-                        rect.left_top(),
-                        egui::pos2(rect.center().x, rect.top()),
-                        rect.right_top(),
-                        egui::pos2(rect.right(), rect.center().y),
-                        rect.right_bottom(),
-                        egui::pos2(rect.center().x, rect.bottom()),
-                        rect.left_bottom(),
-                        egui::pos2(rect.left(), rect.center().y),
-                    ];
-                    if let Some(index) = corners.iter().position(|c| c.distance(pos) <= 9.0) {
-                        let opposite = corners[(index + 4) % 8];
-                        let anchor = view.screen_to_doc(opposite);
+                    let frame = selection_frame_screen(object, view);
+                    let handles = selection_handle_positions(&frame);
+                    if let Some(index) = handles.iter().position(|c| c.distance(pos) <= 9.0) {
+                        let bounds = object.unrotated_bounds();
+                        let unrotated_handles = [
+                            Point::new(bounds.x, bounds.y),
+                            Point::new(bounds.center().x, bounds.y),
+                            Point::new(bounds.right(), bounds.y),
+                            Point::new(bounds.right(), bounds.center().y),
+                            Point::new(bounds.right(), bounds.bottom()),
+                            Point::new(bounds.center().x, bounds.bottom()),
+                            Point::new(bounds.x, bounds.bottom()),
+                            Point::new(bounds.x, bounds.center().y),
+                        ];
+                        let anchor = unrotated_handles[(index + 4) % 8];
                         self.drag = Some(DragState {
                             start: raw,
                             current: raw,
@@ -4652,23 +4919,27 @@ impl ImageEditorApp {
                             rotate_start_deg: 0.0,
                             shift_down: false,
                             ctrl_down: false,
-                            resizing: Some((anchor, bounds, object.shape.clone(), index)),
+                            resizing: Some((
+                                anchor,
+                                bounds,
+                                object.shape.clone(),
+                                index,
+                                object.rotation_deg,
+                                object.center(),
+                            )),
                         });
                         return;
                     }
                 }
-                // RC10: handle rotasi objek terpilih.
-                if let Some(object) = self.document.selected_object() {
-                    let bounds = object.bounds();
-                    let min = view.doc_to_screen(Point::new(bounds.x, bounds.y));
-                    let max = view.doc_to_screen(Point::new(bounds.right(), bounds.bottom()));
-                    let rect = egui::Rect::from_two_pos(min, max).expand(4.0);
-                    let handle = egui::pos2(rect.center().x, rect.top() - 26.0);
+                // Rotate handle (not offered for blur/pixelate).
+                if let Some(object) = self.document.selected_object()
+                    && !object.is_censor()
+                {
+                    let frame = selection_frame_screen(object, view);
+                    let centre = view.doc_to_screen(object.center());
+                    let handle = rotate_handle_screen(&frame, centre);
                     if handle.distance(pos) <= 12.0 {
-                        let center = Point::new(
-                            bounds.x + bounds.width / 2.0,
-                            bounds.y + bounds.height / 2.0,
-                        );
+                        let center = object.center();
                         self.drag = Some(DragState {
                             start: center,
                             current: raw,
@@ -4839,23 +5110,29 @@ impl ImageEditorApp {
         }
         drag.last_screen = pos;
         let point = view.screen_to_doc(pos);
-        if let Some((anchor, start_bounds, start_shape, index)) = drag.resizing.clone() {
+        if let Some((anchor, start_bounds, start_shape, index, rotation_deg, center)) =
+            drag.resizing.clone()
+        {
             if !drag.history_taken {
                 self.document.record_history_snapshot();
                 drag.history_taken = true;
             }
-            let fx = if matches!(index, 1 | 5) || start_bounds.width <= 0.0 {
-                1.0
-            } else {
-                ((point.x - anchor.x) / (drag.start.x - anchor.x)).clamp(0.05, 20.0)
-            };
-            let fy = if matches!(index, 3 | 7) || start_bounds.height <= 0.0 {
-                1.0
-            } else {
-                ((point.y - anchor.y) / (drag.start.y - anchor.y)).clamp(0.05, 20.0)
-            };
+            // Work in the object's unrotated frame; Ctrl snaps the
+            // resulting size to a 5 px grid, Shift resizes
+            // symmetrically around the centre.
+            let local_start = rotate_point_around(drag.start, center, -rotation_deg);
+            let local_point = rotate_point_around(point, center, -rotation_deg);
+            let (fx, fy, scale_anchor) = resize_factors(
+                index,
+                local_start,
+                local_point,
+                anchor,
+                start_bounds,
+                drag.ctrl_down,
+                drag.shift_down,
+            );
             let mut shape = start_shape;
-            shape.scale(anchor, fx, fy);
+            shape.scale(scale_anchor, fx, fy);
             self.document.set_selected_shape_live(shape);
             drag.current = point;
             return;
@@ -4975,7 +5252,7 @@ impl ImageEditorApp {
                         .objects()
                         .iter()
                         .rev()
-                        .any(|object| object.bounds().contains(point, 2.0))
+                        .any(|object| object.contains_point(point, 2.0))
                     {
                         egui::CursorIcon::Move
                     } else {
@@ -4988,6 +5265,52 @@ impl ImageEditorApp {
         };
         ctx.set_cursor_icon(icon);
     }
+}
+
+/// Selection frame quad in screen space: rotated bounds corners
+/// pushed 4 px outward from the centre. Drawing and press
+/// hit-testing share this so handles always match the picture.
+fn selection_frame_screen(
+    object: &crate::editor_image::EditorObject,
+    view: &View,
+) -> Vec<egui::Pos2> {
+    let centre = view.doc_to_screen(object.center());
+    object
+        .rotated_corners()
+        .iter()
+        .map(|corner| {
+            let screen = view.doc_to_screen(*corner);
+            screen + (screen - centre).normalized() * 4.0
+        })
+        .collect()
+}
+
+/// Rotate-handle screen position for a selection frame.
+fn rotate_handle_screen(frame: &[egui::Pos2], centre: egui::Pos2) -> egui::Pos2 {
+    let handles = selection_handle_positions(frame);
+    let top_mid = handles[1];
+    let edge = frame[1] - frame[0];
+    let mut normal = egui::vec2(edge.y, -edge.x).normalized();
+    if (top_mid + normal - centre).length() < (top_mid - centre).length() {
+        normal = -normal;
+    }
+    top_mid + normal * 26.0
+}
+
+/// Eight selection handles (corners + edge midpoints, clockwise
+/// from top-left) for a possibly rotated frame quad.
+fn selection_handle_positions(frame: &[egui::Pos2]) -> [egui::Pos2; 8] {
+    let mid = |a: egui::Pos2, b: egui::Pos2| egui::pos2((a.x + b.x) / 2.0, (a.y + b.y) / 2.0);
+    [
+        frame[0],
+        mid(frame[0], frame[1]),
+        frame[1],
+        mid(frame[1], frame[2]),
+        frame[2],
+        mid(frame[2], frame[3]),
+        frame[3],
+        mid(frame[3], frame[0]),
+    ]
 }
 
 fn draw_checkerboard(painter: &egui::Painter, rect: egui::Rect, pal: &Palette) {
@@ -5015,31 +5338,32 @@ fn draw_checkerboard(painter: &egui::Painter, rect: egui::Rect, pal: &Palette) {
     }
 }
 
-/// Vector preview of one object. Export rasterises the same
-/// shape in `editor_image::render`; preview and export text
-/// both use the registered system font family (Segoe UI /
-/// Georgia / Consolas), export via a GDI coverage mask.
+/// Vector preview of one object, rotated by `rotation_deg` around
+/// `center` (document space) exactly like the export rasteriser.
+/// Preview and export text both use the registered system font
+/// family incl. bold/italic variants; shadow/stroke/underline
+/// offsets are document pixels scaled by the view factor, matching
+/// the export values instead of fixed screen pixels.
 fn draw_shape(
     painter: &egui::Painter,
     view: &View,
     shape: &Shape,
     color: egui::Color32,
     thickness: f32,
+    rotation_deg: f32,
+    center: Point,
 ) {
     let factor = view.doc_scale * view.px;
     let stroke = egui::Stroke::new((thickness * factor).clamp(1.0, 64.0), color);
-    let rect_of = |rect: RectF| {
-        egui::Rect::from_two_pos(
-            view.doc_to_screen(Point::new(rect.x, rect.y)),
-            view.doc_to_screen(Point::new(rect.right(), rect.bottom())),
-        )
+    let map = |point: Point| {
+        view.doc_to_screen(rotate_point_around(point, center, rotation_deg))
     };
     match shape {
         Shape::Line { from, to } => {
-            painter.line_segment([view.doc_to_screen(*from), view.doc_to_screen(*to)], stroke);
+            painter.line_segment([map(*from), map(*to)], stroke);
         }
         Shape::Arrow { from, to } => {
-            let (from, to) = (view.doc_to_screen(*from), view.doc_to_screen(*to));
+            let (from, to) = (map(*from), map(*to));
             painter.line_segment([from, to], stroke);
             let angle = (to.y - from.y).atan2(to.x - from.x);
             let head = (thickness * 4.0).clamp(8.0, 48.0) * factor;
@@ -5050,27 +5374,34 @@ fn draw_shape(
             }
         }
         Shape::Rectangle { rect, filled } => {
-            let rect = rect_of(rect.normalized());
+            let r = rect.normalized();
+            let corners = [
+                map(Point::new(r.x, r.y)),
+                map(Point::new(r.right(), r.y)),
+                map(Point::new(r.right(), r.bottom())),
+                map(Point::new(r.x, r.bottom())),
+            ];
             if *filled {
-                painter.rect_filled(rect, egui::CornerRadius::ZERO, color);
+                painter.add(egui::Shape::convex_polygon(
+                    corners.to_vec(),
+                    color,
+                    egui::Stroke::NONE,
+                ));
             } else {
-                painter.rect_stroke(
-                    rect,
-                    egui::CornerRadius::ZERO,
-                    stroke,
-                    egui::StrokeKind::Inside,
-                );
+                let mut points = corners.to_vec();
+                points.push(corners[0]);
+                painter.add(egui::Shape::line(points, stroke));
             }
         }
         Shape::Ellipse { rect, filled } => {
             let rect = rect.normalized();
-            let center = rect.center();
+            let ellipse_center = rect.center();
             let points: Vec<egui::Pos2> = (0..=48)
                 .map(|i| {
                     let t = i as f32 / 48.0 * std::f32::consts::TAU;
-                    view.doc_to_screen(Point::new(
-                        center.x + rect.width / 2.0 * t.cos(),
-                        center.y + rect.height / 2.0 * t.sin(),
+                    map(Point::new(
+                        ellipse_center.x + rect.width / 2.0 * t.cos(),
+                        ellipse_center.y + rect.height / 2.0 * t.sin(),
                     ))
                 })
                 .collect();
@@ -5086,12 +5417,9 @@ fn draw_shape(
         }
         Shape::Pen { points } | Shape::Highlighter { points } => {
             if points.len() == 1 {
-                painter.circle_filled(view.doc_to_screen(points[0]), stroke.width / 2.0, color);
+                painter.circle_filled(map(points[0]), stroke.width / 2.0, color);
             } else if points.len() > 1 {
-                let screen: Vec<egui::Pos2> = points
-                    .iter()
-                    .map(|point| view.doc_to_screen(*point))
-                    .collect();
+                let screen: Vec<egui::Pos2> = points.iter().map(|point| map(*point)).collect();
                 painter.add(egui::Shape::line(screen, stroke));
             }
         }
@@ -5102,248 +5430,207 @@ fn draw_shape(
             background,
             style,
         } => {
-            let pos = view.doc_to_screen(*position);
-            let family = editor_font_family(style.family);
+            let variant = editor_font_variant_name(style.family, style.bold, style.italic);
+            let bold_font_registered = painter
+                .ctx()
+                .fonts(|fonts| fonts.definitions().font_data.contains_key(&variant));
+            let family = editor_font_family(style.family, style.bold, style.italic);
             let font = egui::FontId::new((font_size * factor).max(6.0), family);
-
-            'aligned: {
-                // RC12 B05-N11: perataan baris di preview harus sama dengan
-                // ekspor. Ekspor meratakan tiap baris di dalam blok selebar
-                // baris terpanjang. Preview dulu menggambar satu galley
-                // rata-kiri, sehingga Center/Right berbeda dari hasil simpan.
-                if text.contains('\n') && style.align != TextAlign::Left {
-                    let lines: Vec<&str> = text.split('\n').collect();
-                    let layout_lines = |paint: egui::Color32| {
-                        lines
-                            .iter()
-                            .map(|line| {
-                                painter.layout_no_wrap((*line).to_owned(), font.clone(), paint)
-                            })
-                            .collect::<Vec<_>>()
-                    };
-                    let base = layout_lines(color);
-                    let widest = base.iter().map(|g| g.size().x).fold(0.0f32, f32::max);
-                    let line_height = base
-                        .first()
-                        .map(|g| g.size().y)
-                        .unwrap_or_else(|| font.size);
-                    let offset_for = |g: &std::sync::Arc<egui::Galley>| match style.align {
-                        TextAlign::Center => (widest - g.size().x) / 2.0,
-                        _ => widest - g.size().x,
-                    };
-                    if let Some(background) = background {
-                        let pad = (style.bg_padding * factor).max(2.0);
-                        painter.rect_filled(
-                            egui::Rect::from_min_size(
-                                pos - egui::vec2(pad, pad),
-                                egui::vec2(widest, line_height * lines.len() as f32),
-                            )
-                            .expand(pad),
-                            egui::CornerRadius::same((style.bg_radius * factor).round() as u8),
-                            editor_to_egui(*background),
-                        );
-                    }
-                    let shadow = egui::Color32::from_rgba_unmultiplied(0, 0, 0, 160);
-                    let draw_layer = |paint: egui::Color32, origin: egui::Vec2| {
-                        let galleys = layout_lines(paint);
-                        for (index, g) in galleys.iter().enumerate() {
-                            let dx = offset_for(g);
-                            let dy = index as f32 * line_height;
-                            painter.galley(pos + origin + egui::vec2(dx, dy), g.clone(), paint);
-                            if style.bold {
-                                painter.galley(
-                                    pos + origin + egui::vec2(dx + 1.0, dy),
-                                    g.clone(),
-                                    paint,
-                                );
-                            }
-                            if style.underline {
-                                let y = pos.y + origin.y + dy + g.size().y + 2.0;
-                                painter.line_segment(
-                                    [
-                                        egui::pos2(pos.x + origin.x + dx, y),
-                                        egui::pos2(pos.x + origin.x + dx + g.size().x, y),
-                                    ],
-                                    egui::Stroke::new(2.0, paint),
-                                );
-                            }
-                        }
-                    };
-                    if style.shadow {
-                        draw_layer(shadow, egui::vec2(2.0, 2.0));
-                    }
-                    if let Some(stroke) = style.stroke {
-                        let stroke = editor_to_egui(stroke);
-                        for offset in [
-                            egui::vec2(-1.5, 0.0),
-                            egui::vec2(1.5, 0.0),
-                            egui::vec2(0.0, -1.5),
-                            egui::vec2(0.0, 1.5),
-                        ] {
-                            draw_layer(stroke, offset);
-                        }
-                    }
-                    draw_layer(color, egui::Vec2::ZERO);
-                    break 'aligned;
+            let line_height_doc = font_size * 1.25;
+            // Layout with the export line height (1.25 em), not the
+            // font default, so multi-line spacing matches.
+            let layout = |line: &str, paint: egui::Color32| {
+                let mut job = egui::text::LayoutJob::simple(
+                    line.to_owned(),
+                    font.clone(),
+                    paint,
+                    f32::INFINITY,
+                );
+                if let Some(section) = job.sections.first_mut() {
+                    section.format.line_height = Some(line_height_doc * factor);
                 }
-
-                let galley = painter.layout_no_wrap(text.clone(), font.clone(), color);
-                if let Some(background) = background {
-                    let pad = (style.bg_padding * factor).max(2.0);
+                painter.layout_job(job)
+            };
+            let lines: Vec<&str> = text.split('\n').collect();
+            let base: Vec<std::sync::Arc<egui::Galley>> =
+                lines.iter().map(|line| layout(line, color)).collect();
+            let widest_doc = base
+                .iter()
+                .map(|galley| galley.size().x / factor.max(0.0001))
+                .fold(0.0f32, f32::max);
+            if let Some(background) = background {
+                // Same chip geometry as export: padding in document
+                // pixels on every side (no screen-pixel minimum,
+                // no double padding).
+                let pad = style.bg_padding.max(0.0);
+                let chip = crate::editor_image::RectF::new(
+                    position.x - pad,
+                    position.y - pad,
+                    widest_doc + pad * 2.0,
+                    lines.len().max(1) as f32 * line_height_doc + pad * 2.0,
+                );
+                if rotation_deg.abs() < 0.01 {
                     painter.rect_filled(
-                        egui::Rect::from_min_size(pos - egui::vec2(pad, pad), galley.size())
-                            .expand(pad),
-                        egui::CornerRadius::same((style.bg_radius * factor).round() as u8),
+                        egui::Rect::from_two_pos(
+                            map(Point::new(chip.x, chip.y)),
+                            map(Point::new(chip.right(), chip.bottom())),
+                        ),
+                        egui::CornerRadius::same(
+                            (style.bg_radius * factor).round().clamp(0.0, 255.0) as u8,
+                        ),
                         editor_to_egui(*background),
                     );
-                }
-                // RC12 B05-N11: satu layout per warna, bukan satu per gambar.
-                // Teks tebal, bayangan, dan garis luar dulu me-layout ulang
-                // sampai 7 kali per frame untuk objek yang sama.
-                let shadow = egui::Color32::from_rgba_unmultiplied(0, 0, 0, 160);
-                let shadow_galley = style
-                    .shadow
-                    .then(|| painter.layout_no_wrap(text.clone(), font.clone(), shadow));
-                let stroke_galleys: Vec<(egui::Color32, std::sync::Arc<egui::Galley>)> = style
-                    .stroke
-                    .map(|c| {
-                        let c = editor_to_egui(c);
-                        (c, painter.layout_no_wrap(text.clone(), font.clone(), c))
-                    })
-                    .into_iter()
-                    .collect();
-                let draw_at =
-                    |offset: egui::Vec2, g: &std::sync::Arc<egui::Galley>, c: egui::Color32| {
-                        painter.galley(pos + offset, g.clone(), c);
-                        if style.bold {
-                            painter.galley(pos + offset + egui::vec2(1.0, 0.0), g.clone(), c);
-                        }
-                    };
-                if let Some(g) = &shadow_galley {
-                    draw_at(egui::vec2(2.0, 2.0), g, shadow);
-                }
-                if !stroke_galleys.is_empty() {
-                    for offset in [
-                        egui::vec2(-1.5, 0.0),
-                        egui::vec2(1.5, 0.0),
-                        egui::vec2(0.0, -1.5),
-                        egui::vec2(0.0, 1.5),
-                    ] {
-                        for (c, g) in &stroke_galleys {
-                            draw_at(offset, g, *c);
-                        }
-                    }
-                }
-                draw_at(egui::Vec2::ZERO, &galley, color);
-                if style.underline {
-                    let y = pos.y + galley.size().y + 2.0;
-                    painter.line_segment(
-                        [egui::pos2(pos.x, y), egui::pos2(pos.x + galley.size().x, y)],
-                        egui::Stroke::new(2.0, color),
-                    );
+                } else {
+                    painter.add(egui::Shape::convex_polygon(
+                        vec![
+                            map(Point::new(chip.x, chip.y)),
+                            map(Point::new(chip.right(), chip.y)),
+                            map(Point::new(chip.right(), chip.bottom())),
+                            map(Point::new(chip.x, chip.bottom())),
+                        ],
+                        editor_to_egui(*background),
+                        egui::Stroke::NONE,
+                    ));
                 }
             }
+            let angle = rotation_deg.to_radians();
+            let draw_layer = |paint: egui::Color32, offset: Point, underline: bool| {
+                for (index, line) in lines.iter().enumerate() {
+                    let galley = layout(line, paint);
+                    let advance_doc = galley.size().x / factor.max(0.0001);
+                    let align_dx = match style.align {
+                        TextAlign::Left => 0.0,
+                        TextAlign::Center => (widest_doc - advance_doc) / 2.0,
+                        TextAlign::Right => widest_doc - advance_doc,
+                    };
+                    let origin = Point::new(
+                        position.x + offset.x + align_dx,
+                        position.y + offset.y + index as f32 * line_height_doc,
+                    );
+                    let draw_galley = |origin: Point| {
+                        painter.add(
+                            egui::epaint::TextShape::new(map(origin), galley.clone(), paint)
+                                .with_angle(angle),
+                        );
+                    };
+                    draw_galley(origin);
+                    if style.bold && !bold_font_registered {
+                        // No bold font file on this install: fake it
+                        // with a document-scaled offset, not 1 screen px.
+                        let fake = (font_size * 0.04).clamp(0.8, 2.0);
+                        draw_galley(Point::new(origin.x + fake, origin.y));
+                    }
+                    if underline && style.underline && advance_doc > 0.0 {
+                        // Export geometry: y = top + 1.08 em,
+                        // thickness = max(1, font_size / 14) doc px.
+                        let y = origin.y + font_size * 1.08;
+                        painter.line_segment(
+                            [
+                                map(Point::new(origin.x, y)),
+                                map(Point::new(origin.x + advance_doc, y)),
+                            ],
+                            egui::Stroke::new(
+                                (font_size / 14.0).max(1.0) * factor,
+                                paint,
+                            ),
+                        );
+                    }
+                }
+            };
+            if style.shadow {
+                draw_layer(
+                    egui::Color32::from_rgba_unmultiplied(0, 0, 0, 160),
+                    Point::new(2.0, 2.0),
+                    false,
+                );
+            }
+            if let Some(stroke_color) = style.stroke {
+                let stroke_color = editor_to_egui(stroke_color);
+                for offset in [
+                    Point::new(-1.0, 0.0),
+                    Point::new(1.0, 0.0),
+                    Point::new(0.0, -1.0),
+                    Point::new(0.0, 1.0),
+                ] {
+                    draw_layer(stroke_color, offset, false);
+                }
+            }
+            draw_layer(color, Point::default(), true);
         }
         Shape::Stamp {
-            center,
+            center: stamp_center,
             radius,
             kind,
         } => {
-            let center = view.doc_to_screen(*center);
-            let r = radius * factor;
+            let r = *radius;
             let stroke = egui::Stroke::new((thickness * factor).max(2.0), color);
+            let pt = |dx: f32, dy: f32| {
+                map(Point::new(
+                    stamp_center.x + dx * r,
+                    stamp_center.y + dy * r,
+                ))
+            };
+            // Geometry mirrors draw_stamp in the export rasteriser.
             match kind {
                 StampKind::Check => {
-                    painter.line_segment(
-                        [
-                            center + egui::vec2(-r * 0.7, 0.0),
-                            center + egui::vec2(-r * 0.2, r * 0.6),
-                        ],
+                    painter.add(egui::Shape::line(
+                        vec![pt(-0.7, 0.0), pt(-0.2, 0.55), pt(0.75, -0.6)],
                         stroke,
-                    );
-                    painter.line_segment(
-                        [
-                            center + egui::vec2(-r * 0.2, r * 0.6),
-                            center + egui::vec2(r * 0.8, -r * 0.7),
-                        ],
-                        stroke,
-                    );
+                    ));
                 }
                 StampKind::Cross => {
-                    painter.line_segment(
-                        [
-                            center + egui::vec2(-r * 0.6, -r * 0.6),
-                            center + egui::vec2(r * 0.6, r * 0.6),
-                        ],
-                        stroke,
-                    );
-                    painter.line_segment(
-                        [
-                            center + egui::vec2(r * 0.6, -r * 0.6),
-                            center + egui::vec2(-r * 0.6, r * 0.6),
-                        ],
-                        stroke,
-                    );
+                    painter.line_segment([pt(-0.6, -0.6), pt(0.6, 0.6)], stroke);
+                    painter.line_segment([pt(0.6, -0.6), pt(-0.6, 0.6)], stroke);
                 }
                 StampKind::Star => {
-                    let mut pts = Vec::new();
-                    for i in 0..10 {
-                        let angle =
-                            -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::PI / 5.0;
-                        let rad = if i % 2 == 0 { r } else { r * 0.45 };
-                        pts.push(center + egui::vec2(angle.cos() * rad, angle.sin() * rad));
+                    let mut points = Vec::new();
+                    for i in 0..=10 {
+                        let a = -std::f32::consts::FRAC_PI_2
+                            + i as f32 * std::f32::consts::PI / 5.0;
+                        let dist = if i % 2 == 0 { 1.0 } else { 0.45 };
+                        points.push(pt(dist * a.cos(), dist * a.sin()));
                     }
-                    painter.add(egui::Shape::convex_polygon(pts, color, egui::Stroke::NONE));
+                    painter.add(egui::Shape::line(points, stroke));
                 }
                 StampKind::Exclaim => {
-                    painter.circle_stroke(center, r, stroke);
                     painter.line_segment(
-                        [
-                            center + egui::vec2(0.0, -r * 0.55),
-                            center + egui::vec2(0.0, r * 0.2),
-                        ],
-                        stroke,
+                        [pt(0.0, -0.75), pt(0.0, 0.25)],
+                        egui::Stroke::new(stroke.width * 1.4, color),
                     );
                     painter.circle_filled(
-                        center + egui::vec2(0.0, r * 0.55),
-                        (thickness * factor).max(2.5),
+                        pt(0.0, 0.65),
+                        (thickness * 0.9 * factor).max(2.0),
                         color,
                     );
                 }
                 StampKind::Callout => {
-                    let rect = egui::Rect::from_center_size(center, egui::vec2(r * 2.0, r * 1.4));
-                    painter.rect_stroke(
-                        rect,
-                        egui::CornerRadius::same(8),
-                        stroke,
-                        egui::StrokeKind::Inside,
-                    );
-                    painter.line_segment(
-                        [
-                            center + egui::vec2(-r * 0.3, r * 0.7),
-                            center + egui::vec2(-r * 0.5, r * 1.2),
-                        ],
-                        stroke,
-                    );
-                    painter.line_segment(
-                        [
-                            center + egui::vec2(-r * 0.5, r * 1.2),
-                            center + egui::vec2(r * 0.2, r * 0.7),
-                        ],
-                        stroke,
-                    );
+                    let points = vec![
+                        pt(-1.0, -0.7),
+                        pt(1.0, -0.7),
+                        pt(1.0, 0.4),
+                        pt(0.2, 0.4),
+                        pt(-0.1, 0.95),
+                        pt(-0.35, 0.4),
+                        pt(-1.0, 0.4),
+                        pt(-1.0, -0.7),
+                    ];
+                    painter.add(egui::Shape::line(points, stroke));
                 }
             }
         }
         Shape::NumberedStep {
-            center,
+            center: step_center,
             radius,
             number,
         } => {
-            let center = view.doc_to_screen(*center);
-            let radius = radius * factor;
-            painter.circle_filled(center, radius, color);
-            painter.circle_stroke(center, radius, egui::Stroke::new(2.0, egui::Color32::WHITE));
+            let screen_center = map(*step_center);
+            let radius_screen = radius * factor;
+            painter.circle_filled(screen_center, radius_screen, color);
+            painter.circle_stroke(
+                screen_center,
+                radius_screen,
+                egui::Stroke::new(2.0 * factor, egui::Color32::WHITE),
+            );
             let luminance =
                 0.299 * color.r() as f32 + 0.587 * color.g() as f32 + 0.114 * color.b() as f32;
             let foreground = if luminance > 150.0 {
@@ -5351,12 +5638,18 @@ fn draw_shape(
             } else {
                 egui::Color32::WHITE
             };
-            painter.text(
-                center,
-                egui::Align2::CENTER_CENTER,
+            let galley = painter.layout_no_wrap(
                 number.to_string(),
-                egui::FontId::new((radius * 1.1).max(8.0), egui::FontFamily::Proportional),
+                egui::FontId::new(
+                    (radius_screen * 1.1).max(8.0),
+                    egui::FontFamily::Proportional,
+                ),
                 foreground,
+            );
+            let pos = screen_center - galley.size() / 2.0;
+            painter.add(
+                egui::epaint::TextShape::new(pos, galley, foreground)
+                    .with_angle_and_anchor(rotation_deg.to_radians(), egui::Align2::CENTER_CENTER),
             );
         }
         Shape::Blur { rect, .. } | Shape::Pixelate { rect, .. } => {
@@ -5365,9 +5658,13 @@ fn draw_shape(
             } else {
                 "Pixelate"
             };
-            let rect = rect_of(rect.normalized());
+            let r = rect.normalized();
+            let screen_rect = egui::Rect::from_two_pos(
+                map(Point::new(r.x, r.y)),
+                map(Point::new(r.right(), r.bottom())),
+            );
             painter.rect_filled(
-                rect,
+                screen_rect,
                 egui::CornerRadius::ZERO,
                 egui::Color32::from_rgba_unmultiplied(0x37, 0x41, 0x51, 170),
             );
@@ -5375,21 +5672,24 @@ fn draw_shape(
                 1.0,
                 egui::Color32::from_rgba_unmultiplied(255, 255, 255, 60),
             );
-            let clipped = painter.with_clip_rect(rect);
-            let mut offset = -rect.height();
-            while offset < rect.width() {
+            let clipped = painter.with_clip_rect(screen_rect);
+            let mut offset = -screen_rect.height();
+            while offset < screen_rect.width() {
                 clipped.line_segment(
                     [
-                        egui::pos2(rect.left() + offset, rect.bottom()),
-                        egui::pos2(rect.left() + offset + rect.height(), rect.top()),
+                        egui::pos2(screen_rect.left() + offset, screen_rect.bottom()),
+                        egui::pos2(
+                            screen_rect.left() + offset + screen_rect.height(),
+                            screen_rect.top(),
+                        ),
                     ],
                     hatch,
                 );
                 offset += 14.0;
             }
-            if rect.width() > 64.0 && rect.height() > 28.0 {
+            if screen_rect.width() > 64.0 && screen_rect.height() > 28.0 {
                 painter.text(
-                    rect.center(),
+                    screen_rect.center(),
                     egui::Align2::CENTER_CENTER,
                     label,
                     egui::FontId::new(12.0, egui::FontFamily::Proportional),
@@ -5491,7 +5791,6 @@ impl eframe::App for ImageEditorApp {
         // S7: preview blur/pixelate dari worker latar.
         self.poll_censor_preview(&ctx);
         self.poll_io(&ctx);
-        self.poll_rotated_preview(&ctx);
         // RC10: nama berkas di title bar. RC12 B05-N16: tanda `•`
         // menandakan ada perubahan yang belum disimpan.
         let dirty = self.document.revision() != self.saved_revision;
@@ -5526,6 +5825,67 @@ impl eframe::App for ImageEditorApp {
 #[cfg(test)]
 mod rc11_windows_tests {
     use super::*;
+
+    #[test]
+    fn pin_stale_only_after_24h_and_only_pin_png() {
+        use std::time::Duration;
+        assert!(!pin_file_is_stale(
+            "pin-123-456.png",
+            Duration::from_secs(23 * 60 * 60)
+        ));
+        assert!(pin_file_is_stale(
+            "pin-123-456.png",
+            Duration::from_secs(25 * 60 * 60)
+        ));
+        assert!(!pin_file_is_stale(
+            "screenshot.png",
+            Duration::from_secs(72 * 60 * 60)
+        ));
+        assert!(!pin_file_is_stale(
+            "pin-123.txt",
+            Duration::from_secs(72 * 60 * 60)
+        ));
+    }
+
+    #[test]
+    fn selection_handles_follow_rotated_frame() {
+        // Frame rotated 90 degrees: corners clockwise from the
+        // unrotated top-left, now at top-right etc.
+        let frame = vec![
+            egui::pos2(150.0, 50.0),
+            egui::pos2(150.0, 150.0),
+            egui::pos2(50.0, 150.0),
+            egui::pos2(50.0, 50.0),
+        ];
+        let handles = selection_handle_positions(&frame);
+        assert_eq!(handles[0], egui::pos2(150.0, 50.0));
+        assert_eq!(handles[1], egui::pos2(150.0, 100.0));
+        assert_eq!(handles[4], egui::pos2(50.0, 150.0));
+        // Rotate handle sits outward from the top edge midpoint
+        // (here: to the right of the frame).
+        let handle = rotate_handle_screen(&frame, egui::pos2(100.0, 100.0));
+        assert_eq!(handle, egui::pos2(176.0, 100.0));
+    }
+
+    #[test]
+    fn font_variant_names_match_registered_families() {
+        assert_eq!(
+            editor_font_variant_name(FontFamily::Sans, false, false),
+            "Segoe UI"
+        );
+        assert_eq!(
+            editor_font_variant_name(FontFamily::Sans, true, true),
+            "Segoe UI Bold Italic"
+        );
+        assert_eq!(
+            editor_font_variant_name(FontFamily::Serif, false, true),
+            "Georgia Italic"
+        );
+        assert_eq!(
+            editor_font_variant_name(FontFamily::Mono, true, false),
+            "Consolas Bold"
+        );
+    }
 
     #[test]
     fn swatch_preset_tetap_16_dan_unik() {

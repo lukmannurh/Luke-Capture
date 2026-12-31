@@ -8,7 +8,8 @@ use super::windows::{
     centered_column, clear_zoom_markers, copy_text_to_clipboard, dpi_scale, dpi_scale_for,
     hub_button_state, last_save_dir_or, list_monitors, load_ui_prefs, move_file_with_fallback,
     read_zoom_markers, run_countdown, save_as_dialog, scaled, segoe_font, spawn_mode,
-    spawn_mode_args_list, toast, tr, ui_language, unix_ms_now, virtual_screen_rect,
+    spawn_mode_args_list, system_prefers_dark, toast, tr, ui_language, unix_ms_now,
+    virtual_screen_rect, warning_color,
 };
 use crate::audio::windows::WasapiCapture;
 use crate::audio::{
@@ -80,6 +81,10 @@ struct RecordState {
     /// S065: badge toolbar saat mic aktif tetapi sinyal kosong
     /// >2 detik, terlihat SAAT merekam (bukan hanya Review).
     mic_silent: AtomicBool,
+    /// Microphone could not be opened (or died with no
+    /// fallback): toolbar must not show Mic ON (S0534).
+    mic_failed: AtomicBool,
+    system_failed: AtomicBool,
     /// Peringatan capture fatal (ACCESS_LOST gagal reopen):
     /// rekaman berhenti aman + finalize, pesan tampil di Review.
     capture_warning: Mutex<Option<String>>,
@@ -545,7 +550,10 @@ fn run_record_inner(args: &[String]) -> Result<(), String> {
                         capture_error_logged = true;
                     }
                     capture_state.note_drops(1);
-                    if error.contains("gagal dibuka ulang") || consecutive_errors > 90 {
+                    // Sentinel ACCESS_LOST ada di kedua varian bahasa pesan
+                    // capture; mencocokkan frasa Indonesia saja akan
+                    // meleset di mode EN.
+                    if error.contains("ACCESS_LOST") || consecutive_errors > 90 {
                         if let Ok(mut slot) = capture_state.capture_warning.lock() {
                             *slot = Some(format!(
                                 "{}: {error}",
@@ -649,6 +657,7 @@ fn run_record_inner(args: &[String]) -> Result<(), String> {
             Ok(capture) => Some(capture),
             Err(error) => {
                 crate::logging::log(&format!("record: loopback sistem gagal dibuka: {error}"));
+                audio_state.system_failed.store(true, Ordering::Relaxed);
                 None
             }
         };
@@ -689,6 +698,9 @@ fn run_record_inner(args: &[String]) -> Result<(), String> {
                         }
                     }
                 };
+                if fallback.is_none() {
+                    audio_state.mic_failed.store(true, Ordering::Relaxed);
+                }
                 if fallback.is_none()
                     && audio_state.microphone.load(Ordering::Relaxed)
                     && let Ok(mut slot) = audio_state.mic_warning.lock()
@@ -754,11 +766,15 @@ fn run_record_inner(args: &[String]) -> Result<(), String> {
                             "record: baca mikrofon gagal ({error}), mencoba fallback default"
                         ));
                         microphone = None;
+                        if mic_fallback_tried {
+                            audio_state.mic_failed.store(true, Ordering::Relaxed);
+                        }
                         if !mic_fallback_tried {
                             mic_fallback_tried = true;
                             match WasapiCapture::microphone_device("") {
                                 Ok(capture) => {
                                     microphone = Some(capture);
+                                    audio_state.mic_failed.store(false, Ordering::Relaxed);
                                     if let Ok(mut slot) = audio_state.mic_warning.lock()
                                         && slot.is_none()
                                     {
@@ -779,6 +795,7 @@ fn run_record_inner(args: &[String]) -> Result<(), String> {
                                     );
                                 }
                                 Err(fallback_error) => {
+                                    audio_state.mic_failed.store(true, Ordering::Relaxed);
                                     crate::logging::log(&format!(
                                         "record: fallback mikrofon default gagal: {fallback_error}"
                                     ));
@@ -1326,6 +1343,8 @@ fn pace_wait(timer: Option<HANDLE>, wait: Duration) {
         let set = unsafe { SetWaitableTimer(timer, &due_hns, 0, None, None, false) };
         if set.is_ok() {
             let timeout_ms = (wait.as_millis() as u32).saturating_add(100);
+            // SAFETY: same waitable-timer handle set above;
+            // bounded wait, no pointer arguments.
             unsafe {
                 let _ = WaitForSingleObject(timer, timeout_ms);
             }
@@ -1694,6 +1713,7 @@ fn review_recording(
         finished: false,
         copied: super::CopiedFeedback::new(),
         applied_dark: None,
+        theme_checked_at: None,
         duration: Duration::from_secs_f64(validation.duration_seconds().max(0.0)),
         reader: None,
         audio: None,
@@ -1761,6 +1781,7 @@ struct ReviewApp {
     /// Umpan balik hijau "✓ Tersalin!" tombol Salin Path.
     copied: super::CopiedFeedback,
     applied_dark: Option<bool>,
+    theme_checked_at: Option<Instant>,
     // RC11 inline playback di jendela Review yang sama.
     duration: Duration,
     reader: Option<crate::editor_video::windows_reader::SourceReader>,
@@ -2166,12 +2187,21 @@ impl Drop for ReviewApp {
 impl eframe::App for ReviewApp {
     fn ui(&mut self, root_ui: &mut eframe::egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = root_ui.ctx().clone();
-        if self.applied_dark.is_none() {
+        // Follow a Windows theme change while Review is open
+        // (throttled recheck, same rule as the Hub, S0883).
+        let theme_stale = self
+            .theme_checked_at
+            .is_none_or(|when| when.elapsed() >= Duration::from_secs(2));
+        if theme_stale {
+            self.theme_checked_at = Some(Instant::now());
             let dark = crate::config::ThemeMode::parse(&load_ui_prefs().theme)
                 .unwrap_or_default()
-                .resolves_dark(root_ui.visuals().dark_mode);
-            self.applied_dark = Some(dark);
-            apply_design(&ctx, dark);
+                .resolves_dark(system_prefers_dark());
+            if self.applied_dark != Some(dark) {
+                self.applied_dark = Some(dark);
+                apply_design(&ctx, dark);
+            }
+            ctx.request_repaint_after(Duration::from_secs(2));
         }
         let dark = self.applied_dark.unwrap_or(false);
         self.poll_playback(&ctx);
@@ -2232,8 +2262,8 @@ impl eframe::App for ReviewApp {
                         }
                         if let Some(warning) = &self.mic_warning {
                             ui.colored_label(
-                                eframe::egui::Color32::from_rgb(0xB4, 0x53, 0x09),
-                                format!("⚠ {warning}"),
+                                warning_color(dark),
+                                format!("{}: {warning}", tr("Peringatan", "Warning")),
                             );
                         }
                         ui.add_space(6.0);
@@ -2447,7 +2477,7 @@ impl eframe::App for ReviewApp {
                                 ui,
                                 dark,
                                 Some(HubIcon::Edit),
-                                "Edit / Trim Video",
+                                tr("Edit / Potong Video", "Edit / Trim Video"),
                                 tr("Buka editor video", "Open the video editor"),
                                 size,
                                 0,
@@ -2584,7 +2614,7 @@ fn review_fallback_dialog(
         let body = format!(
             "{}{}\n\n✓ {}\n{} {:.1} {}, {}x{}, {:.1} MB, audio {}.",
             mic_warning
-                .map(|warning| format!("⚠ {warning}\n\n"))
+                .map(|warning| format!("{}: {warning}\n\n", tr("Peringatan", "Warning")))
                 .unwrap_or_default(),
             if saved {
                 format!("{}:\n{}", tr("Tersimpan", "Saved"), current.display())
@@ -2622,7 +2652,7 @@ fn review_fallback_dialog(
             &[
                 // Fallback Win32 tidak bisa inline: nama jujur.
                 tr("Buka di Pemutar Luar", "Open in External Player"),
-                "Edit / Trim Video",
+                tr("Edit / Potong Video", "Edit / Trim Video"),
                 tr("Simpan", "Save"),
                 tr("Simpan Sebagai...", "Save As..."),
                 tr("Salin Path", "Copy Path"),
@@ -3046,8 +3076,38 @@ static DROP_BADGE: Mutex<Option<(Instant, u64, bool)>> = Mutex::new(None);
 /// Mic ON/OFF, Suara ON/OFF, Jeda, Stop, Buang tidak terpotong
 /// di DPI 100/125/150% maupun bahasa EN.
 const TOOLBAR_HEIGHT: i32 = 48;
-/// Area kiri tetap: drag handle + titik REC + timer.
-const TOOLBAR_TIMER_WIDTH: i32 = 140;
+/// Minimum left area: drag handle + REC dot + timer. The real
+/// width is measured from the widest timer text ("100:00:00")
+/// so recordings past 99 hours do not overflow (S0525).
+const TOOLBAR_TIMER_MIN_WIDTH: i32 = 140;
+
+/// Pure clamp of the toolbar position into a work area: the
+/// pill expands left/up at the right/bottom edge instead of
+/// leaving buttons off-screen (S0532/S0533). A pill wider than
+/// the work area pins to its left edge.
+fn clamp_toolbar_position(x: i32, y: i32, width: i32, height: i32, work: Rect) -> (i32, i32) {
+    let max_x = (work.right() - width).max(work.x);
+    let max_y = (work.bottom() - height).max(work.y);
+    (x.clamp(work.x, max_x), y.clamp(work.y, max_y))
+}
+
+/// Work area of the monitor containing a point, else primary.
+fn toolbar_work_area(center_x: i32, center_y: i32) -> Rect {
+    let monitors = list_monitors().unwrap_or_default();
+    monitors
+        .iter()
+        .find(|monitor| {
+            let rect = monitor.work_rect;
+            center_x >= rect.x
+                && center_x < rect.right()
+                && center_y >= rect.y
+                && center_y < rect.bottom()
+        })
+        .or_else(|| monitors.iter().find(|monitor| monitor.primary))
+        .or_else(|| monitors.first())
+        .map(|monitor| monitor.work_rect)
+        .unwrap_or(Rect::new(0, 0, 1280, 720))
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum ToolbarButton {
@@ -3098,10 +3158,15 @@ fn toolbar_label_candidates(button: ToolbarButton) -> Vec<String> {
         ],
         ToolbarButton::Stop => vec!["Stop".to_string()],
         ToolbarButton::Discard => vec![tr("Buang", "Discard").to_string()],
-        ToolbarButton::Microphone => vec!["Mic ON".to_string(), "Mic OFF".to_string()],
+        ToolbarButton::Microphone => vec![
+            "Mic ON".to_string(),
+            "Mic OFF".to_string(),
+            tr("Mic GAGAL", "Mic FAILED").to_string(),
+        ],
         ToolbarButton::SystemAudio => vec![
             format!("{} ON", tr("Suara", "Audio")),
             format!("{} OFF", tr("Suara", "Audio")),
+            format!("{} {}", tr("Suara", "Audio"), tr("GAGAL", "FAILED")),
         ],
         ToolbarButton::Collapse => vec![String::new()],
     }
@@ -3112,6 +3177,8 @@ fn toolbar_label(
     paused: bool,
     mic_on: bool,
     system_on: bool,
+    mic_failed: bool,
+    system_failed: bool,
 ) -> (String, Option<bool>) {
     match button {
         ToolbarButton::Pause => (
@@ -3125,66 +3192,106 @@ fn toolbar_label(
         ),
         ToolbarButton::Stop => ("Stop".to_string(), None),
         ToolbarButton::Discard => (tr("Buang", "Discard").to_string(), None),
-        ToolbarButton::Microphone => (
-            format!("Mic {}", if mic_on { "ON" } else { "OFF" }),
-            Some(mic_on),
-        ),
-        ToolbarButton::SystemAudio => (
-            format!(
-                "{} {}",
-                tr("Suara", "Audio"),
-                if system_on { "ON" } else { "OFF" }
-            ),
-            Some(system_on),
-        ),
+        ToolbarButton::Microphone => {
+            if mic_failed && mic_on {
+                (tr("Mic GAGAL", "Mic FAILED").to_string(), Some(false))
+            } else {
+                (
+                    format!("Mic {}", if mic_on { "ON" } else { "OFF" }),
+                    Some(mic_on),
+                )
+            }
+        }
+        ToolbarButton::SystemAudio => {
+            if system_failed && system_on {
+                (
+                    format!("{} {}", tr("Suara", "Audio"), tr("GAGAL", "FAILED")),
+                    Some(false),
+                )
+            } else {
+                (
+                    format!(
+                        "{} {}",
+                        tr("Suara", "Audio"),
+                        if system_on { "ON" } else { "OFF" }
+                    ),
+                    Some(system_on),
+                )
+            }
+        }
         ToolbarButton::Collapse => (String::new(), None),
     }
 }
 
-/// Cache layout per skala DPI dan keadaan lipat: (skala bit, lipat,
-/// lebar total, rect tombol).
-type ToolbarLayoutCache = Option<(u32, bool, i32, [(i32, i32); TOOLBAR_BUTTON_COUNT])>;
+/// Layout cache key: DPI scale bits, collapsed state, and the
+/// UI language (labels differ per language, S0524). Value:
+/// (total width, timer width, button rects).
+type ToolbarLayoutCache =
+    Option<(u32, bool, u64, i32, i32, [(i32, i32); TOOLBAR_BUTTON_COUNT])>;
 static TOOLBAR_LAYOUT: Mutex<ToolbarLayoutCache> = Mutex::new(None);
 
-/// Layout tombol piksel fisik pada skala DPI tertentu. Lebar tiap
-/// tombol = teks terlebar terukur + padding + ruang titik status,
-/// minimum 48 logis. Saat terlipat hanya tombol buka yang punya rect.
-fn toolbar_layout(scale: f32, collapsed: bool) -> (i32, [(i32, i32); TOOLBAR_BUTTON_COUNT]) {
+fn toolbar_language_key() -> u64 {
+    // FNV-1a over the language tag; only a cache discriminator.
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in ui_language().bytes() {
+        hash ^= byte as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// Measured text width with a per-character fallback when
+/// GetTextExtentPoint32W fails, so a failed measurement widens
+/// the button instead of clipping its label (S0523).
+///
+/// # Safety
+/// `hdc` must be a live DC with the measuring font selected.
+unsafe fn measure_text_width(hdc: HDC, label: &str, scale: f32) -> i32 {
+    let wide: Vec<u16> = label.encode_utf16().collect();
+    let mut extent = SIZE::default();
+    // SAFETY: DC and font are the caller's, valid for this call;
+    // the UTF-16 buffer lives until the call returns.
+    let ok = unsafe { GetTextExtentPoint32W(hdc, &wide, &mut extent) }.as_bool();
+    if ok && extent.cx > 0 {
+        extent.cx
+    } else {
+        scaled((label.chars().count() as i32).max(1) * 8, scale)
+    }
+}
+
+/// Button layout in physical pixels at a DPI scale. Returns
+/// (total width, timer-area width, button rects). Widths are
+/// measured from the widest label candidate per button.
+fn toolbar_layout(
+    scale: f32,
+    collapsed: bool,
+) -> (i32, i32, [(i32, i32); TOOLBAR_BUTTON_COUNT]) {
+    let language_key = toolbar_language_key();
     if let Ok(cache) = TOOLBAR_LAYOUT.lock()
-        && let Some((bits, cached_collapsed, total, rects)) = *cache
+        && let Some((bits, cached_collapsed, cached_language, total, timer_width, rects)) = *cache
         && bits == scale.to_bits()
         && cached_collapsed == collapsed
+        && cached_language == language_key
     {
-        return (total, rects);
-    }
-    if collapsed {
-        let collapse_width = scaled(TOOLBAR_COLLAPSE_WIDTH, scale);
-        let mut rects = [(0, 0); TOOLBAR_BUTTON_COUNT];
-        rects[TOOLBAR_BUTTON_COUNT - 1] = (scaled(TOOLBAR_TIMER_WIDTH, scale), collapse_width);
-        let total = scaled(TOOLBAR_TIMER_WIDTH, scale) + collapse_width + scaled(8, scale);
-        if let Ok(mut cache) = TOOLBAR_LAYOUT.lock() {
-            *cache = Some((scale.to_bits(), collapsed, total, rects));
-        }
-        return (total, rects);
+        return (total, timer_width, rects);
     }
     let s = |value: i32| scaled(value, scale);
-    let (_, _, small_font) = toolbar_fonts(scale);
-    // SAFETY: DC layar sementara untuk ukur teks; font cache
-    // dipilih lalu DC dilepas pada jalur yang sama.
-    let widths: Vec<i32> = unsafe {
+    let (_, timer_font, small_font) = toolbar_fonts(scale);
+    // SAFETY: temporary screen DC for text measurement; fonts
+    // are cache-owned, restored before the DC is released.
+    let (timer_width, widths): (i32, Vec<i32>) = unsafe {
         let hdc = GetDC(None);
-        let old_font = SelectObject(hdc, small_font.into());
+        // Timer area fits drag handle + REC + "100:00:00".
+        let old_font = SelectObject(hdc, timer_font.into());
+        let timer_text = measure_text_width(hdc, "100:00:00", scale);
+        let timer_width = (s(42) + timer_text + s(8)).max(s(TOOLBAR_TIMER_MIN_WIDTH));
+        SelectObject(hdc, small_font.into());
         let widths = TOOLBAR_BUTTON_ORDER
             .iter()
             .map(|button| {
                 let text_width = toolbar_label_candidates(*button)
                     .iter()
-                    .map(|label| {
-                        let wide: Vec<u16> = label.encode_utf16().collect();
-                        let mut extent = SIZE::default();
-                        let _ = GetTextExtentPoint32W(hdc, &wide, &mut extent);
-                        extent.cx
-                    })
+                    .map(|label| measure_text_width(hdc, label, scale))
                     .max()
                     .unwrap_or(0);
                 match button {
@@ -3195,9 +3302,6 @@ fn toolbar_layout(scale: f32, collapsed: bool) -> (i32, [(i32, i32); TOOLBAR_BUT
                         } else {
                             0
                         };
-                        // RC14: kelonggaran dinaikkan dari 12 ke 20.
-                        // Label "Suara OFF"/"Mic OFF" pada DPI 125%
-                        // masih terpotong dengan 12.
                         (text_width + s(20) + dot_room).max(s(52))
                     }
                 }
@@ -3205,25 +3309,43 @@ fn toolbar_layout(scale: f32, collapsed: bool) -> (i32, [(i32, i32); TOOLBAR_BUT
             .collect();
         SelectObject(hdc, old_font);
         let _ = ReleaseDC(None, hdc);
-        widths
+        (timer_width, widths)
     };
-    let mut rects = [(0, 0); TOOLBAR_BUTTON_COUNT];
-    let mut x = s(TOOLBAR_TIMER_WIDTH);
-    for (index, width) in widths.iter().enumerate() {
-        rects[index] = (x, *width);
-        x += width + s(4);
-    }
-    let total = x - s(4) + s(8);
+    let (total, rects) = if collapsed {
+        let collapse_width = s(TOOLBAR_COLLAPSE_WIDTH);
+        let mut rects = [(0, 0); TOOLBAR_BUTTON_COUNT];
+        rects[TOOLBAR_BUTTON_COUNT - 1] = (timer_width, collapse_width);
+        (timer_width + collapse_width + s(8), rects)
+    } else {
+        let mut rects = [(0, 0); TOOLBAR_BUTTON_COUNT];
+        let mut x = timer_width;
+        for (index, width) in widths.iter().enumerate() {
+            rects[index] = (x, *width);
+            x += width + s(4);
+        }
+        (x - s(4) + s(8), rects)
+    };
     if let Ok(mut cache) = TOOLBAR_LAYOUT.lock() {
-        *cache = Some((scale.to_bits(), collapsed, total, rects));
+        *cache = Some((
+            scale.to_bits(),
+            collapsed,
+            language_key,
+            total,
+            timer_width,
+            rects,
+        ));
     }
-    (total, rects)
+    (total, timer_width, rects)
 }
 /// Terakhir kursor berada di atas toolbar (auto-dim RC8 3.1).
 static TOOLBAR_LAST_HOVER_MS: AtomicU64 = AtomicU64::new(0);
 /// Alpha toolbar terakhir (RC10: repaint hanya saat berubah).
 static TOOLBAR_ALPHA: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(235);
 static TOOLBAR_LAST_SECOND: AtomicU64 = AtomicU64::new(0);
+/// Last painted level/blink signature, so the 100 ms timer
+/// repaints only when a level bar or the paused blink actually
+/// changed (S0528: 1 s repaint aliased the VU).
+static TOOLBAR_LAST_LEVEL_SIGNATURE: AtomicU64 = AtomicU64::new(0);
 
 fn run_toolbar(state: Arc<RecordState>) {
     let _ = TOOLBAR_STATE.set(state.clone());
@@ -3241,7 +3363,7 @@ fn run_toolbar(state: Arc<RecordState>) {
         };
         let _ = RegisterClassW(&class);
         let scale = dpi_scale();
-        let (width, _) = toolbar_layout(scale, TOOLBAR_COLLAPSED.load(Ordering::Relaxed));
+        let (width, _, _) = toolbar_layout(scale, TOOLBAR_COLLAPSED.load(Ordering::Relaxed));
         let height = scaled(TOOLBAR_HEIGHT, scale);
         let monitors = list_monitors().unwrap_or_default();
         let work = monitors
@@ -3250,13 +3372,22 @@ fn run_toolbar(state: Arc<RecordState>) {
             .or_else(|| monitors.first())
             .map(|monitor| monitor.work_rect)
             .unwrap_or(Rect::new(0, 0, 1280, 720));
+        // Clamp into the work area: on a narrow screen the pill
+        // starts at the left edge instead of off-screen (S0532).
+        let (start_x, start_y) = clamp_toolbar_position(
+            work.x + (work.width as i32 - width) / 2,
+            work.y + scaled(24, scale),
+            width,
+            height,
+            work,
+        );
         let Ok(hwnd) = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
             class_name,
             w!("Luke Capture - Merekam"),
             WS_POPUP | WS_VISIBLE,
-            work.x + (work.width as i32 - width) / 2,
-            work.y + scaled(24, scale),
+            start_x,
+            start_y,
             width,
             height,
             None,
@@ -3287,7 +3418,8 @@ fn run_toolbar(state: Arc<RecordState>) {
         if !capturable_for_ci && supports_exclude_from_capture(windows_build_number()) {
             let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
         }
-        let _ = SetTimer(Some(hwnd), 1, 200, None);
+        // 100 ms: level bars track at 10 Hz, repaint only on change.
+        let _ = SetTimer(Some(hwnd), 1, 100, None);
         let mut message = MSG::default();
         while !state.stop.load(Ordering::Relaxed) {
             while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
@@ -3306,7 +3438,7 @@ fn toolbar_button_index_at(x: i32, y: i32, scale: f32) -> Option<usize> {
         return None;
     }
     let collapsed = TOOLBAR_COLLAPSED.load(Ordering::Relaxed);
-    let (_, rects) = toolbar_layout(scale, collapsed);
+    let (_, _, rects) = toolbar_layout(scale, collapsed);
     rects
         .iter()
         .enumerate()
@@ -3330,16 +3462,26 @@ fn resize_toolbar(hwnd: HWND, scale: f32) {
     // yang mengambil alih kepemilikannya.
     unsafe {
         let collapsed = TOOLBAR_COLLAPSED.load(Ordering::Relaxed);
-        let (width, _) = toolbar_layout(scale, collapsed);
+        let (width, _, _) = toolbar_layout(scale, collapsed);
         let height = scaled(TOOLBAR_HEIGHT, scale);
+        // Keep the whole pill inside the work area when it
+        // expands near the right/bottom edge (S0533): the left
+        // edge moves instead of buttons leaving the screen.
+        let mut window = RECT::default();
+        let _ = GetWindowRect(hwnd, &mut window);
+        let work = toolbar_work_area(
+            (window.left + window.right) / 2,
+            (window.top + window.bottom) / 2,
+        );
+        let (x, y) = clamp_toolbar_position(window.left, window.top, width, height, work);
         let _ = SetWindowPos(
             hwnd,
             Some(HWND_TOPMOST),
-            0,
-            0,
+            x,
+            y,
             width,
             height,
-            SWP_NOMOVE | SWP_NOACTIVATE,
+            SWP_NOACTIVATE,
         );
         let region = CreateRoundRectRgn(0, 0, width + 1, height + 1, height, height);
         let _ = SetWindowRgn(hwnd, Some(region), true);
@@ -3452,6 +3594,34 @@ unsafe extern "system" fn toolbar_proc(
             }
             WM_ERASEBKGND => LRESULT(1),
             WM_DISPLAYCHANGE => {
+                // Keep the pill inside the (possibly smaller)
+                // work area after a display change.
+                let scale = dpi_scale_for(hwnd);
+                if let Ok(mut cache) = TOOLBAR_LAYOUT.lock() {
+                    *cache = None;
+                }
+                let (width, _, _) =
+                    toolbar_layout(scale, TOOLBAR_COLLAPSED.load(Ordering::Relaxed));
+                let height = scaled(TOOLBAR_HEIGHT, scale);
+                let mut window = RECT::default();
+                let _ = GetWindowRect(hwnd, &mut window);
+                let work = toolbar_work_area(
+                    (window.left + window.right) / 2,
+                    (window.top + window.bottom) / 2,
+                );
+                let (x, y) =
+                    clamp_toolbar_position(window.left, window.top, width, height, work);
+                let _ = SetWindowPos(
+                    hwnd,
+                    Some(HWND_TOPMOST),
+                    x,
+                    y,
+                    width,
+                    height,
+                    SWP_NOACTIVATE,
+                );
+                let region = CreateRoundRectRgn(0, 0, width + 1, height + 1, height, height);
+                let _ = SetWindowRgn(hwnd, Some(region), true);
                 let _ = InvalidateRect(Some(hwnd), None, true);
                 LRESULT(0)
             }
@@ -3468,7 +3638,8 @@ unsafe extern "system" fn toolbar_proc(
                 if let Ok(mut cache) = TOOLBAR_LAYOUT.lock() {
                     *cache = None;
                 }
-                let (width, _) = toolbar_layout(scale, TOOLBAR_COLLAPSED.load(Ordering::Relaxed));
+                let (width, _, _) =
+                    toolbar_layout(scale, TOOLBAR_COLLAPSED.load(Ordering::Relaxed));
                 let height = scaled(TOOLBAR_HEIGHT, scale);
                 let suggested = lparam.0 as *const RECT;
                 let (x, y) = if suggested.is_null() {
@@ -3478,6 +3649,8 @@ unsafe extern "system" fn toolbar_proc(
                     // saran OS yang valid selama pesan diproses.
                     ((*suggested).left, (*suggested).top)
                 };
+                let work = toolbar_work_area(x + width / 2, y + height / 2);
+                let (x, y) = clamp_toolbar_position(x, y, width, height, work);
                 let _ = SetWindowPos(
                     hwnd,
                     Some(HWND_TOPMOST),
@@ -3504,10 +3677,27 @@ unsafe extern "system" fn toolbar_proc(
                 let second = unix_ms_now() / 1_000;
                 let alpha_changed = TOOLBAR_ALPHA.swap(alpha, Ordering::Relaxed) != alpha;
                 let second_changed = TOOLBAR_LAST_SECOND.swap(second, Ordering::Relaxed) != second;
+                // Level bars + paused blink phase (600 ms) at
+                // 10 Hz, but only repaint on a real change.
+                let level_signature = TOOLBAR_STATE.get().map_or(0, |state| {
+                    let mic = state.mic_peak.load(Ordering::Relaxed) as u64;
+                    let system = state.system_peak.load(Ordering::Relaxed) as u64;
+                    let blink = if state.paused.load(Ordering::Relaxed) {
+                        (unix_ms_now() / 600) % 2
+                    } else {
+                        0
+                    };
+                    let failed = (state.mic_failed.load(Ordering::Relaxed) as u64) << 62
+                        | (state.system_failed.load(Ordering::Relaxed) as u64) << 63;
+                    mic | (system << 32) | (blink << 60) | failed
+                });
+                let level_changed =
+                    TOOLBAR_LAST_LEVEL_SIGNATURE.swap(level_signature, Ordering::Relaxed)
+                        != level_signature;
                 if alpha_changed {
                     let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA);
                 }
-                if alpha_changed || second_changed {
+                if alpha_changed || second_changed || level_changed {
                     let _ = InvalidateRect(Some(hwnd), None, false);
                 }
                 LRESULT(0)
@@ -3564,6 +3754,46 @@ fn toolbar_fonts(scale: f32) -> (HFONT, HFONT, HFONT) {
     })
 }
 
+thread_local! {
+    /// Brush/pen cache for toolbar paint (S0530): the colour set
+    /// is small and fixed, so objects are created once per
+    /// colour/width on the toolbar thread instead of
+    /// create/delete on every paint. Never deleted; bounded by
+    /// the fixed palette below.
+    static TOOLBAR_GDI_CACHE: std::cell::RefCell<Vec<(u32, i32, isize, isize)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// # Safety
+/// Must be called on the toolbar thread; returned handles are
+/// cache-owned and must not be deleted by the caller.
+unsafe fn cached_brush_pen(color: COLORREF, pen_width: i32) -> (HBRUSH, HPEN) {
+    TOOLBAR_GDI_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some((_, _, brush, pen)) = cache
+            .iter()
+            .find(|(cached_color, cached_width, _, _)| {
+                *cached_color == color.0 && *cached_width == pen_width
+            })
+        {
+            return (
+                HBRUSH(*brush as *mut core::ffi::c_void),
+                HPEN(*pen as *mut core::ffi::c_void),
+            );
+        }
+        // SAFETY: creating GDI objects for the cache; ownership
+        // stays with the cache for the thread's lifetime.
+        let (brush, pen) = unsafe {
+            (
+                CreateSolidBrush(color),
+                CreatePen(PS_SOLID, pen_width.max(1), color),
+            )
+        };
+        cache.push((color.0, pen_width, brush.0 as isize, pen.0 as isize));
+        (brush, pen)
+    })
+}
+
 fn paint_toolbar(hwnd: HWND) {
     // SAFETY: GDI: handle dibuat dan dibebaskan berpasangan di jalur ini; pointer piksel/DIB valid selama pemanggilan sinkron dan ukuran buffer sesuai dimensi bitmap.
     unsafe {
@@ -3578,13 +3808,14 @@ fn paint_toolbar(hwnd: HWND) {
         let paused = state.paused.load(Ordering::Relaxed);
         let mic_on = state.microphone.load(Ordering::Relaxed);
         let system_on = state.system_audio.load(Ordering::Relaxed);
+        let mic_failed = state.mic_failed.load(Ordering::Relaxed);
+        let system_failed = state.system_failed.load(Ordering::Relaxed);
         // Background card #1B1F26 with border #30363D.
-        let bg = CreateSolidBrush(COLORREF(0x0026_1F1B));
+        let (bg, _) = cached_brush_pen(COLORREF(0x0026_1F1B), 1);
         let mut client = RECT::default();
         let _ = GetClientRect(hwnd, &mut client);
         let full = client;
         let _ = FillRect(hdc, &full, bg);
-        let _ = DeleteObject(bg.into());
         let _ = SetBkMode(hdc, TRANSPARENT);
         // RC10 S098: font GDI di-cache per skala DPI di thread
         // toolbar (dulu dibuat+dihapus tiap paint).
@@ -3592,7 +3823,7 @@ fn paint_toolbar(hwnd: HWND) {
         let old_font = SelectObject(hdc, font.into());
 
         // Drag handle dots.
-        let dot_brush = CreateSolidBrush(COLORREF(0x00E1_D5CB));
+        let (dot_brush, _) = cached_brush_pen(COLORREF(0x00E1_D5CB), 1);
         for row in 0..3 {
             for column in 0..2 {
                 let cx = s(7) + column * s(6);
@@ -3606,20 +3837,16 @@ fn paint_toolbar(hwnd: HWND) {
                 let _ = FillRect(hdc, &dot, dot_brush);
             }
         }
-        let _ = DeleteObject(dot_brush.into());
 
         // REC dot + label (red #DC2626), blinking while paused.
         let blink_on = !paused || (unix_ms_now() / 600).is_multiple_of(2);
         if blink_on {
-            let rec_brush = CreateSolidBrush(COLORREF(0x0026_26DC));
+            let (rec_brush, pen) = cached_brush_pen(COLORREF(0x0026_26DC), 1);
             let old_brush = SelectObject(hdc, rec_brush.into());
-            let pen = CreatePen(PS_SOLID, 1, COLORREF(0x0026_26DC));
             let old_pen = SelectObject(hdc, pen.into());
             let _ = Ellipse(hdc, s(24), s(10), s(36), s(22));
             SelectObject(hdc, old_brush);
             SelectObject(hdc, old_pen);
-            let _ = DeleteObject(rec_brush.into());
-            let _ = DeleteObject(pen.into());
         }
         let _ = SetTextColor(hdc, COLORREF(0x0026_26DC));
         let rec_label: Vec<u16> = if paused { tr("JEDA", "PAUSED") } else { "REC" }
@@ -3641,7 +3868,7 @@ fn paint_toolbar(hwnd: HWND) {
         let hover = TOOLBAR_HOVER.load(Ordering::Relaxed);
         let pressed = TOOLBAR_PRESSED.load(Ordering::Relaxed);
         let collapsed = TOOLBAR_COLLAPSED.load(Ordering::Relaxed);
-        let (_, button_rects) = toolbar_layout(scale, collapsed);
+        let (_, timer_width, button_rects) = toolbar_layout(scale, collapsed);
         for (index, button) in TOOLBAR_BUTTON_ORDER.iter().enumerate() {
             let button = *button;
             // Terlipat: hanya tombol buka yang digambar.
@@ -3655,7 +3882,8 @@ fn paint_toolbar(hwnd: HWND) {
                 right: button_x + button_width,
                 bottom: s(TOOLBAR_HEIGHT - 4),
             };
-            let (label, active) = toolbar_label(button, paused, mic_on, system_on);
+            let (label, active) =
+                toolbar_label(button, paused, mic_on, system_on, mic_failed, system_failed);
             let is_hover = hover == index as i32;
             let is_pressed = pressed == index as i32;
             let fill = match (button == ToolbarButton::Stop, is_pressed, is_hover) {
@@ -3666,14 +3894,14 @@ fn paint_toolbar(hwnd: HWND) {
                 (false, false, true) => COLORREF(0x0035_2A23), // #232A35 hover
                 (false, false, false) => COLORREF(0x0017_1311), // #111317
             };
-            let brush = CreateSolidBrush(fill);
+            let (brush, _) = cached_brush_pen(fill, 1);
             let old_brush = SelectObject(hdc, brush.into());
             let border_color = if is_hover || is_pressed {
                 COLORREF(0x00E1_D5CB) // aksen terang saat hover/pressed
             } else {
                 COLORREF(0x003D_3630)
             };
-            let border = CreatePen(PS_SOLID, 1, border_color);
+            let (_, border) = cached_brush_pen(border_color, 1);
             let old_pen = SelectObject(hdc, border.into());
             let _ = RoundRect(
                 hdc,
@@ -3686,8 +3914,6 @@ fn paint_toolbar(hwnd: HWND) {
             );
             SelectObject(hdc, old_brush);
             SelectObject(hdc, old_pen);
-            let _ = DeleteObject(brush.into());
-            let _ = DeleteObject(border.into());
             let text_color = match active {
                 Some(true) => COLORREF(0x005E_C522),  // green #22C55E
                 Some(false) => COLORREF(0x0026_26DC), // red #DC2626
@@ -3697,9 +3923,8 @@ fn paint_toolbar(hwnd: HWND) {
             // Ikon sederhana di atas label kecil.
             let icon_cx = (rect.left + rect.right) / 2;
             let icon_cy = rect.top + s(13);
-            let icon_brush = CreateSolidBrush(text_color);
+            let (icon_brush, icon_pen) = cached_brush_pen(text_color, s(2).max(1));
             let old_icon_brush = SelectObject(hdc, icon_brush.into());
-            let icon_pen = CreatePen(PS_SOLID, s(2).max(1), text_color);
             let old_icon_pen = SelectObject(hdc, icon_pen.into());
             match button {
                 ToolbarButton::Pause => {
@@ -3806,8 +4031,6 @@ fn paint_toolbar(hwnd: HWND) {
             }
             SelectObject(hdc, old_icon_brush);
             SelectObject(hdc, old_icon_pen);
-            let _ = DeleteObject(icon_brush.into());
-            let _ = DeleteObject(icon_pen.into());
             // RC10: label tombol font kecil agar tidak terpotong
             // tepi bawah pill / tertimpa level bar (screenshot CI).
             SelectObject(hdc, small_font.into());
@@ -3841,9 +4064,8 @@ fn paint_toolbar(hwnd: HWND) {
                 } else {
                     COLORREF(0x0026_26DC)
                 };
-                let dot_brush = CreateSolidBrush(dot_color);
+                let (dot_brush, dot_pen) = cached_brush_pen(dot_color, 1);
                 let old_dot_brush = SelectObject(hdc, dot_brush.into());
-                let dot_pen = CreatePen(PS_SOLID, 1, dot_color);
                 let old_dot_pen = SelectObject(hdc, dot_pen.into());
                 let dot_cx = rect.left + s(8);
                 let dot_cy = text_y + s(6);
@@ -3856,8 +4078,6 @@ fn paint_toolbar(hwnd: HWND) {
                 );
                 SelectObject(hdc, old_dot_brush);
                 SelectObject(hdc, old_dot_pen);
-                let _ = DeleteObject(dot_brush.into());
-                let _ = DeleteObject(dot_pen.into());
             }
             // Level bar under Mic/Suara.
             let level = match button {
@@ -3874,17 +4094,15 @@ fn paint_toolbar(hwnd: HWND) {
                     right: rect.right - s(8),
                     bottom: rect.bottom - s(2),
                 };
-                let track = CreateSolidBrush(COLORREF(0x003D_3630));
+                let (track, _) = cached_brush_pen(COLORREF(0x003D_3630), 1);
                 let _ = FillRect(hdc, &bar, track);
-                let _ = DeleteObject(track.into());
                 let filled = RECT {
                     right: bar.left
                         + ((bar.right - bar.left) as f32 * level.clamp(0.0, 1.0)) as i32,
                     ..bar
                 };
-                let level_brush = CreateSolidBrush(COLORREF(0x005E_C522));
+                let (level_brush, _) = cached_brush_pen(COLORREF(0x005E_C522), 1);
                 let _ = FillRect(hdc, &filled, level_brush);
-                let _ = DeleteObject(level_brush.into());
             }
         }
 
@@ -3915,24 +4133,106 @@ fn paint_toolbar(hwnd: HWND) {
                 }
             }
         };
+        // Badges share the row under the timer without ever
+        // overlapping each other or running into the Pause
+        // button: each is measured, the mic badge starts after
+        // the drop badge, and both clip to the timer area
+        // (S0526).
+        let badge_right = timer_width - s(4);
+        let mut badge_x = s(42);
         if badge_visible {
             let text = format!("drop {dropped}");
-            let wide: Vec<u16> = text.encode_utf16().collect();
-            let _ = TextOutW(hdc, s(42), s(30), &wide);
+            let text_width = measure_text_width(hdc, &text, scale);
+            let mut wide: Vec<u16> = text.encode_utf16().collect();
+            let mut rect = RECT {
+                left: badge_x,
+                top: s(30),
+                right: badge_right,
+                bottom: s(TOOLBAR_HEIGHT - 2),
+            };
+            let _ = DrawTextW(
+                hdc,
+                &mut wide,
+                &mut rect,
+                DT_LEFT | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+            );
+            badge_x += text_width + s(8);
         }
-        // S065: badge mic kosong amber di bawah timer, terlihat
-        // saat merekam tanpa menunggu Review.
-        if mic_on && state.mic_silent.load(Ordering::Relaxed) {
+        if mic_on && !mic_failed && state.mic_silent.load(Ordering::Relaxed) {
             let _ = SetTextColor(hdc, COLORREF(0x000B_9EF5)); // amber #F59E0B
             let text = tr("Mic kosong!", "Mic silent!");
-            let wide: Vec<u16> = text.encode_utf16().collect();
-            // RC10: koordinat terpisah dari badge drop (dulu
-            // bertumpuk persis di titik yang sama).
-            let _ = TextOutW(hdc, s(84), s(30), &wide);
+            let mut wide: Vec<u16> = text.encode_utf16().collect();
+            let mut rect = RECT {
+                left: badge_x.max(s(84)).min(badge_right),
+                top: s(30),
+                right: badge_right,
+                bottom: s(TOOLBAR_HEIGHT - 2),
+            };
+            if rect.right > rect.left {
+                let _ = DrawTextW(
+                    hdc,
+                    &mut wide,
+                    &mut rect,
+                    DT_LEFT | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+                );
+            }
         }
         SelectObject(hdc, old_font);
         // Font cache tidak dihapus per paint (milik thread).
         let _ = EndPaint(hwnd, &paint);
+    }
+}
+
+#[cfg(test)]
+mod toolbar_layout_tests {
+    use super::*;
+
+    #[test]
+    fn clamp_keeps_pill_inside_work_area() {
+        let work = Rect::new(0, 0, 1366, 728);
+        // Centred position unchanged.
+        assert_eq!(
+            clamp_toolbar_position(400, 24, 600, 48, work),
+            (400, 24)
+        );
+        // Expansion near the right edge moves left, not off-screen.
+        assert_eq!(
+            clamp_toolbar_position(1200, 24, 600, 48, work),
+            (766, 24)
+        );
+        // Bottom edge and negative origins clamp too.
+        assert_eq!(
+            clamp_toolbar_position(-50, 720, 600, 48, work),
+            (0, 680)
+        );
+        // Wider than the work area pins to its left edge.
+        assert_eq!(
+            clamp_toolbar_position(100, 24, 2000, 48, work),
+            (0, 24)
+        );
+        // Second monitor with a negative origin.
+        let left = Rect::new(-1920, 0, 1920, 1040);
+        assert_eq!(
+            clamp_toolbar_position(-300, 10, 600, 48, left),
+            (-600, 10)
+        );
+    }
+
+    #[test]
+    fn failed_sources_never_label_on() {
+        let (label, active) = toolbar_label(ToolbarButton::Microphone, false, true, true, true, false);
+        assert!(!label.contains("ON"), "{label}");
+        assert_eq!(active, Some(false));
+        let (label, active) =
+            toolbar_label(ToolbarButton::SystemAudio, false, true, true, false, true);
+        assert!(!label.ends_with("ON"), "{label}");
+        assert_eq!(active, Some(false));
+        // Healthy sources still read ON; disabled reads OFF even
+        // when the device also failed.
+        let (label, _) = toolbar_label(ToolbarButton::Microphone, false, true, true, false, false);
+        assert_eq!(label, "Mic ON");
+        let (label, _) = toolbar_label(ToolbarButton::Microphone, false, false, true, true, false);
+        assert_eq!(label, "Mic OFF");
     }
 }
 

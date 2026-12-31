@@ -142,9 +142,13 @@ pub fn step_volume_percent_max(percent: u32, up: bool, max_percent: u32) -> u32 
     }
 }
 
+/// Largest gain any single source may request. The microphone
+/// slider and the microphone AGC share this total limit.
+pub const MAX_SOURCE_GAIN: f32 = 3.0;
+
 pub fn sanitize_gain(gain: f32) -> f32 {
     if gain.is_finite() {
-        gain.clamp(0.0, 4.0)
+        gain.clamp(0.0, MAX_SOURCE_GAIN)
     } else {
         0.0
     }
@@ -179,6 +183,23 @@ pub fn soft_limit(sample: f32) -> f32 {
     }
 }
 
+/// Peak level after the mixer soft limiter, for a level meter.
+/// Callers must use this value, not the raw peak times gain, so
+/// the meter shows the level that reaches the encoder. A
+/// non-finite sample counts as silence.
+pub fn encoder_peak(samples: &[f32], gain: f32) -> f32 {
+    let peak = samples
+        .iter()
+        .fold(0.0f32, |acc, sample| {
+            if sample.is_finite() {
+                acc.max(sample.abs())
+            } else {
+                acc
+            }
+        });
+    soft_limit(peak * sanitize_gain(gain)).abs()
+}
+
 pub fn i16_to_f32(sample: i16) -> f32 {
     sample as f32 / 32_768.0
 }
@@ -195,6 +216,10 @@ pub fn f32_slice_to_i16(input: &[f32]) -> Vec<i16> {
     input.iter().copied().map(f32_to_i16).collect()
 }
 
+/// Apply gain and the soft limiter to one finished source.
+/// Do not feed the result into the mixer: the mixer applies
+/// the limiter once to the sum. The AGC stays linear for the
+/// same reason.
 pub fn apply_gain(input: &[f32], settings: SourceSettings) -> Vec<f32> {
     let gain = settings.effective_gain();
     input
@@ -260,12 +285,110 @@ pub fn mix_system_and_microphone(
     )
 }
 
-/// Resamples interleaved PCM to 48 kHz stereo with linear interpolation.
+/// Most channels the resampler and downmix read. WASAPI speaker
+/// masks name 18 positions. Extra channels keep their frame
+/// stride and are ignored.
+pub const MAX_RESAMPLE_CHANNELS: usize = 18;
+
+/// Read one source frame at `position` for the target rate.
+///
+/// Upsampling uses linear interpolation. Downsampling averages
+/// every source frame under one output frame (a box filter).
+/// Plain linear interpolation at 96 kHz or 192 kHz folds sound
+/// above 24 kHz back into the recording as alias tones. The box
+/// average has a null at each multiple of 48 kHz and cuts the
+/// rest. It is not a sharp filter, but it removes the worst
+/// alias energy with no state and no added delay.
+///
+/// `get` returns `None` outside the received data. Edge weights
+/// are renormalised, so the first and last frames do not fade.
+/// A non-finite sample counts as silence and cannot poison
+/// neighbouring output frames.
+fn resample_frame_at<F>(
+    position: f64,
+    source_rate: u32,
+    channels: usize,
+    get: F,
+) -> [f32; MAX_RESAMPLE_CHANNELS]
+where
+    F: Fn(i64, usize) -> Option<f32>,
+{
+    let read = |frame: i64, channel: usize| -> Option<f32> {
+        get(frame, channel).map(|sample| if sample.is_finite() { sample } else { 0.0 })
+    };
+    let mut frame = [0.0f32; MAX_RESAMPLE_CHANNELS];
+    let width = source_rate as f64 / TARGET_SAMPLE_RATE as f64;
+    if width <= 1.0 {
+        let first = position.floor() as i64;
+        let fraction = (position - first as f64) as f32;
+        for (channel, slot) in frame.iter_mut().enumerate().take(channels) {
+            let a = read(first, channel).unwrap_or(0.0);
+            let b = read(first + 1, channel).unwrap_or(a);
+            *slot = a + (b - a) * fraction;
+        }
+        return frame;
+    }
+    let half = width / 2.0;
+    let start = position - half;
+    let end = position + half;
+    // Source frame i covers [i - 0.5, i + 0.5].
+    let first = (start - 0.5).ceil() as i64;
+    let last = (end + 0.5).floor() as i64;
+    let mut weight_sum = 0.0f64;
+    for source in first..=last {
+        let overlap = (end.min(source as f64 + 0.5) - start.max(source as f64 - 0.5)).max(0.0);
+        if overlap <= 0.0 {
+            continue;
+        }
+        let mut present = false;
+        for (channel, slot) in frame.iter_mut().enumerate().take(channels) {
+            if let Some(sample) = read(source, channel) {
+                *slot += sample * overlap as f32;
+                present = true;
+            }
+        }
+        if present {
+            weight_sum += overlap;
+        }
+    }
+    if weight_sum > 0.0 {
+        for slot in frame.iter_mut().take(channels) {
+            *slot /= weight_sum as f32;
+        }
+    }
+    frame
+}
+
+/// Last source frame index a downsampled output frame needs,
+/// or `None` when linear interpolation is enough.
+fn downsample_last_frame(position: f64, source_rate: u32) -> Option<i64> {
+    let width = source_rate as f64 / TARGET_SAMPLE_RATE as f64;
+    if width <= 1.0 {
+        None
+    } else {
+        Some((position + width / 2.0 + 0.5).floor() as i64)
+    }
+}
+
+/// Resamples interleaved PCM to 48 kHz stereo.
 ///
 /// Mono is duplicated; surround (5.1/7.1) is downmixed including
-/// the center channel (M5). Invalid formats and incomplete
-/// trailing frames produce no output.
+/// the center channel (M5). Downsampling uses the anti-alias
+/// average in `resample_frame_at`. Invalid formats and
+/// incomplete trailing frames produce no output.
 pub fn resample_linear_to_target(input: &[f32], format: AudioFormat) -> Vec<f32> {
+    resample_to_target_masked(input, format, None)
+}
+
+/// Like `resample_linear_to_target`, with a WASAPI channel mask.
+/// A mask whose bit count matches the channel count sets the
+/// speaker position of each channel. Any other mask falls back
+/// to the standard channel order for the channel count.
+pub fn resample_to_target_masked(
+    input: &[f32],
+    format: AudioFormat,
+    channel_mask: Option<u32>,
+) -> Vec<f32> {
     if !format.is_valid() {
         return Vec::new();
     }
@@ -280,20 +403,24 @@ pub fn resample_linear_to_target(input: &[f32], format: AudioFormat) -> Vec<f32>
     let channels = format.channels as usize;
     let mut output = Vec::with_capacity(output_frames * TARGET_CHANNELS as usize);
 
+    let read_channels = channels.min(MAX_RESAMPLE_CHANNELS);
     for output_frame in 0..output_frames {
         let source_position =
             output_frame as f64 * format.sample_rate as f64 / TARGET_SAMPLE_RATE as f64;
-        let first = (source_position.floor() as usize).min(input_frames - 1);
-        let second = (first + 1).min(input_frames - 1);
-        let fraction = (source_position - first as f64) as f32;
-
-        let mut interpolated = [0.0f32; 8];
-        for (channel, slot) in interpolated.iter_mut().enumerate().take(channels.min(8)) {
-            let a = input[first * channels + channel];
-            let b = input[second * channels + channel];
-            *slot = a + (b - a) * fraction;
-        }
-        let (left, right) = downmix_frame_to_stereo(&interpolated[..channels.min(8)]);
+        let interpolated = resample_frame_at(
+            source_position,
+            format.sample_rate,
+            read_channels,
+            |frame, channel| {
+                if frame < 0 || frame as usize >= input_frames {
+                    None
+                } else {
+                    input.get(frame as usize * channels + channel).copied()
+                }
+            },
+        );
+        let (left, right) =
+            downmix_frame_masked(&interpolated[..read_channels], channel_mask, channels);
         output.push(clamp_sample(left));
         output.push(clamp_sample(right));
     }
@@ -311,6 +438,8 @@ pub fn resample_linear_to_target(input: &[f32], format: AudioFormat) -> Vec<f32>
 #[derive(Debug, Clone)]
 pub struct StatefulResampler {
     format: AudioFormat,
+    /// WASAPI channel mask, when the device reported one.
+    channel_mask: Option<u32>,
     /// Frame sumber yang sudah diterima (termasuk yang tertahan).
     received_frames: u64,
     /// Frame target yang sudah dikeluarkan.
@@ -327,8 +456,13 @@ pub struct StatefulResampler {
 
 impl StatefulResampler {
     pub fn new(format: AudioFormat) -> Self {
+        Self::with_channel_mask(format, None)
+    }
+
+    pub fn with_channel_mask(format: AudioFormat, channel_mask: Option<u32>) -> Self {
         Self {
             format,
+            channel_mask,
             received_frames: 0,
             emitted_frames: 0,
             last_frame: Vec::new(),
@@ -339,6 +473,10 @@ impl StatefulResampler {
 
     pub fn format(&self) -> AudioFormat {
         self.format
+    }
+
+    pub fn channel_mask(&self) -> Option<u32> {
+        self.channel_mask
     }
 
     /// Resample satu paket interleaved ke 48 kHz stereo. Paket
@@ -362,37 +500,44 @@ impl StatefulResampler {
         // sudah diterima (butuh frame sumber berikutnya untuk
         // interpolasi, kecuali frame terakhir stream).
         let rate = self.format.sample_rate as f64;
+        let read_channels = channels.min(MAX_RESAMPLE_CHANNELS);
         let mut output = Vec::new();
         loop {
             let source_position = self.emitted_frames as f64 * rate / TARGET_SAMPLE_RATE as f64;
-            let first = source_position.floor() as u64;
-            // Perlu frame `first` dan `first + 1`; bila `first + 1`
-            // belum diterima, tunggu paket berikutnya (kecuali
-            // posisi tepat di frame terakhir yang sudah ada).
-            if first + 1 >= self.received_frames && source_position > first as f64 {
+            // Wait until every source frame this output frame
+            // reads has arrived. Downsampling reads a window of
+            // source frames, not only the next one.
+            let ready = match downsample_last_frame(source_position, self.format.sample_rate) {
+                Some(last) => last >= 0 && (last as u64) < self.received_frames,
+                None => {
+                    let first = source_position.floor();
+                    first < self.received_frames as f64
+                        && (source_position == first
+                            || first as u64 + 1 < self.received_frames)
+                }
+            };
+            if !ready {
                 break;
             }
-            if first >= self.received_frames {
-                break;
-            }
-            let fraction = (source_position - first as f64) as f32;
-            let mut interpolated = [0.0f32; 8];
-            for (channel, slot) in interpolated.iter_mut().enumerate().take(channels.min(8)) {
-                let a = self.sample_at(first, channel);
-                let b = self.sample_at((first + 1).min(self.received_frames - 1), channel);
-                *slot = a + (b - a) * fraction;
-            }
-            // M5: downmix surround menyertakan center, bukan
-            // hanya FL/FR.
-            let (left, right) = downmix_frame_to_stereo(&interpolated[..channels.min(8)]);
+            let interpolated = resample_frame_at(
+                source_position,
+                self.format.sample_rate,
+                read_channels,
+                |frame, channel| self.sample_at(frame, channel),
+            );
+            let (left, right) =
+                downmix_frame_masked(&interpolated[..read_channels], self.channel_mask, channels);
             output.push(clamp_sample(left));
             output.push(clamp_sample(right));
             self.emitted_frames += 1;
         }
-        // Buang frame pending yang sudah tidak akan dibaca lagi,
-        // simpan frame terakhir sebagai jangkar batas paket.
+        // Drop pending frames no later output frame can read.
+        // Keep the anti-alias window behind the next position,
+        // and keep the last dropped frame as a packet anchor.
         let next_position = self.emitted_frames as f64 * rate / TARGET_SAMPLE_RATE as f64;
-        let keep_from = (next_position.floor() as u64).min(self.received_frames);
+        let half_window = (rate / TARGET_SAMPLE_RATE as f64 / 2.0).max(0.5);
+        let keep_from = ((next_position - half_window).floor().max(0.0) as u64)
+            .min(self.received_frames);
         if keep_from > self.pending_start {
             let drop_frames = (keep_from - self.pending_start) as usize;
             let drop_samples = (drop_frames * channels).min(self.pending.len());
@@ -415,6 +560,7 @@ impl StatefulResampler {
             return Vec::new();
         }
         let channels = self.format.channels as usize;
+        let read_channels = channels.min(MAX_RESAMPLE_CHANNELS);
         let rate = self.format.sample_rate as f64;
         let target = ((self.received_frames as f64 * TARGET_SAMPLE_RATE as f64 / rate).round()
             as u64)
@@ -422,15 +568,16 @@ impl StatefulResampler {
         let mut output = Vec::new();
         while self.emitted_frames < target {
             let source_position = self.emitted_frames as f64 * rate / TARGET_SAMPLE_RATE as f64;
-            let first = (source_position.floor() as u64).min(self.received_frames - 1);
-            let fraction = (source_position - first as f64) as f32;
-            let mut interpolated = [0.0f32; 8];
-            for (channel, slot) in interpolated.iter_mut().enumerate().take(channels.min(8)) {
-                let a = self.sample_at(first, channel);
-                let b = self.sample_at((first + 1).min(self.received_frames - 1), channel);
-                *slot = a + (b - a) * fraction;
-            }
-            let (left, right) = downmix_frame_to_stereo(&interpolated[..channels.min(8)]);
+            // Missing tail frames renormalise the average, so
+            // the tail keeps its level and its exact duration.
+            let interpolated = resample_frame_at(
+                source_position,
+                self.format.sample_rate,
+                read_channels,
+                |frame, channel| self.sample_at(frame, channel),
+            );
+            let (left, right) =
+                downmix_frame_masked(&interpolated[..read_channels], self.channel_mask, channels);
             output.push(clamp_sample(left));
             output.push(clamp_sample(right));
             self.emitted_frames += 1;
@@ -448,13 +595,22 @@ impl StatefulResampler {
         self.pending_start = 0;
     }
 
-    fn sample_at(&self, frame: u64, channel: usize) -> f32 {
+    fn sample_at(&self, frame: i64, channel: usize) -> Option<f32> {
+        if frame < 0 || frame as u64 >= self.received_frames {
+            return None;
+        }
+        let frame = frame as u64;
         let channels = self.format.channels as usize;
         if frame < self.pending_start {
-            return self.last_frame.get(channel).copied().unwrap_or(0.0);
+            // Only the anchor frame survives pruning. Older
+            // frames report as missing and renormalise out.
+            if frame + 1 == self.pending_start {
+                return self.last_frame.get(channel).copied();
+            }
+            return None;
         }
         let index = (frame - self.pending_start) as usize * channels + channel;
-        self.pending.get(index).copied().unwrap_or(0.0)
+        self.pending.get(index).copied()
     }
 }
 
@@ -465,37 +621,124 @@ impl StatefulResampler {
 /// mendorong mix baru lalu mengambil tepat sejumlah frame yang
 /// dibutuhkan timeline; sisa tetap di antrean untuk iterasi
 /// berikutnya. Kekurangan nyata (device sunyi) diisi silence.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct StereoSampleQueue {
     samples: std::collections::VecDeque<f32>,
+    max_frames: usize,
+    dropped_frames: u64,
+    high_water_frames: usize,
+    last_logged_dropped: u64,
+}
+
+impl Default for StereoSampleQueue {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl StereoSampleQueue {
+    /// Queue cap: two seconds of stereo audio. A stalled
+    /// encoder must not grow memory or delay audio without
+    /// limit. Past the cap the oldest frames drop, because
+    /// stale audio helps no one, and the drop is counted and
+    /// logged.
+    pub const MAX_QUEUED_FRAMES: usize = TARGET_SAMPLE_RATE as usize * 2;
+
     pub fn new() -> Self {
-        Self::default()
+        Self::with_max_frames(Self::MAX_QUEUED_FRAMES)
     }
 
-    pub fn push(&mut self, interleaved_stereo: &[f32]) {
-        self.samples.extend(interleaved_stereo.iter().copied());
+    pub fn with_max_frames(max_frames: usize) -> Self {
+        Self {
+            samples: std::collections::VecDeque::new(),
+            max_frames: max_frames.max(1),
+            dropped_frames: 0,
+            high_water_frames: 0,
+            last_logged_dropped: 0,
+        }
     }
 
-    /// Kembalikan sampel ke depan antrean (pengiriman ke
-    /// encoder gagal sesaat; timeline tidak boleh kehilangan
-    /// sampel).
-    pub fn push_front(&mut self, samples: &[f32]) {
-        for sample in samples.iter().rev() {
+    /// Push complete stereo frames. An odd tail sample is not
+    /// a frame and is ignored, so channels never shift.
+    /// Returns the frames dropped to enforce the cap.
+    pub fn push(&mut self, interleaved_stereo: &[f32]) -> usize {
+        let complete = interleaved_stereo.len() / 2 * 2;
+        self.samples
+            .extend(interleaved_stereo[..complete].iter().copied());
+        self.enforce_cap(true)
+    }
+
+    /// Return frames to the front of the queue after a failed
+    /// send to the encoder. The returned frames are the oldest
+    /// audio, so a cap overflow here drops the newest frames
+    /// at the back instead. Returns the dropped frame count.
+    pub fn push_front(&mut self, samples: &[f32]) -> usize {
+        let complete = samples.len() / 2 * 2;
+        for sample in samples[..complete].iter().rev() {
             self.samples.push_front(*sample);
         }
+        self.enforce_cap(false)
+    }
+
+    fn enforce_cap(&mut self, drop_oldest: bool) -> usize {
+        self.high_water_frames = self.high_water_frames.max(self.queued_frames());
+        let excess = self.queued_frames().saturating_sub(self.max_frames);
+        if excess == 0 {
+            return 0;
+        }
+        for _ in 0..excess * 2 {
+            if drop_oldest {
+                self.samples.pop_front();
+            } else {
+                self.samples.pop_back();
+            }
+        }
+        self.dropped_frames += excess as u64;
+        self.log_depth_if_due();
+        excess
+    }
+
+    /// Log the first drop, then at most once per second of
+    /// dropped audio. Depth and high-water mark show how far
+    /// the encoder fell behind.
+    fn log_depth_if_due(&mut self) {
+        let due = self.last_logged_dropped == 0
+            || self.dropped_frames - self.last_logged_dropped >= TARGET_SAMPLE_RATE as u64;
+        if !due {
+            return;
+        }
+        self.last_logged_dropped = self.dropped_frames;
+        #[cfg(not(test))]
+        crate::logging::log(&format!(
+            "audio queue full: depth {}, high-water {}, dropped {} frames total (cap {})",
+            self.queued_frames(),
+            self.high_water_frames,
+            self.dropped_frames,
+            self.max_frames
+        ));
     }
 
     pub fn queued_frames(&self) -> usize {
         self.samples.len() / TARGET_CHANNELS as usize
     }
 
-    /// Ambil tepat `frames` frame stereo; bila antrean kurang,
-    /// sisanya silence (durasi timeline tetap persis).
+    pub fn dropped_frames(&self) -> u64 {
+        self.dropped_frames
+    }
+
+    pub fn high_water_frames(&self) -> usize {
+        self.high_water_frames
+    }
+
+    pub fn max_frames(&self) -> usize {
+        self.max_frames
+    }
+
+    /// Take exactly `frames` stereo frames. A short queue is
+    /// padded with silence, so the timeline duration stays
+    /// exact.
     pub fn take_frames(&mut self, frames: usize) -> Vec<f32> {
-        let wanted = frames * TARGET_CHANNELS as usize;
+        let wanted = frames.saturating_mul(TARGET_CHANNELS as usize);
         let mut output = vec![0.0; wanted];
         let available = wanted.min(self.samples.len());
         for slot in output.iter_mut().take(available) {
@@ -722,68 +965,209 @@ pub struct AudioRead {
     pub timestamp_errors: u32,
 }
 
-/// Downmix satu frame multichannel ke stereo (audit M5/S058).
-/// Urutan channel WASAPI standar: FL FR FC LFE BL BR SL SR.
-/// Kanal center (dialog film/game) WAJIB ikut ke kedua telinga;
-/// jalur lama hanya mengambil FL/FR sehingga dialog hilang pada
-/// loopback 5.1/7.1. Koefisien ITU-R BS.775: center/surround
-/// -3 dB (0,707), LFE dibuang (bass management bukan tugas
-/// perekam layar), lalu dinormalisasi agar jumlah koefisien
-/// tidak mendorong sinyal ke hard-clip.
-pub fn downmix_frame_to_stereo(frame: &[f32]) -> (f32, f32) {
-    let get = |index: usize| frame.get(index).copied().unwrap_or(0.0);
-    match frame.len() {
-        0 => (0.0, 0.0),
-        1 => (get(0), get(0)),
-        2 => (get(0), get(1)),
-        _ => {
-            const SIDE: f32 = std::f32::consts::FRAC_1_SQRT_2;
-            // RC10 mapping eksplisit per jumlah kanal WASAPI:
-            // 3 = 2.1 (FL FR LFE, LFE dibuang), 4 = quad
-            // (FL FR BL BR), 5 = 5.0 (FL FR FC BL BR),
-            // 6 = 5.1 (FL FR FC LFE BL BR), 7 = 6.1,
-            // 8 = 7.1 (FL FR FC LFE BL BR SL SR).
-            let (center, back_left, back_right, side_left, side_right) = match frame.len() {
-                3 => (0.0, 0.0, 0.0, 0.0, 0.0),
-                4 => (0.0, get(2), get(3), 0.0, 0.0),
-                5 => (get(2), get(3), get(4), 0.0, 0.0),
-                6 => (get(2), get(4), get(5), 0.0, 0.0),
-                7 => (get(2), get(4), get(5), get(6), get(6)),
-                _ => (get(2), get(4), get(5), get(6), get(7)),
-            };
-            let left = get(0) + SIDE * (center + back_left + side_left);
-            let right = get(1) + SIDE * (center + back_right + side_right);
-            // Normalisasi lunak: pembagi tumbuh dengan jumlah
-            // kanal aktif agar 7.1 penuh tidak 3x lebih keras
-            // dari stereo, tetapi center-saja tetap terdengar
-            // jelas (~0,41 per telinga dari sinyal 1,0).
-            // RC10: normalisasi mengikuti kanal yang benar-benar
-            // dilipat (2.1 tanpa center tidak boleh dilemahkan).
-            let folded = match frame.len() {
-                3 => 0.0,
-                4 | 5 => 1.0,
-                6 | 7 => 2.0,
-                _ => 3.0,
-            };
-            let active = 1.0 + 0.5 * SIDE * folded;
-            (soft_limit(left / active), soft_limit(right / active))
-        }
+/// WASAPI speaker position bits (`dwChannelMask`), in stream
+/// order. The mask names each channel, so the downmix does not
+/// have to guess the layout from the channel count alone.
+pub mod speaker {
+    pub const FRONT_LEFT: u32 = 1 << 0;
+    pub const FRONT_RIGHT: u32 = 1 << 1;
+    pub const FRONT_CENTER: u32 = 1 << 2;
+    pub const LOW_FREQUENCY: u32 = 1 << 3;
+    pub const BACK_LEFT: u32 = 1 << 4;
+    pub const BACK_RIGHT: u32 = 1 << 5;
+    pub const FRONT_LEFT_OF_CENTER: u32 = 1 << 6;
+    pub const FRONT_RIGHT_OF_CENTER: u32 = 1 << 7;
+    pub const BACK_CENTER: u32 = 1 << 8;
+    pub const SIDE_LEFT: u32 = 1 << 9;
+    pub const SIDE_RIGHT: u32 = 1 << 10;
+    pub const TOP_CENTER: u32 = 1 << 11;
+    pub const TOP_FRONT_LEFT: u32 = 1 << 12;
+    pub const TOP_FRONT_CENTER: u32 = 1 << 13;
+    pub const TOP_FRONT_RIGHT: u32 = 1 << 14;
+    pub const TOP_BACK_LEFT: u32 = 1 << 15;
+    pub const TOP_BACK_CENTER: u32 = 1 << 16;
+    pub const TOP_BACK_RIGHT: u32 = 1 << 17;
+}
+
+/// Stereo coefficients for one speaker position, ITU-R BS.775
+/// style: front channels at full level, center, back, and side
+/// channels at -3 dB (0.707) into their ear, center and back
+/// center into both ears, height channels at -6 dB (0.5), and
+/// the LFE channel dropped. Bass management is not the job of
+/// a screen recorder.
+fn speaker_coefficients(position: u32) -> (f32, f32) {
+    const SIDE: f32 = std::f32::consts::FRAC_1_SQRT_2;
+    match position {
+        speaker::FRONT_LEFT => (1.0, 0.0),
+        speaker::FRONT_RIGHT => (0.0, 1.0),
+        speaker::FRONT_CENTER | speaker::BACK_CENTER => (SIDE, SIDE),
+        speaker::BACK_LEFT | speaker::SIDE_LEFT | speaker::FRONT_LEFT_OF_CENTER => (SIDE, 0.0),
+        speaker::BACK_RIGHT | speaker::SIDE_RIGHT | speaker::FRONT_RIGHT_OF_CENTER => (0.0, SIDE),
+        speaker::TOP_CENTER | speaker::TOP_FRONT_CENTER | speaker::TOP_BACK_CENTER => (0.5, 0.5),
+        speaker::TOP_FRONT_LEFT | speaker::TOP_BACK_LEFT => (0.5, 0.0),
+        speaker::TOP_FRONT_RIGHT | speaker::TOP_BACK_RIGHT => (0.0, 0.5),
+        _ => (0.0, 0.0),
     }
 }
 
-/// AGC / auto-boost mikrofon ringan RC9.
+fn downmix_positions(frame: &[f32], positions: &[u32]) -> (f32, f32) {
+    let clean = |index: usize| {
+        let value = frame.get(index).copied().unwrap_or(0.0);
+        if value.is_finite() {
+            value
+        } else {
+            0.0
+        }
+    };
+    if positions.len() == 1 {
+        let value = clean(0);
+        return (value, value);
+    }
+    if positions == [speaker::FRONT_LEFT, speaker::FRONT_RIGHT] {
+        return (clean(0), clean(1));
+    }
+    const SIDE: f32 = std::f32::consts::FRAC_1_SQRT_2;
+    let (mut left, mut right) = (0.0f32, 0.0f32);
+    let (mut folded_left, mut folded_right) = (0.0f32, 0.0f32);
+    for (index, position) in positions.iter().enumerate() {
+        let (left_coeff, right_coeff) = speaker_coefficients(*position);
+        let value = clean(index);
+        left += value * left_coeff;
+        right += value * right_coeff;
+        // Count folded channels per ear. 5.0 and 5.1 fold the
+        // same center and back channels into each ear, so both
+        // use the same normalisation. The old count treated
+        // 5.0 as one folded channel and made it too loud.
+        if *position != speaker::FRONT_LEFT && left_coeff > 0.0 {
+            folded_left += 1.0;
+        }
+        if *position != speaker::FRONT_RIGHT && right_coeff > 0.0 {
+            folded_right += 1.0;
+        }
+    }
+    // Soft normalisation: the divisor grows with the folded
+    // channel count, so full 7.1 is not three times louder
+    // than stereo, and center-only dialogue stays clear at
+    // about 0.41 per ear in 5.1. The soft limiter is the last
+    // guard when every channel is loud at once.
+    let active_left = 1.0 + 0.5 * SIDE * folded_left;
+    let active_right = 1.0 + 0.5 * SIDE * folded_right;
+    (
+        soft_limit(left / active_left),
+        soft_limit(right / active_right),
+    )
+}
+
+/// Standard channel order for a channel count, used when the
+/// device reports no usable channel mask: 3 = 2.1, 4 = quad,
+/// 5 = 5.0, 6 = 5.1, 7 = 6.1 (back center last), 8 = 7.1.
+/// Counts above 8 without a mask use the first eight channels.
+fn standard_positions(channels: usize) -> &'static [u32] {
+    use speaker::*;
+    match channels {
+        0 => &[],
+        1 => &[FRONT_CENTER],
+        2 => &[FRONT_LEFT, FRONT_RIGHT],
+        3 => &[FRONT_LEFT, FRONT_RIGHT, LOW_FREQUENCY],
+        4 => &[FRONT_LEFT, FRONT_RIGHT, BACK_LEFT, BACK_RIGHT],
+        5 => &[
+            FRONT_LEFT,
+            FRONT_RIGHT,
+            FRONT_CENTER,
+            BACK_LEFT,
+            BACK_RIGHT,
+        ],
+        6 => &[
+            FRONT_LEFT,
+            FRONT_RIGHT,
+            FRONT_CENTER,
+            LOW_FREQUENCY,
+            BACK_LEFT,
+            BACK_RIGHT,
+        ],
+        7 => &[
+            FRONT_LEFT,
+            FRONT_RIGHT,
+            FRONT_CENTER,
+            LOW_FREQUENCY,
+            BACK_LEFT,
+            BACK_RIGHT,
+            BACK_CENTER,
+        ],
+        _ => &[
+            FRONT_LEFT,
+            FRONT_RIGHT,
+            FRONT_CENTER,
+            LOW_FREQUENCY,
+            BACK_LEFT,
+            BACK_RIGHT,
+            SIDE_LEFT,
+            SIDE_RIGHT,
+        ],
+    }
+}
+
+pub fn downmix_frame_to_stereo(frame: &[f32]) -> (f32, f32) {
+    downmix_positions(frame, standard_positions(frame.len()))
+}
+
+/// Downmix with a WASAPI channel mask. The mask is used only
+/// when its bit count matches the total channel count and the
+/// whole frame is present. Otherwise the standard order for
+/// the frame length applies, so a wrong mask cannot shift
+/// channels.
+pub fn downmix_frame_masked(
+    frame: &[f32],
+    channel_mask: Option<u32>,
+    total_channels: usize,
+) -> (f32, f32) {
+    if let Some(mask) = channel_mask {
+        if mask != 0
+            && mask.count_ones() as usize == total_channels
+            && frame.len() == total_channels
+        {
+            let positions: Vec<u32> = (0..18)
+                .map(|bit| 1u32 << bit)
+                .filter(|position| mask & position != 0)
+                .collect();
+            if positions.len() == total_channels {
+                return downmix_positions(frame, &positions);
+            }
+        }
+    }
+    downmix_frame_to_stereo(frame)
+}
+
+/// Light microphone AGC.
 ///
-/// Envelope peak mengikuti sinyal mic; bila level bicara jauh di
-/// bawah target, gain tambahan dinaikkan perlahan (maks total
-/// efektif 3,0x bersama gain slider pengguna, jadi slider 300%
-/// tidak ditumpuk AGC lagi). Sinyal di bawah noise gate tidak
-/// di-boost (desis ruangan tidak meledak), dan penurunan gain
-/// lebih cepat dari kenaikan agar ledakan suara tidak pecah —
-/// soft limiter di mixer tetap pengaman terakhir.
+/// The gate uses RMS level, peak level, and crest factor
+/// together. Hiss with a peak just above the old peak gate
+/// has low RMS and gets no boost. A single click has a high
+/// crest factor and does not hold the envelope. Speech opens
+/// the gate and starts a 200 ms hangover, so short gaps
+/// between words do not pump the gain.
+///
+/// All time constants use the block duration in frames at
+/// 48 kHz. Packet size cannot change the behaviour. Gain
+/// ramps across each block, so a gain change cannot click.
+///
+/// The AGC is linear. It never soft-limits. The mixer applies
+/// the one soft limiter to the summed signal, so the result
+/// depends on total gain, not on the slider position.
+///
+/// Total gain, slider times AGC, never passes 3.0. A slider
+/// above the limit makes the AGC gain drop below 1.0 to hold
+/// the total. Loud speech also attenuates, down to 0.25.
+/// A low slider stays low: the AGC does not undo the user
+/// volume choice to reach its target.
 #[derive(Debug, Clone)]
 pub struct MicAgc {
-    envelope: f32,
+    /// Smoothed RMS level of gated speech.
+    envelope_rms: f32,
     gain: f32,
+    /// Desired gain held through the hangover.
+    held_desired: f32,
+    hangover_frames: u64,
 }
 
 impl Default for MicAgc {
@@ -793,19 +1177,32 @@ impl Default for MicAgc {
 }
 
 impl MicAgc {
-    /// Target envelope peak bicara (~-7 dBFS).
-    pub const TARGET_PEAK: f32 = 0.45;
-    /// Di bawah ini dianggap sunyi/desir: jangan boost.
-    /// RC10: -40 dBFS (naik dari -48 dBFS) agar desis kipas
-    /// laptop tidak diangkat AGC selama jeda bicara.
+    /// Target speech RMS, about -18 dBFS. Speech peaks sit
+    /// well above the RMS level, and the mixer limiter is
+    /// the final guard.
+    pub const TARGET_RMS: f32 = 0.12;
+    /// RMS noise gate, -40 dBFS. Sustained hiss below this
+    /// RMS level gets no boost, whatever its peak.
     pub const NOISE_GATE: f32 = 0.01;
-    /// Batas total gain mic (slider x AGC).
-    pub const MAX_TOTAL_GAIN: f32 = 3.0;
+    /// Peak noise gate. A steady tone or hum below this peak
+    /// is not speech, even when its RMS passes the RMS gate.
+    pub const PEAK_GATE: f32 = 0.02;
+    /// Largest peak-to-RMS ratio that still counts as speech.
+    /// A click in one block sits far above this ratio.
+    pub const MAX_CREST_FACTOR: f32 = 10.0;
+    /// Total gain limit, slider times AGC.
+    pub const MAX_TOTAL_GAIN: f32 = MAX_SOURCE_GAIN;
+    /// Lowest AGC gain for loud speech.
+    pub const MIN_GAIN: f32 = 0.25;
+    /// Gate hangover after speech, in milliseconds.
+    pub const HANGOVER_MS: u64 = 200;
 
     pub fn new() -> Self {
         Self {
-            envelope: 0.0,
+            envelope_rms: 0.0,
             gain: 1.0,
+            held_desired: 1.0,
+            hangover_frames: 0,
         }
     }
 
@@ -813,38 +1210,111 @@ impl MicAgc {
         self.gain
     }
 
-    /// Proses satu blok stereo interleaved di tempat. `user_gain`
-    /// adalah gain slider (0..=3); mengembalikan gain AGC yang
-    /// benar-benar diterapkan ke blok ini.
+    /// Reset envelope, hangover, and gain. Callers that mute
+    /// the microphone can reset instead of leaving stale gain
+    /// for the next unmute.
+    pub fn reset(&mut self) {
+        *self = Self::new();
+    }
+
+    /// Smoothing coefficient for one block of `frames` frames
+    /// and time constant `tau_ms`. Time-based, never per
+    /// packet.
+    fn coefficient(frames: usize, tau_ms: f32) -> f32 {
+        let seconds = frames as f32 / TARGET_SAMPLE_RATE as f32;
+        1.0 - (-seconds / (tau_ms / 1_000.0)).exp()
+    }
+
+    /// Process one interleaved stereo block in place.
+    /// `user_gain` is the slider gain. Returns the AGC gain at
+    /// the end of the block. Non-finite samples become
+    /// silence before any level is measured.
     pub fn process(&mut self, samples: &mut [f32], user_gain: f32) -> f32 {
-        if samples.is_empty() || !user_gain.is_finite() || user_gain <= 0.0 {
-            return 1.0;
+        let frames = samples.len().div_ceil(2);
+        if frames == 0 {
+            return self.gain;
+        }
+        for sample in samples.iter_mut() {
+            if !sample.is_finite() {
+                *sample = 0.0;
+            }
+        }
+        if !user_gain.is_finite() || user_gain <= 0.0 {
+            // Muted or invalid slider: let the state decay by
+            // the block duration. Samples stay untouched apart
+            // from the non-finite cleanup above. The mixer
+            // applies the mute.
+            self.decay(frames);
+            return self.gain;
         }
         let peak = samples
             .iter()
             .fold(0.0f32, |acc, sample| acc.max(sample.abs()))
             .min(1.0);
-        // Envelope: attack seketika, release lambat per blok
-        // (~20 ms) agar jeda antar-kata tidak memompa gain.
-        self.envelope = peak.max(self.envelope * 0.985);
-        let max_agc = (Self::MAX_TOTAL_GAIN / user_gain).clamp(1.0, Self::MAX_TOTAL_GAIN);
-        let desired = if self.envelope < Self::NOISE_GATE {
-            1.0
+        let mean_square =
+            samples.iter().map(|sample| sample * sample).sum::<f32>() / samples.len() as f32;
+        let rms = mean_square.sqrt().min(1.0);
+        // The AGC gain may go below 1.0. That is the only way
+        // to hold the total limit when the slider alone passes
+        // it, and it also tames loud speech.
+        let max_agc = (Self::MAX_TOTAL_GAIN / user_gain).min(Self::MAX_TOTAL_GAIN);
+        let min_agc = Self::MIN_GAIN.min(max_agc);
+        // A sudden slider jump must not leave the ramp start
+        // above the total limit for one block.
+        self.gain = self.gain.clamp(min_agc, max_agc);
+        let speech = rms >= Self::NOISE_GATE
+            && peak >= Self::PEAK_GATE
+            && peak <= rms * Self::MAX_CREST_FACTOR;
+        let desired = if speech {
+            let tau_ms = if rms > self.envelope_rms { 30.0 } else { 300.0 };
+            let coeff = Self::coefficient(frames, tau_ms);
+            self.envelope_rms += (rms - self.envelope_rms) * coeff;
+            self.hangover_frames =
+                Self::HANGOVER_MS * TARGET_SAMPLE_RATE as u64 / 1_000;
+            self.held_desired =
+                (Self::TARGET_RMS / self.envelope_rms.max(f32::EPSILON)).clamp(min_agc, max_agc);
+            self.held_desired
+        } else if self.hangover_frames > 0 {
+            self.hangover_frames = self.hangover_frames.saturating_sub(frames as u64);
+            self.envelope_rms *= 1.0 - Self::coefficient(frames, 300.0);
+            self.held_desired.clamp(min_agc, max_agc)
         } else {
-            (Self::TARGET_PEAK / self.envelope).clamp(1.0, max_agc)
+            self.envelope_rms *= 1.0 - Self::coefficient(frames, 300.0);
+            // Gate closed: unity, or less when the slider alone
+            // passes the total limit.
+            1.0f32.min(max_agc)
         };
-        // Naik perlahan (anti-pumping), turun lebih cepat
-        // (anti-pecah saat suara tiba-tiba keras).
-        let rate = if desired > self.gain { 0.06 } else { 0.35 };
-        self.gain += (desired - self.gain) * rate;
-        self.gain = self.gain.clamp(1.0, max_agc);
-        if (self.gain - 1.0).abs() > f32::EPSILON {
-            for sample in samples.iter_mut() {
-                // RC10: soft limiter, bukan hard-clip.
-                *sample = soft_limit(*sample * self.gain);
-            }
+        // Rise slowly against pumping. Fall fast against a
+        // sudden loud sound. Release to unity after the gate
+        // closes at a medium rate, so the noise floor does
+        // not step down between sentences.
+        let tau_ms = if desired > self.gain {
+            350.0
+        } else if speech {
+            50.0
+        } else {
+            250.0
+        };
+        let start_gain = self.gain;
+        let coeff = Self::coefficient(frames, tau_ms);
+        self.gain += (desired - self.gain) * coeff;
+        self.gain = self.gain.clamp(min_agc, max_agc);
+        // Linear gain only, ramped per frame. The mixer owns
+        // the single soft limiter.
+        for (index, sample) in samples.iter_mut().enumerate() {
+            let frame = index / 2;
+            let step = (frame + 1) as f32 / frames as f32;
+            *sample *= start_gain + (self.gain - start_gain) * step;
         }
         self.gain
+    }
+
+    fn decay(&mut self, frames: usize) {
+        self.hangover_frames = self.hangover_frames.saturating_sub(frames as u64);
+        self.envelope_rms *= 1.0 - Self::coefficient(frames, 300.0);
+        let coeff = Self::coefficient(frames, 250.0);
+        self.gain += (1.0 - self.gain) * coeff;
+        self.held_desired = 1.0;
     }
 }
 
@@ -881,14 +1351,22 @@ pub struct StereoTimeStretch {
     /// W/2*(1-1/speed) frame dan sejumlah itu dibuang.
     pad_remaining: u64,
     skip_remaining: u64,
-    /// Kontinuasi alami segmen analisis terakhir (256 frame
-    /// stereo) sebagai target pencarian WSOLA berikutnya.
+    /// Natural continuation of the last analysis segment, the
+    /// target for the next WSOLA search. Length is
+    /// `COMPARE_FRAMES` stereo frames.
     wsola_target: Vec<f32>,
+    /// True after `finish`. Later input is ignored until
+    /// `reset`, so a new segment cannot corrupt alignment.
+    finished: bool,
 }
 
 impl StereoTimeStretch {
     pub const WINDOW: usize = 2048;
     pub const HOP: usize = 512;
+    /// WSOLA search range on each side of the nominal frame.
+    pub const SEARCH_FRAMES: i64 = 128;
+    /// Frames compared for each WSOLA candidate.
+    pub const COMPARE_FRAMES: usize = 512;
 
     pub fn new(speed: f64) -> Self {
         let speed = if speed.is_finite() && speed > 0.0 {
@@ -911,6 +1389,7 @@ impl StereoTimeStretch {
             pad_remaining: pad,
             skip_remaining: skip,
             wsola_target: Vec::new(),
+            finished: false,
         }
     }
 
@@ -944,13 +1423,24 @@ impl StereoTimeStretch {
         self.pad_remaining = shift.max(0) as u64;
         self.skip_remaining = (-shift).max(0) as u64;
         self.wsola_target.clear();
+        self.finished = false;
+    }
+
+    pub fn is_finished(&self) -> bool {
+        self.finished
     }
 
     pub fn speed(&self) -> f64 {
         self.speed
     }
 
+    /// Push input frames. Input after `finish` is ignored
+    /// until `reset`. Accepting it would mix two segments and
+    /// break the duration and alignment of both.
     pub fn push(&mut self, interleaved_stereo: &[f32]) {
+        if self.finished {
+            return;
+        }
         let frames = interleaved_stereo.len() / 2;
         if (self.speed - 1.0).abs() < f64::EPSILON {
             self.output
@@ -965,8 +1455,13 @@ impl StereoTimeStretch {
         self.render(false);
     }
 
-    /// Kuras semua sisa sesudah input terakhir.
+    /// Drain all remaining output. A second call does
+    /// nothing. Call `reset` before the next segment.
     pub fn finish(&mut self) {
+        if self.finished {
+            return;
+        }
+        self.finished = true;
         if (self.speed - 1.0).abs() >= f64::EPSILON {
             self.render(true);
             // Sisa overlap sesudah hop terakhir tetap bagian
@@ -1018,16 +1513,22 @@ impl StereoTimeStretch {
         out
     }
 
+    /// Frames `take_output` will return now: queued output,
+    /// plus the silence pad, minus frames still to skip for
+    /// alignment.
     pub fn queued_output_frames(&self) -> usize {
-        self.output.len() / 2
+        let deliverable = (self.output.len() / 2).saturating_sub(self.skip_remaining as usize);
+        deliverable + self.pad_remaining as usize
     }
 
     fn wsola_search(&self, nominal: i64, available_end: u64) -> u64 {
-        const SEARCH: i64 = 128;
-        const COMPARE: usize = 512;
-        let low = (nominal - SEARCH).max(self.input_start as i64);
-        let high =
-            (nominal + SEARCH).min((available_end as i64 - Self::WINDOW as i64).max(nominal));
+        // Candidates run from nominal - SEARCH_FRAMES to
+        // nominal + SEARCH_FRAMES. Pruning keeps the frames
+        // before the nominal position, so the negative half
+        // of the range really exists.
+        let low = (nominal - Self::SEARCH_FRAMES).max(self.input_start as i64).max(0);
+        let high = (nominal + Self::SEARCH_FRAMES)
+            .min((available_end as i64 - Self::WINDOW as i64).max(nominal));
         if high <= low {
             return nominal.max(0) as u64;
         }
@@ -1042,7 +1543,7 @@ impl StereoTimeStretch {
             let base = (candidate as u64 - self.input_start) as usize * 2;
             let mut score = 0.0f32;
             let mut energy = 0.0f32;
-            for frame in 0..COMPARE {
+            for frame in 0..Self::COMPARE_FRAMES {
                 let target_l = self.wsola_target.get(frame * 2).copied().unwrap_or(0.0);
                 let target_r = self.wsola_target.get(frame * 2 + 1).copied().unwrap_or(0.0);
                 let cand_l = self.input.get(base + frame * 2).copied().unwrap_or(0.0);
@@ -1064,18 +1565,23 @@ impl StereoTimeStretch {
         loop {
             let nominal = self.analysis_pos.floor() as i64;
             let available_end = self.input_start + (self.input.len() / 2) as u64;
-            if nominal < 0 || (nominal as u64 + Self::WINDOW as u64 > available_end && !flush) {
+            // Wait for the full search range plus one window,
+            // so candidates on both sides of nominal exist.
+            let needed_end = nominal.max(0) as u64
+                + Self::SEARCH_FRAMES as u64
+                + Self::WINDOW as u64;
+            if nominal < 0 || (needed_end > available_end && !flush) {
                 break;
             }
             if nominal as u64 >= self.received_frames {
                 break;
             }
-            // RC10 WSOLA sungguhan: cari offset analisis di
-            // sekitar nominal yang paling selaras fase dengan
-            // ekor overlap yang sudah tersintesis. OLA polos
-            // membatalkan fase (RMS sinus 440 Hz @0,5x jatuh ke
-            // 0,23x); pencarian korelasi silang ±384 frame
-            // dengan panjang banding 256 frame menjaga RMS ~1,0.
+            // WSOLA search: pick the analysis offset near the
+            // nominal frame that best matches the natural
+            // continuation of the last segment. Plain OLA
+            // cancels phase. The search covers plus and minus
+            // SEARCH_FRAMES (128) and compares COMPARE_FRAMES
+            // (512) frames per candidate.
             let start = if self.wsola_target.is_empty() || flush {
                 nominal as u64
             } else {
@@ -1102,7 +1608,7 @@ impl StereoTimeStretch {
             }
             // Simpan kontinuasi alami untuk pencarian berikutnya.
             self.wsola_target.clear();
-            for frame in 0..512usize {
+            for frame in 0..Self::COMPARE_FRAMES {
                 let source = start + Self::HOP as u64 + frame as u64;
                 let (left, right) = if source >= self.input_start && source < available_end {
                     let index = (source - self.input_start) as usize * 2;
@@ -1126,8 +1632,13 @@ impl StereoTimeStretch {
             // offset fase terpilih tidak boleh terakumulasi
             // menjadi drift sinkronisasi antar-segmen.
             self.analysis_pos = nominal as f64 + Self::HOP as f64 * self.speed;
-            // Buang input yang sudah dilewati posisi analisis.
-            let keep_from = (self.analysis_pos.floor() as u64).min(available_end);
+            // Drop input behind the analysis position, but
+            // keep SEARCH_FRAMES before it. Dropping up to the
+            // position made every negative WSOLA candidate
+            // impossible and halved the search range.
+            let keep_from = (self.analysis_pos.floor() as u64)
+                .saturating_sub(Self::SEARCH_FRAMES as u64)
+                .min(available_end);
             if keep_from > self.input_start {
                 let drop = ((keep_from - self.input_start) as usize * 2).min(self.input.len());
                 self.input.drain(..drop);
@@ -1601,8 +2112,10 @@ mod rc10_tests {
             // RMS bagian tengah (hindari ramp tepi jendela).
             let mid = &output[output.len() / 4..output.len() * 3 / 4];
             let ratio = rms(mid) / rms(&input);
+            // Tight bound, about plus or minus 0.2 dB. The old
+            // 0.85 to 1.15 bound let a 1 dB regression pass.
             assert!(
-                (0.85..=1.15).contains(&ratio),
+                (0.977..=1.023).contains(&ratio),
                 "speed {speed}: rasio RMS {ratio}, harus ~1,0 bukan 1,333"
             );
             assert!(output.iter().all(|s| s.abs() <= 1.0));
@@ -1763,5 +2276,442 @@ mod rc10_tests {
         assert_eq!(soft_limit(f32::INFINITY), 0.0);
         assert!(soft_limit(9.0) < 1.0 && soft_limit(9.0) > 0.99);
         assert!(soft_limit(-9.0) > -1.0);
+    }
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+
+    fn sine_stereo(frames: usize, rate: f32, freq: f32, amplitude: f32) -> Vec<f32> {
+        let mut out = Vec::with_capacity(frames * 2);
+        for frame in 0..frames {
+            let value = amplitude * (2.0 * std::f32::consts::PI * freq * frame as f32 / rate).sin();
+            out.push(value);
+            out.push(value);
+        }
+        out
+    }
+
+    fn rms(samples: &[f32]) -> f32 {
+        if samples.is_empty() {
+            return 0.0;
+        }
+        (samples.iter().map(|s| s * s).sum::<f32>() / samples.len() as f32).sqrt()
+    }
+
+    #[test]
+    fn agc_hiss_peak_above_old_gate_gets_no_boost() {
+        // Sine hiss, peak 0.012, RMS about 0.0085. The old
+        // peak-only gate boosted this by up to 3x.
+        let mut agc = MicAgc::new();
+        for _ in 0..200 {
+            let mut block = sine_stereo(480, 48_000.0, 1_000.0, 0.012);
+            agc.process(&mut block, 1.0);
+        }
+        assert_eq!(agc.current_gain(), 1.0);
+        // Steady hum at the same peak: RMS passes, peak fails.
+        let mut agc = MicAgc::new();
+        for _ in 0..200 {
+            let mut block = vec![0.012f32; 960];
+            agc.process(&mut block, 1.0);
+        }
+        assert_eq!(agc.current_gain(), 1.0);
+    }
+
+    #[test]
+    fn agc_click_does_not_open_or_hold_gate() {
+        let mut agc = MicAgc::new();
+        for _ in 0..100 {
+            let mut block = vec![0.0f32; 960];
+            block[0] = 1.0;
+            agc.process(&mut block, 1.0);
+        }
+        assert_eq!(agc.current_gain(), 1.0);
+    }
+
+    #[test]
+    fn agc_hangover_and_release_are_time_based() {
+        // One second of quiet speech, split three ways. The
+        // gain must land in the same place each time.
+        let run = |frames_per_block: usize, blocks: usize| {
+            let mut agc = MicAgc::new();
+            for _ in 0..blocks {
+                let mut block = vec![0.05f32; frames_per_block * 2];
+                agc.process(&mut block, 1.0);
+            }
+            agc.current_gain()
+        };
+        let small = run(48, 1_000);
+        let medium = run(480, 100);
+        let large = run(4_800, 10);
+        assert!(medium > 1.5, "gain {medium}");
+        assert!((small - medium).abs() < 0.1, "{small} vs {medium}");
+        assert!((large - medium).abs() < 0.1, "{large} vs {medium}");
+
+        // After speech stops, the hangover holds the gain for
+        // about 200 ms, then it releases toward unity.
+        let mut agc = MicAgc::new();
+        for _ in 0..200 {
+            let mut block = vec![0.05f32; 960];
+            agc.process(&mut block, 1.0);
+        }
+        let speech_gain = agc.current_gain();
+        for _ in 0..10 {
+            // 100 ms of silence, inside the hangover.
+            let mut block = vec![0.0f32; 960];
+            agc.process(&mut block, 1.0);
+        }
+        assert!(
+            agc.current_gain() > speech_gain - 0.05,
+            "hangover gain {} vs speech {speech_gain}",
+            agc.current_gain()
+        );
+        for _ in 0..300 {
+            let mut block = vec![0.0f32; 960];
+            agc.process(&mut block, 1.0);
+        }
+        assert!(agc.current_gain() < 1.1, "gain {}", agc.current_gain());
+    }
+
+    #[test]
+    fn agc_total_gain_never_passes_three() {
+        assert_eq!(sanitize_gain(4.0), 3.0);
+        assert_eq!(SourceSettings::new(4.0, false).effective_gain(), 3.0);
+        // Raw slider gain above the limit: AGC drops below 1.
+        let mut agc = MicAgc::new();
+        for _ in 0..200 {
+            let mut block = vec![0.05f32; 960];
+            agc.process(&mut block, 4.0);
+        }
+        assert!(agc.current_gain() <= 0.75 + f32::EPSILON, "gain {}", agc.current_gain());
+        assert!(agc.current_gain() * 4.0 <= 3.0 + 0.001);
+    }
+
+    #[test]
+    fn agc_is_linear_so_limiter_runs_once() {
+        let mut agc = MicAgc::new();
+        for _ in 0..200 {
+            let mut block = vec![0.05f32; 960];
+            agc.process(&mut block, 1.0);
+        }
+        let mut block = vec![0.5f32; 960];
+        let gain = agc.process(&mut block, 1.0);
+        assert!(gain > 1.5, "gain {gain}");
+        // AGC at slider 1x must match raw audio at slider
+        // gain x AGC gain, through the one mixer limiter.
+        let via_agc = mix_system_and_microphone(
+            None,
+            Some(&[block[958], block[959]]),
+            SourceSettings::UNITY,
+            SourceSettings::UNITY,
+        );
+        let via_slider = mix_system_and_microphone(
+            None,
+            Some(&[0.5, 0.5]),
+            SourceSettings::UNITY,
+            SourceSettings::new(gain, false),
+        );
+        assert!((via_agc[0] - via_slider[0]).abs() < 0.001, "{via_agc:?} {via_slider:?}");
+    }
+
+    #[test]
+    fn agc_nan_cleaned_ramp_and_loud_attenuation() {
+        let mut agc = MicAgc::new();
+        let mut block = vec![0.05f32; 960];
+        block[0] = f32::NAN;
+        block[1] = f32::INFINITY;
+        agc.process(&mut block, 1.0);
+        assert!(block.iter().all(|sample| sample.is_finite()));
+        assert_eq!(block[0], 0.0);
+        assert_eq!(block[1], 0.0);
+
+        // Gain ramps across the block: constant input comes
+        // out rising while the gain rises, with no step.
+        let mut agc = MicAgc::new();
+        let mut block = vec![0.05f32; 960];
+        agc.process(&mut block, 1.0);
+        assert!(block[958] > block[0], "{} vs {}", block[958], block[0]);
+        assert!(block.windows(2).all(|pair| pair[1] >= pair[0]));
+
+        // Loud speech attenuates instead of staying at unity.
+        let mut agc = MicAgc::new();
+        for _ in 0..200 {
+            let mut block = sine_stereo(480, 48_000.0, 440.0, 0.95);
+            agc.process(&mut block, 1.0);
+        }
+        assert!(agc.current_gain() < 0.5, "gain {}", agc.current_gain());
+
+        // Empty block keeps state. Muted blocks decay it.
+        let gain = agc.current_gain();
+        assert_eq!(agc.process(&mut [], 1.0), gain);
+        for _ in 0..200 {
+            let mut block = vec![0.0f32; 960];
+            agc.process(&mut block, 0.0);
+        }
+        assert!(agc.current_gain() > 0.9, "gain {}", agc.current_gain());
+    }
+
+    #[test]
+    fn encoder_peak_matches_mixer_limiter() {
+        assert_eq!(encoder_peak(&[0.5, -0.25], 1.0), 0.5);
+        assert!((encoder_peak(&[0.5], 3.0) - soft_limit(1.5)).abs() < f32::EPSILON);
+        assert_eq!(encoder_peak(&[f32::NAN, 0.25], 1.0), 0.25);
+        assert_eq!(encoder_peak(&[], 1.0), 0.0);
+    }
+
+    #[test]
+    fn queue_cap_drops_oldest_and_counts() {
+        let mut queue = StereoSampleQueue::with_max_frames(4);
+        let mut input = Vec::new();
+        for frame in 0..6 {
+            input.push(frame as f32);
+            input.push(frame as f32);
+        }
+        assert_eq!(queue.push(&input), 2);
+        assert_eq!(queue.queued_frames(), 4);
+        assert_eq!(queue.dropped_frames(), 2);
+        assert_eq!(queue.high_water_frames(), 6);
+        assert_eq!(queue.take_frames(1), vec![2.0, 2.0]);
+
+        // Returned frames are the oldest audio. Overflow on
+        // push_front drops the newest frames at the back.
+        assert_eq!(queue.push_front(&[99.0, 99.0, 98.0, 98.0]), 1);
+        assert_eq!(queue.queued_frames(), 4);
+        assert_eq!(
+            queue.take_frames(4),
+            vec![99.0, 99.0, 98.0, 98.0, 3.0, 3.0, 4.0, 4.0]
+        );
+        assert_eq!(queue.dropped_frames(), 3);
+
+        // An odd tail sample is not a frame.
+        let mut queue = StereoSampleQueue::new();
+        queue.push(&[0.1, 0.2, 0.3]);
+        assert_eq!(queue.queued_frames(), 1);
+        assert_eq!(queue.take_frames(1), vec![0.1, 0.2]);
+        assert_eq!(StereoSampleQueue::MAX_QUEUED_FRAMES, 96_000);
+    }
+
+    #[test]
+    fn wsola_search_can_pick_negative_offset() {
+        let mut stretch = StereoTimeStretch::new(2.0);
+        // Deterministic pseudo-random input, so only the true
+        // match scores high.
+        let mut state = 0x1234_5678u32;
+        let mut next = move || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 9) as f32 / 8_388_608.0 - 1.0
+        };
+        let frames = 8_192usize;
+        let mut input = Vec::with_capacity(frames * 2);
+        for _ in 0..frames * 2 {
+            input.push(next());
+        }
+        let nominal = 4_096i64;
+        let wanted = nominal - 100;
+        stretch.input_start = (nominal - StereoTimeStretch::SEARCH_FRAMES) as u64;
+        stretch.input = input
+            .iter()
+            .skip(stretch.input_start as usize * 2)
+            .copied()
+            .collect();
+        // Target equals the input at the wanted candidate.
+        stretch.wsola_target = input[wanted as usize * 2..(wanted as usize + 512) * 2].to_vec();
+        let available_end = frames as u64;
+        assert_eq!(stretch.wsola_search(nominal, available_end), wanted as u64);
+    }
+
+    #[test]
+    fn wsola_prune_keeps_search_frames_before_nominal() {
+        let mut stretch = StereoTimeStretch::new(2.0);
+        stretch.push(&sine_stereo(48_000, 48_000.0, 440.0, 0.5));
+        let nominal = stretch.analysis_pos.floor() as u64;
+        assert!(
+            nominal - stretch.input_start >= StereoTimeStretch::SEARCH_FRAMES as u64,
+            "nominal {nominal}, input_start {}",
+            stretch.input_start
+        );
+    }
+
+    #[test]
+    fn wsola_finish_guard_and_queued_frames() {
+        // Pad counts as queued output at slow speed.
+        assert_eq!(StereoTimeStretch::new(0.5).queued_output_frames(), 1_024);
+
+        let mut stretch = StereoTimeStretch::new(2.0);
+        stretch.push(&sine_stereo(48_000, 48_000.0, 440.0, 0.5));
+        stretch.finish();
+        assert!(stretch.is_finished());
+        let queued = stretch.queued_output_frames();
+        let output = stretch.take_output();
+        assert_eq!(output.len() / 2, queued);
+        assert_eq!(queued, 24_000);
+        // Input after finish is ignored, finish is idempotent.
+        stretch.push(&sine_stereo(48_000, 48_000.0, 440.0, 0.5));
+        stretch.finish();
+        assert!(stretch.take_output().is_empty());
+        // Reset makes the instance usable again.
+        stretch.reset();
+        assert!(!stretch.is_finished());
+        stretch.push(&vec![0.0f32; 96_000]);
+        stretch.finish();
+        assert_eq!(stretch.take_output().len() / 2, 24_000);
+    }
+
+    #[test]
+    fn wsola_extreme_speeds_duration_and_rms() {
+        for (speed, expected) in [(0.25, 192_000usize), (4.0, 12_000)] {
+            let input = sine_stereo(48_000, 48_000.0, 440.0, 0.5);
+            let mut stretch = StereoTimeStretch::new(speed);
+            for chunk in input.chunks(4_800) {
+                stretch.push(chunk);
+            }
+            stretch.finish();
+            let output = stretch.take_output();
+            assert!(
+                (output.len() / 2).abs_diff(expected) < 2_048,
+                "speed {speed}: {} frames, want about {expected}",
+                output.len() / 2
+            );
+            let mid = &output[output.len() / 4..output.len() * 3 / 4];
+            let ratio = rms(mid) / rms(&input);
+            assert!((0.8..=1.2).contains(&ratio), "speed {speed} RMS ratio {ratio}");
+        }
+    }
+
+    #[test]
+    fn resampler_upsamples_8k_to_48k() {
+        let mut resampler = StatefulResampler::new(AudioFormat::new(8_000, 1));
+        let mut total = resampler.process(&vec![0.25f32; 800]);
+        total.extend(resampler.flush());
+        assert_eq!(total.len() / 2, 4_800);
+        assert!(total.iter().all(|sample| (sample - 0.25).abs() < 0.001));
+
+        let input: Vec<f32> = (0..8_000)
+            .map(|frame| {
+                0.5 * (2.0 * std::f32::consts::PI * 440.0 * frame as f32 / 8_000.0).sin()
+            })
+            .collect();
+        let output = resample_linear_to_target(&input, AudioFormat::new(8_000, 1));
+        assert_eq!(output.len() / 2, 48_000);
+        let ratio = rms(&output) / rms(&input);
+        assert!((0.95..=1.05).contains(&ratio), "RMS ratio {ratio}");
+    }
+
+    #[test]
+    fn resampler_downsample_anti_alias() {
+        // A 48 kHz tone at a 96 kHz or 192 kHz source rate is
+        // above the 24 kHz target limit. Linear interpolation
+        // folds it back at full level. The box average has a
+        // null at 48 kHz and removes it.
+        for rate in [96_000u32, 192_000] {
+            let frames = rate as usize / 10;
+            let mut input = Vec::with_capacity(frames * 2);
+            for frame in 0..frames {
+                let value =
+                    (2.0 * std::f32::consts::PI * 48_000.0 * frame as f32 / rate as f32).cos();
+                input.push(value);
+                input.push(value);
+            }
+            let output = resample_linear_to_target(&input, AudioFormat::new(rate, 2));
+            assert_eq!(output.len() / 2, 4_800);
+            assert!(rms(&output) < 0.05, "rate {rate} alias RMS {}", rms(&output));
+        }
+        // Passband level survives the average.
+        let input = sine_stereo(9_600, 96_000.0, 1_000.0, 0.5);
+        let output = resample_linear_to_target(&input, AudioFormat::new(96_000, 2));
+        let ratio = rms(&output) / rms(&input);
+        assert!((0.95..=1.05).contains(&ratio), "passband RMS ratio {ratio}");
+    }
+
+    #[test]
+    fn resampler_downsample_stateful_exact_total_and_nan() {
+        let mut resampler = StatefulResampler::new(AudioFormat::new(96_000, 2));
+        let input = sine_stereo(96_000, 96_000.0, 440.0, 0.5);
+        let mut total = 0usize;
+        for chunk in input.chunks(2_000) {
+            total += resampler.process(chunk).len() / 2;
+        }
+        total += resampler.flush().len() / 2;
+        assert_eq!(total, 48_000);
+
+        // One NaN frame must not poison the whole output.
+        let mut input = vec![0.5f32; 9_600 * 2];
+        input[100] = f32::NAN;
+        let output = resample_linear_to_target(&input, AudioFormat::new(96_000, 2));
+        assert!(output.iter().all(|sample| sample.is_finite()));
+        assert!(rms(&output) > 0.4, "RMS {}", rms(&output));
+    }
+
+    #[test]
+    fn downmix_coefficients_per_layout() {
+        // 5.0 and 5.1 fold the same channels per ear, so the
+        // center coefficient must match: about 0.41 per ear.
+        let center_50 = downmix_frame_to_stereo(&[0.0, 0.0, 1.0, 0.0, 0.0]);
+        let center_51 = downmix_frame_to_stereo(&[0.0, 0.0, 1.0, 0.0, 0.0, 0.0]);
+        assert!((center_50.0 - center_51.0).abs() < 0.001, "{center_50:?} {center_51:?}");
+        assert!((center_51.0 - 0.414).abs() < 0.01, "{center_51:?}");
+        // Quad back channel: 0.707 / 1.354, about 0.52.
+        let quad = downmix_frame_to_stereo(&[0.0, 0.0, 1.0, 0.0]);
+        assert!((quad.0 - 0.522).abs() < 0.01, "{quad:?}");
+        // 6.1 back center reaches both ears.
+        let back_center = downmix_frame_to_stereo(&[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]);
+        assert!(back_center.0 > 0.2 && (back_center.0 - back_center.1).abs() < 0.001);
+        // Full 7.1 stays under full scale.
+        let full = downmix_frame_to_stereo(&[1.0; 8]);
+        assert!(full.0 < 1.0 && full.0 > 0.9, "{full:?}");
+        // NaN center does not kill the front channels.
+        let nan_center = downmix_frame_to_stereo(&[0.5, 0.5, f32::NAN, 0.0, 0.0, 0.0]);
+        assert!(nan_center.0 > 0.2 && nan_center.0.is_finite(), "{nan_center:?}");
+    }
+
+    #[test]
+    fn downmix_channel_mask_positions() {
+        use speaker::*;
+        // 5.1 surround mask: side channels, not back channels.
+        let mask = FRONT_LEFT
+            | FRONT_RIGHT
+            | FRONT_CENTER
+            | LOW_FREQUENCY
+            | SIDE_LEFT
+            | SIDE_RIGHT;
+        let side = downmix_frame_masked(&[0.0, 0.0, 0.0, 0.0, 1.0, 0.0], Some(mask), 6);
+        assert!(side.0 > side.1 + 0.1, "{side:?}");
+        // A mask that does not match the channel count falls
+        // back to the standard order instead of shifting.
+        let fallback = downmix_frame_masked(
+            &[0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
+            Some(FRONT_LEFT | FRONT_RIGHT),
+            6,
+        );
+        assert!(fallback.0 > 0.3 && fallback.1 > 0.3, "{fallback:?}");
+        // Ten channels with a mask: height channels fold in,
+        // the frame stride stays correct in the resampler.
+        let mask10 = FRONT_LEFT
+            | FRONT_RIGHT
+            | FRONT_CENTER
+            | LOW_FREQUENCY
+            | BACK_LEFT
+            | BACK_RIGHT
+            | SIDE_LEFT
+            | SIDE_RIGHT
+            | TOP_CENTER
+            | TOP_FRONT_LEFT;
+        let mut frame = [0.0f32; 10];
+        frame[8] = 1.0;
+        let top = downmix_frame_masked(&frame, Some(mask10), 10);
+        assert!(top.0 > 0.05 && top.1 > 0.05, "{top:?}");
+        // More than eight channels without a mask: extra
+        // channels are ignored, front channels stay exact in
+        // position.
+        let mut input = vec![0.0f32; 10 * 480];
+        for frame in 0..480 {
+            input[frame * 10] = 0.25;
+            input[frame * 10 + 1] = -0.25;
+            input[frame * 10 + 9] = 1.0;
+        }
+        let output = resample_linear_to_target(&input, AudioFormat::new(48_000, 10));
+        assert_eq!(output.len(), 960);
+        assert!(output.iter().step_by(2).all(|sample| *sample > 0.0));
     }
 }

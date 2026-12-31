@@ -19,6 +19,9 @@ if ($ExpectedExeSha256 -and $ExeHash -ne $ExpectedExeSha256.ToLowerInvariant()) 
   throw "LukeCapture.exe hash mismatch: $ExeHash"
 }
 Write-Host "Verified LukeCapture.exe SHA-256: $ExeHash"
+# The dist SHA256SUMS.txt must agree with the exe being packaged.
+$sumsLine = Get-Content (Join-Path $Dist 'SHA256SUMS.txt') -Raw
+if ($sumsLine -notmatch [regex]::Escape($ExeHash)) { throw 'dist SHA256SUMS.txt does not match LukeCapture.exe hash' }
 $VersionNumericEarly = if ($Version -match '^(\d+\.\d+\.\d+)(?:-rc\.?(\d+))?$') {
   if ($Matches[2]) { "$($Matches[1]).$($Matches[2])" } else { "$($Matches[1]).0" }
 } else { throw "Versi tidak dikenali: $Version" }
@@ -180,9 +183,11 @@ try {
   Assert-NoBackgroundPersistence 'Setelah uninstall MSI'
   Write-Host 'MSI silent install -> version/self-check -> silent uninstall verified'
 } catch {
-  Write-Warning "MSI skipped: $($_.Exception.Message)"
+  # A release without its MSI is incomplete: fail the build instead
+  # of publishing a partial asset set.
   $badMsi = Join-Path $Out "$Base.msi"
   if (Test-Path $badMsi) { Remove-Item $badMsi }
+  throw "MSI build/install verification failed: $($_.Exception.Message)"
 }
 "MSI_STATUS=$msiStatus" | Out-File -Encoding ascii (Join-Path $Root 'msi-status.txt')
 

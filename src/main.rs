@@ -4,14 +4,27 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    // args_os, never env::args: a non-Unicode argument (a path with
+    // unpaired surrogates) must not panic the process. Path-taking
+    // helper modes read the raw OsString; other modes get a lossy
+    // copy for validation and are rejected below if lossy changed
+    // anything, instead of silently mangling a path.
+    let raw_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    let args: Vec<String> = raw_args
+        .iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
     // RC10/B18-N6: panic hook mencatat ke log beserta mode
-    // start proses ini (tanpa dialog menggantung).
-    let panic_mode = args.first().cloned();
+    // start proses ini (tanpa dialog menggantung). An unknown first
+    // argument may be a private path, so only known modes are logged.
+    let panic_mode = args
+        .first()
+        .filter(|mode| KNOWN_MODES.contains(&mode.as_str()))
+        .cloned();
     std::panic::set_hook(Box::new(move |info| {
         luke_capture::logging::log(&format!("PANIC mode={panic_mode:?}: {info}"));
     }));
-    match run(&args) {
+    match run(&args, &raw_args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
             eprintln!("Luke Capture: {message}");
@@ -59,6 +72,7 @@ const KNOWN_MODES: &[&str] = &[
     "--export-test",
     "--export-test-1366",
     "--export-test-speed",
+    "--remove-owned-run-value",
 ];
 
 /// `B12-N2`: teks `--help` dibangkitkan dari satu tabel, bukan string
@@ -66,6 +80,7 @@ const KNOWN_MODES: &[&str] = &[
 struct ModeHelp {
     mode: &'static str,
     argument: Option<&'static str>,
+    description_id: &'static str,
     description: &'static str,
     /// Mode uji/CI: tetap dicantumkan, ditandai `[internal]`.
     internal: bool,
@@ -75,193 +90,232 @@ const MODE_HELP: &[ModeHelp] = &[
     ModeHelp {
         mode: "--help",
         argument: Some("-h"),
+        description_id: "Tampilkan bantuan ini",
         description: "Show this help",
         internal: false,
     },
     ModeHelp {
         mode: "--hub",
-        argument: None,
+        argument: Some("[--settings|--record]"),
+        description_id: "Control Hub (default tanpa argumen)",
         description: "Control Hub (default with no arguments)",
         internal: false,
     },
     ModeHelp {
         mode: "--settings",
         argument: None,
+        description_id: "Buka Pengaturan",
         description: "Open Settings",
         internal: false,
     },
     ModeHelp {
         mode: "--tray",
         argument: None,
+        description_id: "Mulai langsung di tray",
         description: "Start directly in the tray",
         internal: false,
     },
     ModeHelp {
         mode: "--toast",
-        argument: None,
+        argument: Some("<title> <message>"),
+        description_id: "Tampilkan toast singkat",
         description: "Show a short toast",
         internal: false,
     },
     ModeHelp {
         mode: "--overlay",
         argument: None,
+        description_id: "Pilih area di layar",
         description: "Select an area on screen",
         internal: false,
     },
     ModeHelp {
         mode: "--delay",
-        argument: Some("<seconds>"),
+        argument: Some("<seconds> <capture-mode>"),
+        description_id: "Tunggu N detik sebelum mode tangkap (awalan mode tangkap)",
         description: "Wait N seconds before capture (prefix for a capture mode)",
         internal: false,
     },
     ModeHelp {
         mode: "--fullscreen",
         argument: None,
+        description_id: "Tangkap layar penuh",
         description: "Capture the full screen",
         internal: false,
     },
     ModeHelp {
         mode: "--monitor",
         argument: Some("<n>"),
+        description_id: "Tangkap monitor n",
         description: "Capture monitor n",
         internal: false,
     },
     ModeHelp {
         mode: "--window",
         argument: Some("<n>"),
+        description_id: "Tangkap jendela n",
         description: "Capture window n",
         internal: false,
     },
     ModeHelp {
         mode: "--editor",
         argument: Some("[file]"),
+        description_id: "Editor gambar",
         description: "Image editor",
         internal: false,
     },
     ModeHelp {
         mode: "--pin",
         argument: Some("<file>"),
+        description_id: "Sematkan gambar di layar",
         description: "Pin an image on screen",
         internal: false,
     },
     ModeHelp {
         mode: "--record",
-        argument: None,
+        argument: Some("[x y width height] [--ask-save]"),
+        description_id: "Rekam layar penuh",
         description: "Record the full screen",
         internal: false,
     },
     ModeHelp {
         mode: "--record-area",
-        argument: None,
+        argument: Some("[--ask-save]"),
+        description_id: "Rekam area terpilih",
         description: "Record a selected area",
         internal: false,
     },
     ModeHelp {
         mode: "--video-editor",
-        argument: Some("[file]"),
+        argument: Some("[file] [--from-review] [--saved]"),
+        description_id: "Editor video",
         description: "Video editor",
         internal: false,
     },
     ModeHelp {
         mode: "--review",
-        argument: Some("<file.mp4>"),
+        argument: Some("<file.mp4> [--saved]"),
+        description_id: "Tinjau rekaman",
         description: "Review a recording",
         internal: false,
     },
     ModeHelp {
         mode: "--list-monitors",
         argument: None,
+        description_id: "Cetak daftar monitor",
         description: "Print the monitor list",
         internal: false,
     },
     ModeHelp {
         mode: "--list-windows",
         argument: None,
+        description_id: "Cetak daftar jendela",
         description: "Print the window list",
         internal: false,
     },
     ModeHelp {
         mode: "--version",
         argument: None,
+        description_id: "Cetak versi",
         description: "Print the version",
         internal: false,
     },
     ModeHelp {
         mode: "--self-check",
         argument: None,
+        description_id: "Periksa lingkungan lokal",
         description: "Check the local environment",
         internal: false,
     },
     ModeHelp {
         mode: "--check-update",
-        argument: None,
+        argument: Some("[stable|pre-release]"),
+        description_id: "Periksa pembaruan",
         description: "Check for updates",
         internal: false,
     },
     ModeHelp {
         mode: "--update-helper",
         argument: Some("<setup> <app> <sha256>"),
+        description_id: "Helper pembaruan",
         description: "Update helper",
         internal: true,
     },
     ModeHelp {
         mode: "--portable-swap",
-        argument: None,
+        argument: Some("<staged> <app> <sha256>"),
+        description_id: "Tukar biner portable",
         description: "Swap the portable binary",
         internal: true,
     },
     ModeHelp {
         mode: "--encode-test",
-        argument: None,
+        argument: Some("<out.mp4>"),
+        description_id: "Uji encoder video dan audio",
         description: "Test the video and audio encoder",
         internal: true,
     },
     ModeHelp {
         mode: "--encode-test-video-only",
-        argument: None,
+        argument: Some("<out.mp4>"),
+        description_id: "Uji encoder video saja",
         description: "Test the video-only encoder",
         internal: true,
     },
     ModeHelp {
         mode: "--encode-test-video-audio",
-        argument: None,
+        argument: Some("<out.mp4>"),
+        description_id: "Uji encoder video dan audio",
         description: "Test the video and audio encoder",
         internal: true,
     },
     ModeHelp {
         mode: "--encode-test-1366",
-        argument: None,
+        argument: Some("<out.mp4>"),
+        description_id: "Uji encoder 1366x768",
         description: "Test the encoder at 1366x768",
         internal: true,
     },
     ModeHelp {
         mode: "--thumbnail-test",
-        argument: None,
+        argument: Some("<file.mp4> <out.png>"),
+        description_id: "Uji pembuatan thumbnail",
         description: "Test thumbnail creation",
         internal: true,
     },
     ModeHelp {
         mode: "--trim-test",
-        argument: None,
+        argument: Some("<file.mp4>"),
+        description_id: "Uji pemotongan klip",
         description: "Test clip trimming",
         internal: true,
     },
     ModeHelp {
         mode: "--export-test",
-        argument: None,
+        argument: Some("<out.mp4>"),
+        description_id: "Uji ekspor video",
         description: "Test video export",
         internal: true,
     },
     ModeHelp {
         mode: "--export-test-1366",
-        argument: None,
+        argument: Some("<out.mp4>"),
+        description_id: "Uji ekspor 1366x768",
         description: "Test export at 1366x768",
         internal: true,
     },
     ModeHelp {
         mode: "--export-test-speed",
-        argument: None,
+        argument: Some("<0.5|1.5|2.0> <out.mp4>"),
+        description_id: "Uji ekspor dengan perubahan kecepatan",
         description: "Test export with a speed change",
+        internal: true,
+    },
+    ModeHelp {
+        mode: "--remove-owned-run-value",
+        argument: Some("<app-exe>"),
+        description_id: "Hapus nilai Run milik aplikasi ini (uninstall MSI)",
+        description: "Remove this app's Run value (MSI uninstall)",
         internal: true,
     },
 ];
@@ -269,16 +323,33 @@ const MODE_HELP: &[ModeHelp] = &[
 /// Teks bantuan. Setiap mode di `KNOWN_MODES` wajib muncul di sini;
 /// tes `help_menyebut_semua_mode` menjaga hal itu.
 pub fn help_text(version: &str) -> String {
-    let mut text = format!("Luke Capture {version}\n\nUsage: LukeCapture.exe [mode]\n\nMode:");
+    help_text_in(version, luke_capture::config::process_language())
+}
+
+pub fn help_text_in(version: &str, language: luke_capture::config::Language) -> String {
+    let indonesian = language == luke_capture::config::Language::Id;
+    let mut text = format!(
+        "Luke Capture {version}\n\n{}: LukeCapture.exe [mode]\n\nMode:",
+        if indonesian { "Penggunaan" } else { "Usage" }
+    );
     for entry in MODE_HELP {
         let argument = entry.argument.map(|a| format!(" {a}")).unwrap_or_default();
         let tag = if entry.internal { " [internal]" } else { "" };
+        let description = if indonesian {
+            entry.description_id
+        } else {
+            entry.description
+        };
         text.push_str(&format!(
             "\n  {}{}{}\n      {}",
-            entry.mode, argument, tag, entry.description
+            entry.mode, argument, tag, description
         ));
     }
-    text.push_str("\n\nWith no arguments: Control Hub.");
+    text.push_str(if indonesian {
+        "\n\nTanpa argumen: Control Hub."
+    } else {
+        "\n\nWith no arguments: Control Hub."
+    });
     text
 }
 
@@ -308,7 +379,25 @@ pub fn validate_cli(args: &[String]) -> Result<(), String> {
                 &[value.unwrap_or("")],
             ));
         }
-        // Validate the capture mode that follows the delay.
+        // The delay is a capture prefix only. --delay 3 --help and
+        // friends are rejected, not silently slept through.
+        if !matches!(
+            args.get(2).map(String::as_str),
+            Some(
+                "--overlay"
+                    | "--fullscreen"
+                    | "--monitor"
+                    | "--window"
+                    | "--record"
+                    | "--record-area"
+            )
+        ) {
+            return Err(luke_capture::config::tr_format(
+                "--delay harus diikuti mode tangkap (--overlay, --fullscreen, --monitor, --window, --record, --record-area), diterima: {}",
+                "--delay must be followed by a capture mode (--overlay, --fullscreen, --monitor, --window, --record, --record-area), got: {}",
+                &[args.get(2).map(String::as_str).unwrap_or("")],
+            ));
+        }
         return validate_cli(&args[2..]);
     }
     // --monitor/--window membutuhkan indeks numerik >= 0 yang valid;
@@ -394,44 +483,167 @@ pub fn validate_cli(args: &[String]) -> Result<(), String> {
             &[extra],
         ));
     }
-    // RC10: aritas semua mode divalidasi.
-    let required: usize = match mode {
-        "--toast"
-        | "--thumbnail-test"
-        | "--update-helper"
-        | "--portable-swap"
-        | "--export-test-speed" => 2,
+    // Exact arity for every mode: extra arguments are rejected, not
+    // ignored. Modes with optional/flag arguments are handled first.
+    let extra = |mode: &str| -> String {
+        luke_capture::config::tr_format(
+            "argumen berlebih untuk {}: {}",
+            "unexpected extra argument for {}: {}",
+            &[mode, args.get(1).map(String::as_str).unwrap_or("")],
+        )
+    };
+    match mode {
+        "--record" => {
+            // --record [x y width height] [--ask-save]
+            let rest = &args[1..];
+            let (coords, ask_save) = match rest.last().map(String::as_str) {
+                Some("--ask-save") => (&rest[..rest.len() - 1], true),
+                _ => (rest, false),
+            };
+            let _ = ask_save;
+            let valid = coords.is_empty()
+                || (coords.len() == 4
+                    && coords.iter().all(|value| value.parse::<i32>().is_ok())
+                    && coords[2].parse::<i32>().is_ok_and(|width| width >= 2)
+                    && coords[3].parse::<i32>().is_ok_and(|height| height >= 2));
+            if !valid {
+                return Err(luke_capture::config::tr(
+                    "--record membutuhkan [x y lebar tinggi] [--ask-save]",
+                    "--record requires [x y width height] [--ask-save]",
+                )
+                .to_string());
+            }
+            return Ok(());
+        }
+        "--record-area" => {
+            if args.len() > 2 || (args.len() == 2 && args[1] != "--ask-save") {
+                return Err(extra(mode));
+            }
+            return Ok(());
+        }
+        "--video-editor" => {
+            // [file] [--from-review] [--saved], each flag at most once,
+            // at most one file argument.
+            let mut files = 0;
+            let mut seen: Vec<&str> = Vec::new();
+            for arg in &args[1..] {
+                if matches!(arg.as_str(), "--from-review" | "--saved") {
+                    if seen.contains(&arg.as_str()) {
+                        return Err(extra(mode));
+                    }
+                    seen.push(arg.as_str());
+                } else if arg.starts_with("--") {
+                    return Err(extra(mode));
+                } else {
+                    files += 1;
+                }
+            }
+            if files > 1 {
+                return Err(extra(mode));
+            }
+            return Ok(());
+        }
+        "--review" => {
+            if args.len() > 3 || (args.len() == 3 && args[2] != "--saved") {
+                return Err(extra(mode));
+            }
+            return Ok(());
+        }
+        "--check-update" => {
+            if args.len() > 2 {
+                return Err(extra(mode));
+            }
+            if let Some(channel) = args.get(1)
+                && luke_capture::config::UpdateChannel::parse(channel).is_none()
+            {
+                return Err(luke_capture::config::tr_format(
+                    "kanal tidak dikenal: {} (stable|pre-release)",
+                    "unknown channel: {} (stable|pre-release)",
+                    &[channel],
+                ));
+            }
+            return Ok(());
+        }
+        "--update-helper" | "--portable-swap" => {
+            if args.len() != 4 {
+                return Err(luke_capture::config::tr_format(
+                    "{} membutuhkan 3 argumen, diterima {}",
+                    "{} requires 3 arguments, got {}",
+                    &[mode, &(args.len() - 1).to_string()],
+                ));
+            }
+            if !luke_capture::updater::is_sha256_hex(&args[3]) {
+                return Err(luke_capture::config::tr_format(
+                    "{} membutuhkan hash SHA-256 yang valid sebagai argumen ketiga",
+                    "{} requires a valid SHA-256 as its third argument",
+                    &[mode],
+                ));
+            }
+            return Ok(());
+        }
+        _ => {}
+    }
+    let (minimum, maximum): (usize, usize) = match mode {
+        "--toast" | "--thumbnail-test" | "--export-test-speed" => (2, 2),
         "--monitor"
         | "--window"
-        | "--review"
+        | "--pin"
         | "--trim-test"
         | "--export-test"
         | "--export-test-1366"
         | "--encode-test"
         | "--encode-test-video-only"
         | "--encode-test-video-audio"
-        | "--encode-test-1366" => 1,
-        _ => 0,
+        | "--encode-test-1366"
+        | "--remove-owned-run-value" => (1, 1),
+        "--editor" | "--hub" => (0, 1),
+        _ => (0, 0),
     };
-    if args.len() - 1 < required {
+    let given = args.len() - 1;
+    if given < minimum {
         return Err(luke_capture::config::tr_format(
             "{} membutuhkan {} argumen, diterima {}",
             "{} requires {} arguments, got {}",
-            &[mode, &required.to_string(), &(args.len() - 1).to_string()],
+            &[mode, &minimum.to_string(), &given.to_string()],
+        ));
+    }
+    if given > maximum {
+        return Err(luke_capture::config::tr_format(
+            "argumen berlebih untuk {}: {}",
+            "unexpected extra argument for {}: {}",
+            &[mode, &args[maximum + 1]],
         ));
     }
     Ok(())
 }
 
-fn run(args: &[String]) -> Result<(), String> {
+fn run(args: &[String], raw_args: &[std::ffi::OsString]) -> Result<(), String> {
     // B18-N6: mode start dicatat untuk SEMUA mode (termasuk
     // --editor/--hub dan mode tidak dikenal) sebelum validasi,
     // agar log membuktikan proses mana yang benar-benar jalan.
-    luke_capture::logging::log(&format!(
-        "start mode={:?}",
-        args.first().map(String::as_str)
-    ));
+    // Only a known mode name is logged. An unknown first argument
+    // may be a private file path and stays out of the log.
+    let logged_mode = match args.first().map(String::as_str) {
+        Some(mode) if KNOWN_MODES.contains(&mode) => mode,
+        Some(_) => "<unknown>",
+        None => "<none>",
+    };
+    luke_capture::logging::log(&format!("start mode={logged_mode}"));
     validate_cli(args)?;
+    // Non-Unicode arguments are preserved only for the helper modes
+    // that take raw paths. Everywhere else they are rejected rather
+    // than lossy-mangled into a different path.
+    if !matches!(
+        args.first().map(String::as_str),
+        Some("--update-helper" | "--portable-swap")
+    ) && raw_args.iter().any(|arg| arg.to_str().is_none())
+    {
+        return Err(luke_capture::config::tr(
+            "argumen bukan Unicode yang valid",
+            "argument is not valid Unicode",
+        )
+        .to_string());
+    }
     // RC9 M4: helper pembaruan lama di %TEMP% dibersihkan pada
     // start berikutnya (helper berjalan tidak bisa menghapus
     // dirinya sendiri di Windows). Best-effort, satu stat+unlink.
@@ -445,14 +657,14 @@ fn run(args: &[String]) -> Result<(), String> {
         }
         Some("--check-update") => return check_update(args.get(1).map(String::as_str)),
         Some("--update-helper") => {
-            let setup = args
+            let setup = raw_args
                 .get(1)
                 .map(PathBuf::from)
                 .ok_or(luke_capture::config::tr(
                     "--update-helper membutuhkan path setup",
                     "--update-helper requires a setup path",
                 ))?;
-            let app_exe = args
+            let app_exe = raw_args
                 .get(2)
                 .map(PathBuf::from)
                 .ok_or(luke_capture::config::tr(
@@ -473,23 +685,40 @@ fn run(args: &[String]) -> Result<(), String> {
             );
         }
         Some("--portable-swap") => {
-            let staged = args
+            let staged = raw_args
                 .get(1)
                 .map(PathBuf::from)
                 .ok_or(luke_capture::config::tr(
                     "--portable-swap membutuhkan path exe baru",
                     "--portable-swap requires a new exe path",
                 ))?;
-            let app_exe = args
+            let app_exe = raw_args
                 .get(2)
                 .map(PathBuf::from)
                 .ok_or(luke_capture::config::tr(
                     "--portable-swap membutuhkan path aplikasi",
                     "--portable-swap requires an application path",
                 ))?;
-            return luke_capture::updater::run_portable_swap(&staged, &app_exe);
+            let expected_sha256 =
+                args.get(3)
+                    .map(String::as_str)
+                    .ok_or(luke_capture::config::tr(
+                        "--portable-swap membutuhkan hash SHA-256 exe baru",
+                        "--portable-swap requires the new exe SHA-256",
+                    ))?;
+            return luke_capture::updater::run_portable_swap(&staged, &app_exe, expected_sha256);
         }
         _ => {}
+    }
+    if let Some("--remove-owned-run-value") = args.first().map(String::as_str) {
+        let app_exe = args
+            .get(1)
+            .map(PathBuf::from)
+            .ok_or(luke_capture::config::tr(
+                "--remove-owned-run-value membutuhkan path aplikasi",
+                "--remove-owned-run-value requires an application path",
+            ))?;
+        return luke_capture::updater::remove_owned_run_value(&app_exe);
     }
     // Mode headless murni: stdout/stderr + exit code, tanpa dialog GUI.
     match args.first().map(String::as_str) {
@@ -559,15 +788,21 @@ fn check_update(channel_arg: Option<&str>) -> Result<(), String> {
     match luke_capture::updater::check_for_update(channel) {
         // RC7 1.2: stable 404 = pesan tenang, exit 0, bukan error.
         Ok(luke_capture::updater::UpdateCheck::NoStableRelease) => {
-            println!("{}", luke_capture::updater::NO_STABLE_RELEASE_MESSAGE);
+            println!("{}", luke_capture::updater::no_stable_release_message());
             Ok(())
         }
         Ok(luke_capture::updater::UpdateCheck::Available(release)) => {
             println!(
-                "Update available: {} (current {}, channel {})",
-                release.tag,
-                current,
-                channel.as_str()
+                "{}",
+                luke_capture::config::tr_format(
+                    "Pembaruan tersedia: {} (saat ini {}, kanal {})",
+                    "Update available: {} (current {}, channel {})",
+                    &[
+                        &release.tag,
+                        &current.to_string(),
+                        channel.as_str(),
+                    ],
+                )
             );
             luke_capture::logging::log(&format!(
                 "check-update channel={} available={}",
@@ -578,9 +813,12 @@ fn check_update(channel_arg: Option<&str>) -> Result<(), String> {
         }
         Ok(luke_capture::updater::UpdateCheck::UpToDate) => {
             println!(
-                "Already on the latest version: {} (channel {})",
-                current,
-                channel.as_str()
+                "{}",
+                luke_capture::config::tr_format(
+                    "Sudah versi terbaru: {} (kanal {})",
+                    "Already on the latest version: {} (channel {})",
+                    &[&current.to_string(), channel.as_str()],
+                )
             );
             Ok(())
         }
@@ -627,7 +865,7 @@ mod tests {
         assert!(validate_cli(&args(&["--settings"])).is_ok());
         assert!(validate_cli(&args(&["--check-update", "stable"])).is_ok());
         assert!(validate_cli(&args(&["--review", "hasil.mp4"])).is_ok());
-        assert!(validate_cli(&args(&["--export-test", "--export-test-1366", "hasil.mp4"])).is_ok());
+        assert!(validate_cli(&args(&["--export-test", "--export-test-1366", "hasil.mp4"])).is_err());
         assert!(validate_cli(&args(&["--export-test"])).is_err());
         // RC11: --export-test-speed aritas + nilai persis.
         for speed in ["0.5", "1.5", "2.0"] {
@@ -663,6 +901,77 @@ mod rc12_help_tests {
             assert!(text.contains(mode), "mode {mode} tidak ada di --help");
         }
         assert!(text.contains("2.0.0-rc.14"));
+    }
+
+    #[test]
+    fn extra_arguments_are_rejected_for_every_mode() {
+        for bad in [
+            vec!["--version", "junk"],
+            vec!["--help", "junk"],
+            vec!["-h", "junk"],
+            vec!["--fullscreen", "junk"],
+            vec!["--settings", "junk"],
+            vec!["--tray", "junk"],
+            vec!["--overlay", "junk"],
+            vec!["--monitor", "0", "junk"],
+            vec!["--editor", "a.png", "b.png"],
+            vec!["--pin", "a.png", "b.png"],
+            vec!["--toast", "only-title"],
+            vec!["--toast", "title", "message", "junk"],
+            vec!["--check-update", "stable", "junk"],
+            vec!["--check-update", "nightly"],
+            vec!["--review", "a.mp4", "--bogus"],
+            vec!["--review", "a.mp4", "--saved", "junk"],
+            vec!["--video-editor", "a.mp4", "b.mp4"],
+            vec!["--video-editor", "a.mp4", "--saved", "--saved"],
+            vec!["--record", "0", "0", "640"],
+            vec!["--record", "0", "0", "1", "360"],
+            vec!["--record-area", "--bogus"],
+            vec!["--encode-test"],
+            vec!["--encode-test", "out.mp4", "junk"],
+            vec!["--portable-swap", "new.exe", "app.exe"],
+            vec!["--update-helper", "setup.exe", "app.exe"],
+            vec!["--update-helper", "setup.exe", "app.exe", "not-a-hash"],
+        ] {
+            assert!(validate_cli(&args(&bad)).is_err(), "{bad:?} must be rejected");
+        }
+        let hash = "a".repeat(64);
+        assert!(validate_cli(&args(&["--toast", "title", "message"])).is_ok());
+        assert!(validate_cli(&args(&["--video-editor", "a.mp4", "--from-review", "--saved"])).is_ok());
+        assert!(validate_cli(&args(&["--review", "a.mp4", "--saved"])).is_ok());
+        assert!(validate_cli(&args(&["--record", "0", "0", "640", "360", "--ask-save"])).is_ok());
+        assert!(validate_cli(&args(&["--record", "--ask-save"])).is_ok());
+        assert!(validate_cli(&args(&["--portable-swap", "new.exe", "app.exe", &hash])).is_ok());
+        assert!(validate_cli(&args(&["--update-helper", "setup.exe", "app.exe", &hash])).is_ok());
+    }
+
+    #[test]
+    fn delay_requires_a_capture_mode() {
+        for bad in ["--help", "--version", "--hub", "--settings", "--toast", "--editor"] {
+            assert!(
+                validate_cli(&args(&["--delay", "3", bad])).is_err(),
+                "--delay 3 {bad} must be rejected"
+            );
+        }
+        for good in ["--overlay", "--fullscreen", "--record", "--record-area"] {
+            assert!(validate_cli(&args(&["--delay", "3", good])).is_ok());
+        }
+        assert!(validate_cli(&args(&["--delay", "3", "--monitor", "0"])).is_ok());
+        assert!(validate_cli(&args(&["--delay", "3", "--fullscreen", "junk"])).is_err());
+    }
+
+    #[test]
+    fn help_shows_required_arguments_and_both_languages() {
+        let en = help_text_in("2.0.0-rc.15", luke_capture::config::Language::En);
+        assert!(en.contains("--toast <title> <message>"), "{en}");
+        assert!(en.contains("--encode-test <out.mp4>"), "{en}");
+        assert!(en.contains("--portable-swap <staged> <app> <sha256>"), "{en}");
+        assert!(en.contains("--check-update [stable|pre-release]"), "{en}");
+        assert!(en.contains("--review <file.mp4> [--saved]"), "{en}");
+        assert!(en.contains("--video-editor [file] [--from-review] [--saved]"), "{en}");
+        let id = help_text_in("2.0.0-rc.15", luke_capture::config::Language::Id);
+        assert!(id.contains("Tampilkan bantuan ini"), "{id}");
+        assert!(id.contains("Tanpa argumen: Control Hub."), "{id}");
     }
 
     #[test]

@@ -42,7 +42,19 @@ pub fn save_decision(
 /// `C:\Users\Lukman Nurhakim\...` dibaca explorer sebagai dua argumen dan
 /// jendela yang terbuka bukan folder berkasnya.
 pub fn explorer_select_argument(path: &std::path::Path) -> String {
-    format!("/select,\"{}\"", path.display())
+    // A double quote cannot occur in a Windows file name; strip it
+    // anyway so the quoted argument can never break out.
+    let text = path.display().to_string().replace('"', "");
+    format!("/select,\"{text}\"")
+}
+
+/// Lossless variant for paths that are not valid Unicode: the raw
+/// OsStr is embedded instead of a lossy display conversion.
+pub fn explorer_select_argument_os(path: &std::path::Path) -> std::ffi::OsString {
+    let mut arg = std::ffi::OsString::from("/select,\"");
+    arg.push(path.as_os_str());
+    arg.push("\"");
+    arg
 }
 
 pub fn timestamp_stem_at(pattern: &str, epoch_seconds: u64, offset_seconds: i64) -> String {
@@ -236,6 +248,14 @@ mod rc12_explorer_select_tests {
         );
         assert!(arg.starts_with("/select,\""));
         assert!(arg.ends_with('"'));
+    }
+
+    #[test]
+    fn path_dengan_kutip_tidak_keluar_dari_argumen() {
+        let arg = explorer_select_argument(Path::new(r#"C:\temp\a"b.mp4"#));
+        assert_eq!(arg, "/select,\"C:\\temp\\ab.mp4\"");
+        let arg_os = explorer_select_argument_os(Path::new(r"C:\temp\a b.mp4"));
+        assert_eq!(arg_os, std::ffi::OsString::from("/select,\"C:\\temp\\a b.mp4\""));
     }
 
     #[test]

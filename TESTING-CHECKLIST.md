@@ -1,6 +1,6 @@
-# Luke Capture v2.0.0-rc13: Physical Test Checklist
+# Luke Capture v2.0.0-rc15: Physical Test Checklist
 
-Status: AWAITING PHYSICAL TEST on Windows 10 LTSC / Core i3 Gen 2. rc13 has passed CI plus a Wine 9.0 smoke run on Linux; neither is physical proof on your hardware.
+Status: physical test outstanding on Windows 10 LTSC / Core i3 Gen 2. The source is rc15 (latest published pre-release rc14); CI and Wine runs are not physical proof on your hardware. Tick items only from a real run on the target machine.
 
 Target: Windows 10 LTSC, Intel Core i3 Gen 2, 8 GB RAM. Record results and take screenshots on failure.
 
@@ -96,3 +96,12 @@ The app interface ships in English and Indonesian. Switch it in Settings, or set
 - [ ] Hold `Ctrl` while dragging a line, an arrow, a rectangle, and an ellipse: line and arrow snap to 45-degree steps, rect and ellipse become square, pen stays free.
 - [ ] Hover a slider and turn the wheel: the value moves in small steps, and one wheel burst is one `Ctrl+Z`.
 - [ ] CLI `LukeCapture.exe --delay 5 --fullscreen`: the capture starts about five seconds later and the screenshot holds no countdown window.
+
+## RC14/RC15 regression
+- [ ] Start the Hub, then run the silent update/installer: the app closes cleanly and the upgrade completes; no abort dialog, config and captures intact.
+- [ ] Create `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\LukeCapture` pointing at `notepad.exe`, uninstall through MSI, and confirm the value is still there. Repeat with a missing `C:\dummy\LukeCapture.exe` value: that one is removed.
+- [ ] Install through MSI, then run the setup.exe installer: it refuses and names the MSI install. Uninstall MSI, install setup.exe, then run the MSI: it refuses the same way. Apps & features shows one entry throughout.
+- [ ] CLI: `LukeCapture.exe --version junk`, `--delay 3 --help`, and `--fullscreen junk` each exit non-zero with an error and no GUI. `--delay 3 --fullscreen` still captures after about three seconds. `--help` shows the required arguments in the interface language.
+- [ ] Save `config.toml` from Notepad as UTF-16: settings load. Empty the file to 0 bytes: the corrupt-config dialog appears and the file is not overwritten.
+- [ ] Portable update: replace the staged `.exe.new` with another file before the swap finishes; the update refuses on hash mismatch and the old version still runs.
+- [ ] Editor and Review at 125% scaling: no clipped top-bar or transport labels.

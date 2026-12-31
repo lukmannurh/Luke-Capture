@@ -29,7 +29,7 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::time::Duration;
 use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
@@ -42,10 +42,15 @@ use windows::core::{GUID, PCWSTR};
 const SAMPLE_RATE: u32 = 48_000;
 const CHANNELS: u32 = 2;
 const BYTES_PER_FRAME: usize = 4; // stereo s16
-/// Chunk waveOut ~43 ms; antrean maks 4 chunk (~170 ms di depan
-/// posisi terdengar) agar pause/seek/volume terasa langsung.
-const CHUNK_BYTES: usize = 2_048 * BYTES_PER_FRAME;
-const MAX_QUEUED_BUFFERS: usize = 4;
+/// Short queue (~64 ms of scheduled audio): volume/mute and
+/// pause take effect almost immediately instead of after the
+/// old ~170 ms of already-gained buffers.
+const CHUNK_BYTES: usize = 1_024 * BYTES_PER_FRAME;
+const MAX_QUEUED_BUFFERS: usize = 3;
+/// Start/stop never block the UI thread without a bound: a
+/// stuck Media Foundation call must not hang the editor.
+const START_TIMEOUT: Duration = Duration::from_secs(3);
+const STOP_TIMEOUT: Duration = Duration::from_secs(2);
 const HNS_PER_SECOND: i64 = 10_000_000;
 
 // --- FFI winmm (waveOut) ---------------------------------------------------
@@ -126,6 +131,11 @@ enum Command {
 struct Shared {
     volume_percent: AtomicU32,
     position_hns: AtomicI64,
+    /// Playback speed x1000 (500/1000/1500/2000 from the UI).
+    speed_milli: AtomicU32,
+    /// Stream ended or failed; the UI stops drift-seeking and
+    /// surfaces the failure instead of seeking forever.
+    ended: AtomicBool,
 }
 
 /// Pemutar audio preview. Thread latar dimiliki struct ini;
@@ -145,9 +155,20 @@ impl AudioPreview {
     /// PCM ditolak, atau output audio Windows tidak terbuka;
     /// pemanggil tetap boleh menjalankan preview video.
     pub fn start(path: &Path, start: Duration, volume_percent: u32) -> Result<Self, String> {
+        Self::start_with_speed(path, start, volume_percent, 1.0)
+    }
+
+    pub fn start_with_speed(
+        path: &Path,
+        start: Duration,
+        volume_percent: u32,
+        speed: f64,
+    ) -> Result<Self, String> {
         let shared = Arc::new(Shared {
             volume_percent: AtomicU32::new(volume_percent.min(200)),
             position_hns: AtomicI64::new(duration_to_hns(start)),
+            speed_milli: AtomicU32::new(speed_to_milli(speed)),
+            ended: AtomicBool::new(false),
         });
         let (command_tx, command_rx) = mpsc::channel::<Command>();
         let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
@@ -156,18 +177,33 @@ impl AudioPreview {
         let worker = std::thread::spawn(move || {
             run_worker(worker_path, start, worker_shared, command_rx, ready_tx);
         });
-        match ready_rx.recv() {
+        match ready_rx.recv_timeout(START_TIMEOUT) {
             Ok(Ok(())) => Ok(Self {
                 commands: command_tx,
                 shared,
                 worker: Some(worker),
             }),
             Ok(Err(error)) => {
-                let _ = worker.join();
+                join_with_timeout(worker, STOP_TIMEOUT);
                 Err(error)
             }
-            Err(_) => {
-                let _ = worker.join();
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                // Do not join: the worker may be stuck inside a
+                // Media Foundation call. Detaching it keeps the
+                // UI responsive; when the call returns, its
+                // ready-send fails and it exits on its own.
+                drop(command_tx);
+                Err(format!(
+                    "{}: {}",
+                    tr(
+                        "Audio preview tidak merespons saat dimulai",
+                        "Audio preview did not respond while starting"
+                    ),
+                    path.display()
+                ))
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                join_with_timeout(worker, STOP_TIMEOUT);
                 Err(format!(
                     "{}: {}",
                     tr(
@@ -198,6 +234,22 @@ impl AudioPreview {
         let _ = self.commands.send(Command::Seek(position));
     }
 
+    /// Set preview playback speed (pitch-preserving stretch in
+    /// the worker), so non-1x preview audio stays in sync
+    /// instead of drifting and being seek-corrected.
+    pub fn set_speed(&mut self, speed: f64) {
+        self.shared
+            .speed_milli
+            .store(speed_to_milli(speed), Ordering::Relaxed);
+    }
+
+    /// True once the stream ended or failed. `position()` then
+    /// stays at the last scheduled point; callers must not
+    /// drift-seek a finished preview.
+    pub fn ended(&self) -> bool {
+        self.shared.ended.load(Ordering::Relaxed)
+    }
+
     pub fn set_volume(&mut self, volume_percent: u32) {
         self.shared
             .volume_percent
@@ -207,7 +259,7 @@ impl AudioPreview {
     pub fn stop(&mut self) {
         if let Some(worker) = self.worker.take() {
             let _ = self.commands.send(Command::Stop);
-            let _ = worker.join();
+            join_with_timeout(worker, STOP_TIMEOUT);
         }
     }
 
@@ -229,6 +281,32 @@ fn duration_to_hns(duration: Duration) -> i64 {
 
 fn hns_to_duration(hns: i64) -> Duration {
     Duration::from_nanos((hns.max(0) as u64).saturating_mul(100))
+}
+
+fn speed_to_milli(speed: f64) -> u32 {
+    if speed.is_finite() && speed > 0.0 {
+        (speed.clamp(0.25, 4.0) * 1000.0).round() as u32
+    } else {
+        1000
+    }
+}
+
+/// Join a worker with a bound. On timeout the handle is
+/// detached (the thread exits when its blocking call returns
+/// and finds the command channel closed) instead of hanging
+/// Drop / window close forever.
+fn join_with_timeout(worker: std::thread::JoinHandle<()>, timeout: Duration) {
+    let deadline = std::time::Instant::now() + timeout;
+    while !worker.is_finished() {
+        if std::time::Instant::now() >= deadline {
+            crate::logging::log(
+                "audio preview: worker tidak berhenti dalam batas waktu, dilepas",
+            );
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let _ = worker.join();
 }
 
 fn mf_error(stage: &str, error: windows::core::Error) -> String {
@@ -324,8 +402,10 @@ fn open_audio_reader(path: &Path) -> Result<(IMFSourceReader, u32), String> {
         // Cari stream audio pertama dari native media type.
         let mut audio_index: Option<u32> = None;
         for index in 0..64u32 {
+            // Sparse stream numbering: an error on one index
+            // does not prove later indexes are empty.
             let Ok(media) = reader.GetNativeMediaType(index, 0) else {
-                break;
+                continue;
             };
             if let Ok(major) = media.GetGUID(&MF_MT_MAJOR_TYPE)
                 && major == MFMediaType_Audio
@@ -500,21 +580,51 @@ fn read_pcm_sample(
     }
 }
 
-/// Terapkan gain volume pada PCM s16 interleaved dan tambahkan
-/// ke staging. Gain >100% melewati soft clamp agar tidak
-/// hard-clip.
-fn append_with_gain(staging: &mut Vec<u8>, pcm: &[u8], volume_percent: u32) {
+/// PCM s16 interleaved to gained f32 stereo samples for the
+/// time-stretch stage. Gain above 100% passes the soft clamp
+/// so it does not hard-clip.
+fn pcm_to_samples(pcm: &[u8], volume_percent: u32) -> Vec<f32> {
     let gain = volume_percent.min(200) as f32 / 100.0;
     let usable = pcm.len() - (pcm.len() % BYTES_PER_FRAME);
-    if gain == 1.0 {
-        staging.extend_from_slice(&pcm[..usable]);
-        return;
+    pcm[..usable]
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| {
+            let sample = i16::from_le_bytes(*pair) as f32 / 32_768.0;
+            soft_limit(sample * gain)
+        })
+        .collect()
+}
+
+/// Push samples through the stretch stage, or straight to
+/// staging at 1x (no WSOLA latency or artefacts when the
+/// editor speed is normal).
+fn push_samples(
+    staging: &mut Vec<u8>,
+    stretch: &mut crate::audio::StereoTimeStretch,
+    speed: f64,
+    samples: &[f32],
+) {
+    if (speed - 1.0).abs() < f64::EPSILON {
+        for sample in samples {
+            let value = (crate::audio::clamp_sample(*sample) * 32_767.0)
+                .round()
+                .clamp(-32_768.0, 32_767.0) as i16;
+            staging.extend_from_slice(&value.to_le_bytes());
+        }
+    } else {
+        stretch.push(samples);
+        drain_stretch(staging, stretch);
     }
-    staging.reserve(usable);
-    for pair in pcm[..usable].as_chunks::<2>().0 {
-        let sample = i16::from_le_bytes(*pair) as f32 / 32_768.0;
-        let scaled = soft_limit(sample * gain);
-        let value = (scaled * 32_767.0).round().clamp(-32_768.0, 32_767.0) as i16;
+}
+
+/// Move finished stretch output into the byte staging buffer.
+fn drain_stretch(staging: &mut Vec<u8>, stretch: &mut crate::audio::StereoTimeStretch) {
+    for sample in stretch.take_output() {
+        let value = (crate::audio::clamp_sample(sample) * 32_767.0)
+            .round()
+            .clamp(-32_768.0, 32_767.0) as i16;
         staging.extend_from_slice(&value.to_le_bytes());
     }
 }
@@ -736,6 +846,16 @@ fn run_worker(
     let mut staging: Vec<u8> = Vec::with_capacity(CHUNK_BYTES * 2);
     // Ujung waktu (hns) PCM yang ada di staging/antrean.
     let mut staged_until_hns: i64 = skip_until_hns;
+    // Pitch-preserving stretch so preview speed matches the
+    // editor speed; recreated when the speed changes.
+    let mut speed = shared.speed_milli.load(Ordering::Relaxed) as f64 / 1000.0;
+    let mut stretch = crate::audio::StereoTimeStretch::new(speed);
+    // Silence owed for a timestamp gap, streamed chunk by
+    // chunk instead of one giant staging allocation.
+    let mut pending_silence_frames: u64 = 0;
+    // Decoded sample held behind owed silence so playback
+    // order stays silence first, sample second.
+    let mut pending_sample: Option<(Vec<f32>, i64)> = None;
 
     'outer: loop {
         // Perintah: saat idle (pause/habis) tunggu sebentar
@@ -784,13 +904,18 @@ fn run_worker(
         if let Some(position) = pending_seek.take() {
             wave.flush();
             staging.clear();
+            pending_silence_frames = 0;
+            pending_sample = None;
+            stretch = crate::audio::StereoTimeStretch::new(speed);
             skip_until_hns = duration_to_hns(position);
             staged_until_hns = skip_until_hns;
             shared.position_hns.store(skip_until_hns, Ordering::Relaxed);
             ended = false;
+            shared.ended.store(false, Ordering::Relaxed);
             if let Err(error) = seek_reader(&reader, position) {
                 crate::logging::log(&format!("audio preview {}: {error}", path.display()));
                 ended = true;
+                shared.ended.store(true, Ordering::Relaxed);
             }
             // waveOutReset dapat membatalkan keadaan pause di
             // device; pasang lagi agar seek saat pause tetap
@@ -804,16 +929,77 @@ fn run_worker(
             continue;
         }
 
+        // Speed changed from the UI: rebuild the stretch stage
+        // (queued audio is only ~64 ms, so no flush needed).
+        let wanted_speed = shared.speed_milli.load(Ordering::Relaxed) as f64 / 1000.0;
+        if (wanted_speed - speed).abs() > f64::EPSILON {
+            speed = wanted_speed;
+            stretch = crate::audio::StereoTimeStretch::new(speed);
+        }
+
         wave.reclaim_done();
         if wave.queue.len() >= MAX_QUEUED_BUFFERS {
             std::thread::sleep(Duration::from_millis(10));
             continue;
         }
 
+        // Drain staged audio / owed silence before decoding
+        // more, so neither grows without bound and silence for
+        // a long gap streams in chunks at playback pace.
+        if staging.len() >= CHUNK_BYTES {
+            let chunk: Vec<u8> = staging.drain(..CHUNK_BYTES).collect();
+            if let Err(error) = wave.write(chunk) {
+                crate::logging::log(&format!("audio preview {}: {error}", path.display()));
+                ended = true;
+                shared.ended.store(true, Ordering::Relaxed);
+            }
+            continue;
+        }
+        if pending_silence_frames > 0 && staging.is_empty() {
+            let frames = pending_silence_frames.min((CHUNK_BYTES / BYTES_PER_FRAME) as u64);
+            // Silence passes the stretch stage like real audio
+            // so its output duration matches the source gap.
+            push_samples(
+                &mut staging,
+                &mut stretch,
+                speed,
+                &vec![0.0f32; frames as usize * 2],
+            );
+            pending_silence_frames -= frames;
+            staged_until_hns += frames as i64 * HNS_PER_SECOND / SAMPLE_RATE as i64;
+            continue;
+        }
+        if pending_silence_frames == 0
+            && let Some((samples, sample_end_hns)) = pending_sample.take()
+        {
+            push_samples(&mut staging, &mut stretch, speed, &samples);
+            staged_until_hns = staged_until_hns.max(sample_end_hns);
+            continue;
+        }
+        if pending_sample.is_some() {
+            // Silence is still owed but staging holds pre-gap
+            // audio: flush it (even as a short chunk) so the
+            // silence can start; do not decode further ahead.
+            if !staging.is_empty() {
+                let chunk = std::mem::take(&mut staging);
+                if let Err(error) = wave.write(chunk) {
+                    crate::logging::log(&format!("audio preview {}: {error}", path.display()));
+                    ended = true;
+                    shared.ended.store(true, Ordering::Relaxed);
+                }
+            } else {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            continue;
+        }
+
         match read_pcm_sample(&reader, audio_index) {
             Ok(None) => {
-                // Akhir stream: kirim sisa staging, lalu diam
-                // (seek/resume berikutnya tetap dilayani).
+                // Akhir stream: flush the stretch tail, send
+                // the remaining staging, then idle (a later
+                // seek is still served).
+                stretch.finish();
+                drain_stretch(&mut staging, &mut stretch);
                 if !staging.is_empty() {
                     let chunk = std::mem::take(&mut staging);
                     if let Err(error) = wave.write(chunk) {
@@ -825,6 +1011,7 @@ fn run_worker(
                     }
                 }
                 ended = true;
+                shared.ended.store(true, Ordering::Relaxed);
             }
             Ok(Some((timestamp, pcm))) => {
                 if pcm.is_empty() {
@@ -849,18 +1036,32 @@ fn run_worker(
                 // penjaga drift UI akan seek berulang). Batas
                 // 30 detik agar timestamp rusak tidak membuat
                 // alokasi raksasa.
+                let mut owed_silence = false;
                 if timestamp > staged_until_hns + HNS_PER_SECOND / 20 {
+                    // Owe silence for the gap, streamed above
+                    // in chunks. Gaps over 10 minutes are
+                    // treated as corrupt timestamps: jump the
+                    // remainder instead of playing hours of
+                    // silence.
                     let gap_frames = ((timestamp - staged_until_hns) * SAMPLE_RATE as i64
                         / HNS_PER_SECOND)
-                        .min(SAMPLE_RATE as i64 * 30);
-                    if gap_frames > 0 {
-                        staging.resize(staging.len() + gap_frames as usize * BYTES_PER_FRAME, 0);
-                    }
-                    staged_until_hns = timestamp;
+                        .max(0) as u64;
+                    let owed = gap_frames.min(SAMPLE_RATE as u64 * 600);
+                    pending_silence_frames += owed;
+                    owed_silence = owed > 0;
+                    let jumped = gap_frames - owed;
+                    staged_until_hns += jumped as i64 * HNS_PER_SECOND / SAMPLE_RATE as i64;
                 }
                 let volume = shared.volume_percent.load(Ordering::Relaxed);
-                append_with_gain(&mut staging, &pcm[skip_frames * BYTES_PER_FRAME..], volume);
-                staged_until_hns = staged_until_hns.max(sample_end_hns);
+                let samples = pcm_to_samples(&pcm[skip_frames * BYTES_PER_FRAME..], volume);
+                if owed_silence {
+                    // Hold this sample behind the silence; the
+                    // loop stages it once the gap is filled.
+                    pending_sample = Some((samples, sample_end_hns));
+                } else {
+                    push_samples(&mut staging, &mut stretch, speed, &samples);
+                    staged_until_hns = staged_until_hns.max(sample_end_hns);
+                }
                 // Kuras semua chunk yang muat antrean (sampel
                 // decode besar / padding silence tidak boleh
                 // menumpuk di staging tanpa batas).
@@ -872,8 +1073,12 @@ fn run_worker(
                             // terakhir; staging sisa belum
                             // terjadwal.
                             let remaining_frames = (staging.len() / BYTES_PER_FRAME) as i64;
+                            // Staging holds stretched output;
+                            // convert its length back to
+                            // source time at the current speed.
                             let scheduled_until = staged_until_hns
-                                - remaining_frames * HNS_PER_SECOND / SAMPLE_RATE as i64;
+                                - (remaining_frames as f64 * speed) as i64 * HNS_PER_SECOND
+                                    / SAMPLE_RATE as i64;
                             shared
                                 .position_hns
                                 .store(scheduled_until, Ordering::Relaxed);
@@ -884,6 +1089,7 @@ fn run_worker(
                                 path.display()
                             ));
                             ended = true;
+                            shared.ended.store(true, Ordering::Relaxed);
                             break;
                         }
                     }
@@ -892,6 +1098,7 @@ fn run_worker(
             Err(error) => {
                 crate::logging::log(&format!("audio preview {}: {error}", path.display()));
                 ended = true;
+                shared.ended.store(true, Ordering::Relaxed);
             }
         }
     }

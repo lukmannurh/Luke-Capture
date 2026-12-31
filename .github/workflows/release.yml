@@ -6,11 +6,10 @@ on:
       tag:
         description: Release tag
         required: true
-        default: v2.0.0-rc14
+        default: v2.0.0-rc15
       expected_exe_sha256:
-        description: Expected LukeCapture.exe SHA-256 (optional)
-        required: false
-        default: ''
+        description: Expected LukeCapture.exe SHA-256 (required for manual dispatch)
+        required: true
   release:
     types: [published]
 
@@ -40,7 +39,7 @@ jobs:
           # `git describe`/`git log` untuk menyusun daftar perubahan.
           fetch-depth: 0
       # A release body that promises measured numbers while the shipped
-      # BENCHMARK-REPORT.md still says AWAITING is a false claim. Fail here.
+      # BENCHMARK-REPORT.md has no section for it is a false claim. Fail here.
       - name: Verify the benchmark report covers this version
         shell: pwsh
         run: |

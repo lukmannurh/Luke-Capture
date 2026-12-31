@@ -29,8 +29,10 @@ use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
 
 pub const RELEASES_REPO: &str = "lukmannurh/Luke-Capture";
-#[cfg(windows)]
-const MAX_DOWNLOAD_BYTES: u64 = 128 * 1024 * 1024;
+/// Cap for the releases JSON response (20 releases with notes).
+const MAX_RELEASES_JSON_BYTES: u64 = 8 * 1024 * 1024;
+/// Cap for SHA256SUMS: a handful of hash lines, never megabytes.
+const MAX_SHA256SUMS_BYTES: u64 = 64 * 1024;
 pub const USER_AGENT: &str = concat!("LukeCapture/", env!("CARGO_PKG_VERSION"));
 
 #[derive(Debug)]
@@ -270,106 +272,371 @@ impl Release {
         self.assets.iter().find(|asset| predicate(&asset.name))
     }
 
+    /// The one asset with an expected name for this release version.
+    /// A duplicate name is ambiguous and yields None instead of the
+    /// first match; an asset for another version never matches.
+    fn unique_named_asset(&self, expected: &[String]) -> Option<&ReleaseAsset> {
+        let mut found: Option<&ReleaseAsset> = None;
+        for asset in &self.assets {
+            if expected.iter().any(|name| name == &asset.name) {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(asset);
+            }
+        }
+        found
+    }
+
+    fn version_variants(&self) -> Vec<String> {
+        let tag = self.tag.trim_start_matches(['v', 'V']).to_string();
+        let mut variants = vec![tag.clone()];
+        // Tag style rc15 and Cargo style rc.15 name the same release.
+        if let Some(at) = tag.rfind("-rc") {
+            let (head, tail) = tag.split_at(at + 3);
+            let tail = tail.strip_prefix('.').unwrap_or(tail);
+            variants.push(format!("{head}.{tail}"));
+            variants.push(format!("{head}{tail}"));
+        }
+        variants.sort();
+        variants.dedup();
+        variants
+    }
+
     pub fn checksums_asset(&self) -> Option<&ReleaseAsset> {
-        self.asset(|name| name.starts_with("SHA256SUMS"))
+        let expected: Vec<String> = self
+            .version_variants()
+            .iter()
+            .map(|version| format!("SHA256SUMS-v{version}.txt"))
+            .collect();
+        self.unique_named_asset(&expected)
     }
 
     pub fn setup_asset(&self) -> Option<&ReleaseAsset> {
-        // RC10: hanya aset x64.
-        self.asset(|name| name.contains("windows-x64") && name.ends_with("-setup.exe"))
+        let expected: Vec<String> = self
+            .version_variants()
+            .iter()
+            .map(|version| format!("LukeCapture-v{version}-windows-x64-setup.exe"))
+            .collect();
+        self.unique_named_asset(&expected)
     }
 
     /// Exe portable tunggal: `LukeCapture-v<versi>-windows-x64.exe`.
     pub fn portable_asset(&self) -> Option<&ReleaseAsset> {
-        self.asset(|name| name.ends_with("-windows-x64.exe") && !name.ends_with("-setup.exe"))
+        let expected: Vec<String> = self
+            .version_variants()
+            .iter()
+            .map(|version| format!("LukeCapture-v{version}-windows-x64.exe"))
+            .collect();
+        self.unique_named_asset(&expected)
+    }
+
+    pub fn msi_asset(&self) -> Option<&ReleaseAsset> {
+        let expected: Vec<String> = self
+            .version_variants()
+            .iter()
+            .map(|version| format!("LukeCapture-v{version}-windows-x64.msi"))
+            .collect();
+        self.unique_named_asset(&expected)
     }
 }
 
-/// Ambil nilai string JSON pertama untuk `"key": "..."` di dalam segmen.
-fn json_string(segment: &str, key: &str) -> Option<String> {
-    let needle = format!("\"{key}\"");
-    let start = segment.find(&needle)? + needle.len();
-    let rest = segment[start..]
-        .trim_start()
-        .strip_prefix(':')?
-        .trim_start();
-    let rest = rest.strip_prefix('"')?;
-    let mut value = String::new();
-    let mut chars = rest.chars();
-    loop {
-        match chars.next()? {
-            '"' => return Some(value),
-            '\\' => match chars.next()? {
-                'n' => value.push('\n'),
-                't' => value.push('\t'),
-                'r' => value.push('\r'),
-                other => value.push(other),
-            },
-            ch => value.push(ch),
+/// Minimal structural JSON parser for the GitHub Releases response.
+/// The old substring scan could be fooled by a `tag_name` mentioned
+/// inside release notes; this parser only reads real object fields.
+/// Depth is capped so a hostile body cannot exhaust the stack.
+#[derive(Debug, Clone, PartialEq)]
+enum Json {
+    Null,
+    Bool(bool),
+    Number,
+    String(String),
+    Array(Vec<Json>),
+    Object(Vec<(String, Json)>),
+}
+
+impl Json {
+    fn get(&self, key: &str) -> Option<&Json> {
+        match self {
+            Json::Object(fields) => fields
+                .iter()
+                .find(|(name, _)| name == key)
+                .map(|(_, value)| value),
+            _ => None,
+        }
+    }
+
+    fn as_str(&self) -> Option<&str> {
+        match self {
+            Json::String(value) => Some(value),
+            _ => None,
+        }
+    }
+
+    fn as_bool(&self) -> bool {
+        matches!(self, Json::Bool(true))
+    }
+
+    fn as_array(&self) -> &[Json] {
+        match self {
+            Json::Array(items) => items,
+            _ => &[],
         }
     }
 }
 
-fn json_bool(segment: &str, key: &str) -> bool {
-    let needle = format!("\"{key}\"");
-    segment
-        .find(&needle)
-        .and_then(|start| {
-            segment[start + needle.len()..]
-                .trim_start()
-                .strip_prefix(':')
-        })
-        .is_some_and(|rest| rest.trim_start().starts_with("true"))
+struct JsonParser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
 }
 
-/// Parse respons GitHub Releases API (satu objek `/latest` atau array
-/// `/releases`). Setiap rilis dimulai di `tag_name`-nya; aset rilis itu
-/// berada sebelum `tag_name` rilis berikutnya pada urutan field API.
-pub fn parse_releases(json: &str) -> Vec<Release> {
-    let mut tag_positions = Vec::new();
-    let mut search_from = 0;
-    while let Some(found) = json[search_from..].find("\"tag_name\"") {
-        tag_positions.push(search_from + found);
-        search_from += found + "\"tag_name\"".len();
-    }
-    let mut releases = Vec::new();
-    for (index, &start) in tag_positions.iter().enumerate() {
-        let end = tag_positions.get(index + 1).copied().unwrap_or(json.len());
-        let segment = &json[start..end];
-        let Some(tag) = json_string(segment, "tag_name") else {
-            continue;
-        };
-        let Some(version) = Version::parse(&tag) else {
-            continue;
-        };
-        if json_bool(segment, "draft") {
-            continue;
+impl<'a> JsonParser<'a> {
+    fn new(text: &'a str) -> Self {
+        Self {
+            bytes: text.as_bytes(),
+            pos: 0,
         }
-        let mut assets = Vec::new();
-        let mut asset_from = 0;
-        while let Some(found) = segment[asset_from..].find("\"browser_download_url\"") {
-            let url_at = asset_from + found;
-            // Nama aset adalah field "name" terakhir sebelum URL-nya.
-            let before = &segment[..url_at];
-            if let Some(name_at) = before.rfind("\"name\"")
-                && let Some(name) = json_string(&segment[name_at..], "name")
-                && let Some(url) = json_string(&segment[url_at..], "browser_download_url")
-            {
-                assets.push(ReleaseAsset {
-                    name,
-                    download_url: url,
-                });
+    }
+
+    fn skip_ws(&mut self) {
+        while self
+            .bytes
+            .get(self.pos)
+            .is_some_and(|byte| byte.is_ascii_whitespace())
+        {
+            self.pos += 1;
+        }
+    }
+
+    fn peek(&mut self) -> Option<u8> {
+        self.skip_ws();
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn expect(&mut self, byte: u8) -> Option<()> {
+        if self.peek() == Some(byte) {
+            self.pos += 1;
+            Some(())
+        } else {
+            None
+        }
+    }
+
+    fn literal(&mut self, word: &str) -> Option<()> {
+        self.skip_ws();
+        if self.bytes[self.pos..].starts_with(word.as_bytes()) {
+            self.pos += word.len();
+            Some(())
+        } else {
+            None
+        }
+    }
+
+    fn string(&mut self) -> Option<String> {
+        self.expect(b'"')?;
+        let mut out = String::new();
+        loop {
+            let byte = *self.bytes.get(self.pos)?;
+            self.pos += 1;
+            match byte {
+                b'"' => return Some(out),
+                b'\\' => {
+                    let escape = *self.bytes.get(self.pos)?;
+                    self.pos += 1;
+                    match escape {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'b' => out.push('\u{0008}'),
+                        b'f' => out.push('\u{000c}'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'u' => {
+                            let first = self.hex4()?;
+                            if (0xD800..0xDC00).contains(&first) {
+                                // High surrogate: a low one must follow.
+                                if self.bytes.get(self.pos) == Some(&b'\\')
+                                    && self.bytes.get(self.pos + 1) == Some(&b'u')
+                                {
+                                    self.pos += 2;
+                                    let second = self.hex4()?;
+                                    let combined = 0x10000
+                                        + (((first - 0xD800) as u32) << 10)
+                                        + (second as u32).wrapping_sub(0xDC00);
+                                    out.push(char::from_u32(combined)?);
+                                } else {
+                                    return None;
+                                }
+                            } else {
+                                out.push(char::from_u32(first as u32)?);
+                            }
+                        }
+                        _ => return None,
+                    }
+                }
+                _ => {
+                    // Copy the full UTF-8 sequence for this byte.
+                    let start = self.pos - 1;
+                    let width = utf8_width(byte)?;
+                    let end = start + width;
+                    let text = std::str::from_utf8(self.bytes.get(start..end)?).ok()?;
+                    out.push_str(text);
+                    self.pos = end;
+                }
             }
-            asset_from = url_at + "\"browser_download_url\"".len();
         }
+    }
+
+    fn hex4(&mut self) -> Option<u16> {
+        let text = std::str::from_utf8(self.bytes.get(self.pos..self.pos + 4)?).ok()?;
+        let value = u16::from_str_radix(text, 16).ok()?;
+        self.pos += 4;
+        Some(value)
+    }
+
+    fn number(&mut self) -> Option<Json> {
+        self.skip_ws();
+        let start = self.pos;
+        while self.bytes.get(self.pos).is_some_and(|byte| {
+            byte.is_ascii_digit() || matches!(byte, b'-' | b'+' | b'.' | b'e' | b'E')
+        }) {
+            self.pos += 1;
+        }
+        if self.pos == start {
+            None
+        } else {
+            Some(Json::Number)
+        }
+    }
+
+    fn value(&mut self, depth: usize) -> Option<Json> {
+        if depth > 64 {
+            return None;
+        }
+        match self.peek()? {
+            b'{' => {
+                self.pos += 1;
+                let mut fields = Vec::new();
+                if self.expect(b'}').is_some() {
+                    return Some(Json::Object(fields));
+                }
+                loop {
+                    let key = self.string()?;
+                    self.expect(b':')?;
+                    let value = self.value(depth + 1)?;
+                    fields.push((key, value));
+                    if self.expect(b'}').is_some() {
+                        return Some(Json::Object(fields));
+                    }
+                    self.expect(b',')?;
+                }
+            }
+            b'[' => {
+                self.pos += 1;
+                let mut items = Vec::new();
+                if self.expect(b']').is_some() {
+                    return Some(Json::Array(items));
+                }
+                loop {
+                    items.push(self.value(depth + 1)?);
+                    if self.expect(b']').is_some() {
+                        return Some(Json::Array(items));
+                    }
+                    self.expect(b',')?;
+                }
+            }
+            b'"' => self.string().map(Json::String),
+            b't' => self.literal("true").map(|()| Json::Bool(true)),
+            b'f' => self.literal("false").map(|()| Json::Bool(false)),
+            b'n' => self.literal("null").map(|()| Json::Null),
+            _ => self.number(),
+        }
+    }
+}
+
+fn utf8_width(first: u8) -> Option<usize> {
+    match first {
+        0x00..=0x7F => Some(1),
+        0xC2..=0xDF => Some(2),
+        0xE0..=0xEF => Some(3),
+        0xF0..=0xF4 => Some(4),
+        _ => None,
+    }
+}
+
+/// Parse the GitHub Releases API response (one `/latest` object or a
+/// `/releases` array). Drafts are skipped; a `tag_name` inside a
+/// release-notes string is data, never a release.
+pub fn parse_releases(json: &str) -> Vec<Release> {
+    let mut parser = JsonParser::new(json);
+    let Some(root) = parser.value(0) else {
+        return Vec::new();
+    };
+    let objects: Vec<&Json> = match &root {
+        Json::Array(items) => items.iter().collect(),
+        Json::Object(_) => vec![&root],
+        _ => return Vec::new(),
+    };
+    let mut releases = Vec::new();
+    for object in objects {
+        if object.get("draft").is_some_and(Json::as_bool) {
+            continue;
+        }
+        let Some(tag) = object.get("tag_name").and_then(Json::as_str) else {
+            continue;
+        };
+        let Some(version) = Version::parse(tag) else {
+            continue;
+        };
+        let assets = object
+            .get("assets")
+            .map(Json::as_array)
+            .unwrap_or(&[])
+            .iter()
+            .filter_map(|asset| {
+                Some(ReleaseAsset {
+                    name: asset.get("name")?.as_str()?.to_string(),
+                    download_url: asset
+                        .get("browser_download_url")?
+                        .as_str()?
+                        .to_string(),
+                })
+            })
+            .collect();
         releases.push(Release {
-            tag,
+            tag: tag.to_string(),
             version,
-            prerelease: json_bool(segment, "prerelease"),
+            prerelease: object.get("prerelease").is_some_and(Json::as_bool),
             assets,
         });
     }
     releases
+}
+
+/// The initial download URL from release JSON must be an HTTPS
+/// GitHub release-download URL for this repository. Redirects are
+/// validated separately per hop.
+pub fn validate_download_url(url: &str) -> Result<(), UpdateError> {
+    let rejected = || {
+        UpdateError::Unexpected(format!(
+            "{}: {url}",
+            pick(
+                "URL unduhan ditolak (bukan unduhan rilis GitHub resmi)",
+                "download URL rejected (not an official GitHub release download)",
+            )
+        ))
+    };
+    let (host, path) = split_https_url(url).ok_or_else(rejected)?;
+    let expected_prefix = format!("/repos/{RELEASES_REPO}/");
+    let download_prefix = format!("/{RELEASES_REPO}/releases/download/");
+    if (host == "github.com" && path.starts_with(&download_prefix))
+        || (host == "api.github.com" && path.starts_with(&expected_prefix))
+    {
+        Ok(())
+    } else {
+        Err(rejected())
+    }
 }
 
 /// Pilih rilis terbaru yang cocok dengan kanal dan lebih baru dari versi
@@ -450,7 +717,11 @@ fn map_check_error(channel: UpdateChannel, error: UpdateError) -> Result<UpdateC
 
 /// Cek pembaruan pada kanal terpilih.
 pub fn check_for_update(channel: UpdateChannel) -> Result<UpdateCheck, UpdateError> {
-    let body = match http_get(&releases_url(channel), "application/vnd.github+json") {
+    let body = match http_get_capped(
+        &releases_url(channel),
+        "application/vnd.github+json",
+        MAX_RELEASES_JSON_BYTES,
+    ) {
         Ok(body) => body,
         Err(error) => return map_check_error(channel, error),
     };
@@ -561,6 +832,8 @@ pub fn verify_sha256(path: &Path, expected: &str) -> Result<String, UpdateError>
 pub enum InstallKind {
     /// Terpasang lewat Inno Setup (ada uninstaller di folder exe).
     Installer,
+    /// Installed through the MSI package.
+    Msi,
     /// Exe portable tunggal.
     Portable,
 }
@@ -568,18 +841,150 @@ pub enum InstallKind {
 pub fn detect_install_kind(exe_path: &Path) -> InstallKind {
     if let Some(dir) = exe_path.parent()
         && let Ok(entries) = std::fs::read_dir(dir)
-        && entries.flatten().any(|entry| {
-            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-            name.starts_with("unins") && name.ends_with(".exe")
-        })
     {
-        return InstallKind::Installer;
+        // Inno writes uninsNNN.exe plus a matching uninsNNN.dat.
+        // Any other program's uninstaller in the same folder (a
+        // portable exe dropped next to one) is not proof of an
+        // Inno install of this app.
+        let names: Vec<String> = entries
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().to_ascii_lowercase())
+            .collect();
+        let inno = names.iter().any(|name| {
+            name.strip_prefix("unins")
+                .and_then(|rest| rest.strip_suffix(".exe"))
+                .is_some_and(|digits| {
+                    !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
+                })
+                && names.contains(&name.replace(".exe", ".dat"))
+        });
+        if inno {
+            return InstallKind::Installer;
+        }
+    }
+    if msi_install_folder().is_some_and(|folder| {
+        exe_path
+            .parent()
+            .is_some_and(|parent| same_folder(parent, &folder))
+    }) {
+        return InstallKind::Msi;
     }
     InstallKind::Portable
 }
 
+fn same_folder(left: &Path, right: &Path) -> bool {
+    let normalise = |path: &Path| {
+        path.to_string_lossy()
+            .trim_end_matches(['\\', '/'])
+            .to_ascii_lowercase()
+    };
+    normalise(left) == normalise(right)
+        || std::fs::canonicalize(left).ok() == std::fs::canonicalize(right).ok()
+            && std::fs::canonicalize(left).is_ok()
+}
+
+/// Install folder recorded by the MSI package, when present.
+#[cfg(windows)]
+fn msi_install_folder() -> Option<PathBuf> {
+    registry_string_value("Software\\LukeCapture", "InstallFolder").map(PathBuf::from)
+}
+
+#[cfg(not(windows))]
+fn msi_install_folder() -> Option<PathBuf> {
+    None
+}
+
+#[cfg(windows)]
+fn registry_string_value(key: &str, name: &str) -> Option<String> {
+    use windows::Win32::System::Registry::{
+        HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW,
+    };
+    use windows::core::PCWSTR;
+    let key_wide: Vec<u16> = key.encode_utf16().chain([0]).collect();
+    let name_wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
+    let mut buffer = vec![0u16; 1024];
+    let mut size = (buffer.len() * 2) as u32;
+    // SAFETY: buffers are sized in bytes as the API expects and stay
+    // alive for the synchronous call; the value is NUL-terminated.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            PCWSTR(key_wide.as_ptr()),
+            PCWSTR(name_wide.as_ptr()),
+            RRF_RT_REG_SZ,
+            None,
+            Some(buffer.as_mut_ptr() as *mut core::ffi::c_void),
+            Some(&mut size),
+        )
+    };
+    if status.0 != 0 {
+        return None;
+    }
+    let units = (size as usize / 2).min(buffer.len());
+    let text = String::from_utf16_lossy(&buffer[..units]);
+    let text = text.trim_end_matches('\0').trim().to_string();
+    if text.is_empty() { None } else { Some(text) }
+}
+
 fn update_download_dir() -> PathBuf {
     std::env::temp_dir().join("LukeCapture-update")
+}
+
+/// A fresh, uniquely named update directory. create_dir (not
+/// create_dir_all) on a name nobody can predict means a pre-planted
+/// junction/symlink at a predictable path is never followed.
+fn create_unique_update_dir() -> Result<PathBuf, UpdateError> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    for _ in 0..100 {
+        let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "LukeCapture-update-{}-{unique}",
+            std::process::id()
+        ));
+        match std::fs::create_dir(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(UpdateError::Io(error)),
+        }
+    }
+    Err(UpdateError::Unexpected(
+        pick(
+            "tidak dapat membuat folder unduhan pembaruan",
+            "could not create the update download folder",
+        )
+        .to_string(),
+    ))
+}
+
+fn is_symlink(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .is_ok_and(|metadata| metadata.file_type().is_symlink())
+}
+
+/// Copy with create_new + fsync, refusing to follow a symlink at the
+/// destination. Returns the SHA-256 of the copy.
+fn copy_new_file_verified(source: &Path, destination: &Path) -> Result<String, UpdateError> {
+    use std::io::{Read, Write};
+    if is_symlink(destination) {
+        let _ = std::fs::remove_file(destination);
+    }
+    let mut input = std::fs::File::open(source)?;
+    let mut output = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(destination)?;
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = input.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        output.write_all(&buffer[..read])?;
+    }
+    output.sync_all()?;
+    drop(output);
+    sha256_file_hex(destination)
 }
 
 /// Unduh SHA256SUMS + aset yang cocok, verifikasi SHA-256, lalu terapkan.
@@ -591,11 +996,33 @@ fn update_download_dir() -> PathBuf {
 /// setelah proses ini keluar, lalu membuka aplikasi lagi.
 /// Pemanggil WAJIB keluar segera setelah fungsi ini sukses.
 pub fn download_and_apply(release: &Release) -> Result<InstallKind, UpdateError> {
+    // Never trust the caller: only a strictly newer release applies.
+    if release.version <= Version::current() {
+        return Err(UpdateError::Unexpected(format!(
+            "{} {} ({} {})",
+            pick("rilis", "release"),
+            release.tag,
+            pick("tidak lebih baru dari versi berjalan", "is not newer than the running version"),
+            Version::current()
+        )));
+    }
     let exe = std::env::current_exe()?;
     let kind = detect_install_kind(&exe);
+    if kind == InstallKind::Msi {
+        // A portable swap would bypass MSI bookkeeping and leave two
+        // uninstall entries. MSI installs update through the MSI.
+        return Err(UpdateError::Unexpected(
+            pick(
+                "Instalasi MSI terdeteksi. Unduh berkas .msi rilis terbaru dan pasang untuk memperbarui; penukaran portable tidak dipakai untuk instalasi MSI.",
+                "MSI installation detected. Download the latest .msi release file and install it to update; the portable swap is not used for MSI installations.",
+            )
+            .to_string(),
+        ));
+    }
     let asset = match kind {
         InstallKind::Installer => release.setup_asset(),
         InstallKind::Portable => release.portable_asset(),
+        InstallKind::Msi => None,
     }
     .ok_or_else(|| {
         UpdateError::Unexpected(format!(
@@ -603,7 +1030,7 @@ pub fn download_and_apply(release: &Release) -> Result<InstallKind, UpdateError>
             pick("aset", "asset"),
             match kind {
                 InstallKind::Installer => "setup.exe",
-                InstallKind::Portable => "portable .exe",
+                _ => "portable .exe",
             },
             pick("tidak ada pada rilis", "is missing from release"),
             release.tag
@@ -623,10 +1050,14 @@ pub fn download_and_apply(release: &Release) -> Result<InstallKind, UpdateError>
             )
         ))
     })?;
+    validate_download_url(&asset.download_url)?;
+    validate_download_url(&sums_asset.download_url)?;
 
-    let dir = update_download_dir();
-    std::fs::create_dir_all(&dir)?;
-    let sums_body = http_get(&sums_asset.download_url, "application/octet-stream")?;
+    let sums_body = http_get_capped(
+        &sums_asset.download_url,
+        "application/octet-stream",
+        MAX_SHA256SUMS_BYTES,
+    )?;
     let sums = parse_sha256sums(&String::from_utf8_lossy(&sums_body));
     let expected = expected_hash(&sums, &asset.name).ok_or_else(|| {
         UpdateError::Unexpected(format!(
@@ -647,23 +1078,53 @@ pub fn download_and_apply(release: &Release) -> Result<InstallKind, UpdateError>
             asset.name
         ))
     })?;
+    let dir = create_unique_update_dir()?;
     let downloaded = dir.join(&safe_name);
-    let body = http_get(&asset.download_url, "application/octet-stream")?;
-    std::fs::write(&downloaded, &body)?;
+    // Stream to a create_new file under the size cap: the setup is
+    // never held whole in RAM and a planted symlink is not followed.
+    let download_result = (|| -> Result<(), UpdateError> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&downloaded)?;
+        http_download_to_file(
+            &asset.download_url,
+            "application/octet-stream",
+            &mut file,
+            MAX_UPDATE_SETUP_BYTES,
+        )?;
+        use std::io::Write;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(error) = download_result {
+        let _ = std::fs::remove_file(&downloaded);
+        let _ = std::fs::remove_dir(&dir);
+        return Err(error);
+    }
     if let Err(error) = verify_sha256(&downloaded, &expected) {
         // Hash tidak cocok: hapus dan jangan pernah eksekusi.
         let _ = std::fs::remove_file(&downloaded);
+        let _ = std::fs::remove_dir(&dir);
         return Err(error);
     }
     crate::logging::log(&format!("update verified {} sha256={expected}", asset.name));
 
     // Helper adalah salinan exe berjalan di %TEMP% agar CloseApplications
     // / penukaran portable tidak membunuh proses yang menerapkan update.
-    // RC9 M4: helper lama dari pembaruan sebelumnya dibersihkan dulu
-    // (salinan yang masih terkunci akan gagal copy dengan error jelas).
     cleanup_stale_update_helper();
-    let helper = update_helper_path();
-    std::fs::copy(&exe, &helper)?;
+    let helper = unique_update_helper_path();
+    let helper_hash = copy_new_file_verified(&exe, &helper)?;
+    if helper_hash != sha256_file_hex(&exe)? {
+        let _ = std::fs::remove_file(&helper);
+        return Err(UpdateError::Unexpected(
+            pick(
+                "salinan helper pembaruan tidak cocok dengan aplikasi; dibatalkan",
+                "the update helper copy does not match the application; cancelled",
+            )
+            .to_string(),
+        ));
+    }
     let mut command = std::process::Command::new(&helper);
     match kind {
         InstallKind::Installer => {
@@ -675,8 +1136,32 @@ pub fn download_and_apply(release: &Release) -> Result<InstallKind, UpdateError>
         }
         InstallKind::Portable => {
             let staged = exe.with_extension("exe.new");
-            std::fs::copy(&downloaded, &staged)?;
-            command.arg("--portable-swap").arg(&staged).arg(&exe);
+            if staged.exists() && !is_symlink(&staged) {
+                let _ = std::fs::remove_file(&staged);
+            }
+            let staged_hash = copy_new_file_verified(&downloaded, &staged)?;
+            if !staged_hash.eq_ignore_ascii_case(&expected) {
+                let _ = std::fs::remove_file(&staged);
+                return Err(UpdateError::HashMismatch {
+                    file: safe_name.clone(),
+                    expected: expected.clone(),
+                    actual: staged_hash,
+                });
+            }
+            command
+                .arg("--portable-swap")
+                .arg(&staged)
+                .arg(&exe)
+                .arg(&expected);
+        }
+        InstallKind::Msi => {
+            return Err(UpdateError::Unexpected(
+                pick(
+                    "instalasi MSI tidak memakai penukaran portable",
+                    "MSI installations do not use the portable swap",
+                )
+                .to_string(),
+            ));
         }
     }
     command.spawn()?;
@@ -688,20 +1173,46 @@ fn update_helper_path() -> PathBuf {
     std::env::temp_dir().join("LukeCapture-updater.exe")
 }
 
-/// RC9 M4 (audit S078): bersihkan helper lama di %TEMP% setelah
-/// pembaruan sukses. Helper yang sedang berjalan tidak dapat
-/// menghapus dirinya sendiri di Windows, jadi pembersihan nyata
-/// terjadi pada start aplikasi berikutnya / pembaruan berikutnya;
-/// fungsi ini aman dipanggil kapan pun (best-effort, tidak pernah
-/// menghapus exe yang sedang berjalan).
+fn unique_update_helper_path() -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!(
+        "LukeCapture-updater-{}-{unique}.exe",
+        std::process::id()
+    ))
+}
+
+/// Clean up helper copies left by finished updates. Only files with
+/// our helper naming, older than an hour, and not symlinks are
+/// removed, so a concurrent update's fresh helper is never deleted
+/// from under it. The running exe is never touched.
 pub fn cleanup_stale_update_helper() {
-    let helper = update_helper_path();
-    if let Ok(current) = std::env::current_exe()
-        && current == helper
-    {
+    let current = std::env::current_exe().ok();
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
         return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let ours = name == "LukeCapture-updater.exe"
+            || (name.starts_with("LukeCapture-updater-") && name.ends_with(".exe"));
+        if !ours {
+            continue;
+        }
+        let path = entry.path();
+        if current.as_ref() == Some(&path) || is_symlink(&path) {
+            continue;
+        }
+        let stale = entry
+            .metadata()
+            .and_then(|metadata| metadata.modified())
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age > std::time::Duration::from_secs(3600));
+        if stale {
+            let _ = std::fs::remove_file(&path);
+        }
     }
-    let _ = std::fs::remove_file(&helper);
 }
 
 /// Validasi satu path argumen helper (RC9 M4): wajib absolut,
@@ -754,6 +1265,19 @@ fn validate_helper_exe_path(
     Ok(())
 }
 
+fn reject_symlink(path: &Path, label_id: &'static str, label_en: &'static str) -> Result<(), String> {
+    if is_symlink(path) {
+        return Err(format!(
+            "{} {}: {} ({})",
+            pick("Path", "Path"),
+            pick(label_id, label_en),
+            pick("tidak boleh berupa symlink", "must not be a symlink"),
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
 /// RC10: nama aset hanya nama berkas polos yang aman.
 pub fn sanitize_asset_name(name: &str) -> Option<String> {
     let file_name = Path::new(name).file_name()?.to_string_lossy().into_owned();
@@ -771,12 +1295,22 @@ pub fn sanitize_asset_name(name: &str) -> Option<String> {
 /// Validasi pasangan argumen --update-helper (setup + aplikasi).
 pub fn validate_update_helper_paths(setup: &Path, app_exe: &Path) -> Result<(), String> {
     validate_helper_exe_path(setup, "setup pembaruan", "update setup", false)?;
-    // RC10: setup wajib di %TEMP%\LukeCapture-update.
-    let allowed = update_download_dir();
-    let setup_parent = setup.parent().map(|parent| parent.to_path_buf());
-    let inside = setup_parent.is_some_and(|parent| {
-        parent == allowed
-            || std::fs::canonicalize(&parent).ok() == std::fs::canonicalize(&allowed).ok()
+    reject_symlink(setup, "setup pembaruan", "update setup")?;
+    // Setup must sit in a LukeCapture-update* folder directly under
+    // the temp directory (unique per download; the legacy fixed name
+    // is still accepted), and that folder must not be a symlink.
+    let temp = std::env::temp_dir();
+    let inside = setup.parent().is_some_and(|parent| {
+        let name_ok = parent
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .is_some_and(|name| {
+                name == "LukeCapture-update" || name.starts_with("LukeCapture-update-")
+            });
+        let parent_ok = parent
+            .parent()
+            .is_some_and(|grandparent| same_folder(grandparent, &temp));
+        name_ok && parent_ok && !is_symlink(parent)
     });
     if !inside {
         return Err(pick(
@@ -801,6 +1335,7 @@ pub fn validate_update_helper_paths(setup: &Path, app_exe: &Path) -> Result<(), 
 /// adalah rename di folder yang sama, bukan pindah lintas folder.
 pub fn validate_portable_swap_paths(staged_new: &Path, app_exe: &Path) -> Result<(), String> {
     validate_helper_exe_path(staged_new, "exe baru", "new exe", true)?;
+    reject_symlink(staged_new, "exe baru", "new exe")?;
     validate_helper_exe_path(app_exe, "aplikasi", "application", false)?;
     if staged_new == app_exe {
         return Err(pick(
@@ -835,6 +1370,10 @@ pub fn run_update_helper_with_hash(
         )
         .to_string());
     }
+    // Validate first. A setup path that fails validation is not
+    // ours to delete: the error path must never remove an arbitrary
+    // file the caller pointed at.
+    validate_update_helper_paths(setup, app_exe)?;
     let result = run_update_helper_inner(setup, app_exe, expected_sha256);
     if let Err(error) = &result {
         crate::logging::log(&format!("update-helper gagal: {error}"));
@@ -848,7 +1387,6 @@ fn run_update_helper_inner(
     app_exe: &Path,
     expected_sha256: &str,
 ) -> Result<(), String> {
-    validate_update_helper_paths(setup, app_exe)?;
     verify_sha256(setup, expected_sha256).map_err(|error| error.to_string())?;
     // Beri proses utama waktu keluar agar AppMutex/CloseApplications
     // tidak bentrok dengan aplikasi yang masih menutup.
@@ -902,40 +1440,89 @@ fn run_update_helper_inner(
 /// Mode helper portable: tukar `.new` menjadi exe utama, simpan `.old`
 /// selama penukaran, lalu buka lagi. `.old` dibersihkan start berikutnya
 /// atau langsung bila sudah tidak terkunci.
-pub fn run_portable_swap(staged_new: &Path, app_exe: &Path) -> Result<(), String> {
+pub fn run_portable_swap(
+    staged_new: &Path,
+    app_exe: &Path,
+    expected_sha256: &str,
+) -> Result<(), String> {
+    if !is_sha256_hex(expected_sha256) {
+        return Err(pick(
+            "--portable-swap membutuhkan hash SHA-256 exe baru yang valid (64 digit heksadesimal).",
+            "--portable-swap requires a valid new-exe SHA-256 (64 hexadecimal digits).",
+        )
+        .to_string());
+    }
     validate_portable_swap_paths(staged_new, app_exe)?;
+    // The staged file is verified here, in the helper, immediately
+    // before the swap: replacing it after the download check fails.
+    verify_sha256(staged_new, expected_sha256).map_err(|error| error.to_string())?;
     let old = app_exe.with_extension("exe.old");
+    // A pre-existing .old is the user's backup, not ours to delete:
+    // move it aside under a unique name.
+    if old.exists() || is_symlink(&old) {
+        if is_symlink(&old) {
+            let _ = std::fs::remove_file(&old);
+        } else {
+            let backup = app_exe.with_extension(format!(
+                "exe.old-{}",
+                crate::utils::timestamp_stem("%Y%m%d-%H%M%S")
+            ));
+            let _ = std::fs::rename(&old, &backup);
+        }
+    }
     let mut last_error = String::new();
     for _ in 0..50 {
         std::thread::sleep(std::time::Duration::from_millis(200));
-        let _ = std::fs::remove_file(&old);
         match std::fs::rename(app_exe, &old) {
-            Ok(()) => match std::fs::rename(staged_new, app_exe) {
-                Ok(()) => {
-                    std::process::Command::new(app_exe)
-                        .spawn()
-                        .map_err(|error| {
-                            format!(
-                                "{}: {error}",
-                                pick(
-                                    "aplikasi tidak dapat dibuka lagi",
-                                    "the application could not be reopened",
-                                )
-                            )
-                        })?;
-                    let _ = std::fs::remove_file(&old);
-                    cleanup_stale_update_helper();
-                    return Ok(());
-                }
-                Err(error) => {
-                    // Pulihkan exe lama; jangan tinggalkan folder tanpa exe.
+            Ok(()) => {
+                // Re-verify after the old exe is parked: the staged
+                // bytes that get installed are the verified bytes.
+                let verified = verify_sha256(staged_new, expected_sha256)
+                    .map_err(|error| error.to_string());
+                if let Err(error) = verified {
                     let _ = std::fs::rename(&old, app_exe);
-                    return Err(format!(
-                        "{}: {error}",
-                        pick("penukaran portable gagal", "portable swap failed")
-                    ));
+                    return Err(error);
                 }
-            },
+                match std::fs::rename(staged_new, app_exe) {
+                    Ok(()) => match std::process::Command::new(app_exe).spawn() {
+                        Ok(_) => {
+                            let _ = std::fs::remove_file(&old);
+                            cleanup_stale_update_helper();
+                            return Ok(());
+                        }
+                        Err(error) => {
+                            // Roll back: park the broken new exe and
+                            // restore the old one, then reopen it.
+                            let failed = app_exe.with_extension(format!(
+                                "exe.failed-{}",
+                                crate::utils::timestamp_stem("%Y%m%d-%H%M%S")
+                            ));
+                            let _ = std::fs::rename(app_exe, &failed);
+                            let _ = std::fs::rename(&old, app_exe);
+                            let _ = std::process::Command::new(app_exe).spawn();
+                            return Err(format!(
+                                "{}: {error}; {}",
+                                pick(
+                                    "aplikasi baru tidak dapat dibuka",
+                                    "the new application could not be opened",
+                                ),
+                                pick(
+                                    "versi lama dipulihkan",
+                                    "the previous version was restored",
+                                )
+                            ));
+                        }
+                    },
+                    Err(error) => {
+                        // Pulihkan exe lama; jangan tinggalkan folder tanpa exe.
+                        let _ = std::fs::rename(&old, app_exe);
+                        return Err(format!(
+                            "{}: {error}",
+                            pick("penukaran portable gagal", "portable swap failed")
+                        ));
+                    }
+                }
+            }
             Err(error) => last_error = error.to_string(),
         }
     }
@@ -946,6 +1533,106 @@ pub fn run_portable_swap(staged_new: &Path, app_exe: &Path) -> Result<(), String
             "the old exe is still locked after 10 seconds",
         )
     ))
+}
+
+/// Target path inside a Run registry value, quoted or unquoted.
+/// An unquoted path with spaces ends at its `.exe`, not at the
+/// first space.
+pub fn run_value_target(value: &str) -> Option<String> {
+    let value = value.trim();
+    if let Some(rest) = value.strip_prefix('"') {
+        let end = rest.find('"')?;
+        return Some(rest[..end].to_string());
+    }
+    let lower = value.to_ascii_lowercase();
+    let mut search_from = 0;
+    while let Some(at) = lower[search_from..].find(".exe") {
+        let end = search_from + at + 4;
+        if end == value.len() || value[end..].starts_with([' ', '\t']) {
+            return Some(value[..end].to_string());
+        }
+        search_from = end;
+    }
+    value.split_whitespace().next().map(str::to_string)
+}
+
+/// True when a Run\LukeCapture value belongs to this installation:
+/// it points at this exe, or at a LukeCapture.exe that no longer
+/// exists. A value pointing at another existing program (or a
+/// missing program with another name) is left alone.
+pub fn run_value_should_remove(
+    value: &str,
+    app_exe: &Path,
+    target_exists: impl Fn(&Path) -> bool,
+) -> bool {
+    let Some(target) = run_value_target(value) else {
+        return false;
+    };
+    let target_path = Path::new(&target);
+    if same_folder(target_path, app_exe) {
+        return true;
+    }
+    let is_our_name = target_path
+        .file_name()
+        .map(|name| name.to_string_lossy().eq_ignore_ascii_case("LukeCapture.exe"))
+        .unwrap_or(false);
+    is_our_name && !target_exists(target_path)
+}
+
+/// Remove HKCU Run\LukeCapture only when it belongs to this
+/// installation. Used by the MSI uninstall custom action, which
+/// cannot express the ownership check in WiX alone.
+#[cfg(windows)]
+pub fn remove_owned_run_value(app_exe: &Path) -> Result<(), String> {
+    use windows::Win32::System::Registry::{
+        HKEY_CURRENT_USER, KEY_SET_VALUE, RegCloseKey, RegDeleteValueW, RegOpenKeyExW,
+    };
+    use windows::core::PCWSTR;
+    let Some(value) = registry_string_value(
+        "Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+        "LukeCapture",
+    ) else {
+        return Ok(());
+    };
+    if !run_value_should_remove(&value, app_exe, |path| path.exists()) {
+        crate::logging::log(&format!(
+            "Run\\LukeCapture kept: points at another program ({value})"
+        ));
+        return Ok(());
+    }
+    let key_wide: Vec<u16> =
+        "Software\\Microsoft\\Windows\\CurrentVersion\\Run"
+            .encode_utf16()
+            .chain([0])
+            .collect();
+    let name_wide: Vec<u16> = "LukeCapture".encode_utf16().chain([0]).collect();
+    // SAFETY: HKCU key and value names are NUL-terminated UTF-16
+    // buffers alive for the synchronous calls; the key is closed.
+    unsafe {
+        let mut key = windows::Win32::System::Registry::HKEY::default();
+        let status = RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(key_wide.as_ptr()),
+            Some(0),
+            KEY_SET_VALUE,
+            &mut key,
+        );
+        if status.0 != 0 {
+            return Err(format!("RegOpenKeyExW Run failed: {}", status.0));
+        }
+        let status = RegDeleteValueW(key, PCWSTR(name_wide.as_ptr()));
+        let _ = RegCloseKey(key);
+        if status.0 == 0 || status.0 == 2 {
+            Ok(())
+        } else {
+            Err(format!("RegDeleteValueW LukeCapture failed: {}", status.0))
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn remove_owned_run_value(_app_exe: &Path) -> Result<(), String> {
+    Ok(())
 }
 
 // ---------------------------------------------------------------- HTTP
@@ -1053,11 +1740,18 @@ pub fn build_request_headers(accept: &str) -> String {
 
 /// Host yang boleh dituju redirect unduhan GitHub Releases.
 pub fn redirect_host_allowed(host: &str) -> bool {
+    // Exact hosts only. A wildcard over *.githubusercontent.com
+    // would also trust user-content subdomains GitHub serves for
+    // unrelated purposes.
     let host = host.to_ascii_lowercase();
     matches!(
         host.as_str(),
-        "api.github.com" | "github.com" | "objects.githubusercontent.com"
-    ) || host.ends_with(".githubusercontent.com")
+        "api.github.com"
+            | "github.com"
+            | "codeload.github.com"
+            | "objects.githubusercontent.com"
+            | "release-assets.githubusercontent.com"
+    )
 }
 
 /// Validasi satu hop redirect: wajib HTTPS absolut (atau path absolut
@@ -1119,15 +1813,104 @@ pub fn numeric_version_of(version: &str) -> String {
     }
 }
 
+/// Where a response body goes. Reset runs before a proxy retry so a
+/// partial body never mixes with the next attempt.
+trait HttpSink {
+    fn reset(&mut self) -> std::io::Result<()>;
+    fn write_chunk(&mut self, chunk: &[u8]) -> std::io::Result<()>;
+}
+
+impl HttpSink for Vec<u8> {
+    fn reset(&mut self) -> std::io::Result<()> {
+        self.clear();
+        Ok(())
+    }
+    fn write_chunk(&mut self, chunk: &[u8]) -> std::io::Result<()> {
+        self.extend_from_slice(chunk);
+        Ok(())
+    }
+}
+
+impl HttpSink for std::fs::File {
+    fn reset(&mut self) -> std::io::Result<()> {
+        use std::io::{Seek, SeekFrom};
+        self.set_len(0)?;
+        self.seek(SeekFrom::Start(0))?;
+        Ok(())
+    }
+    fn write_chunk(&mut self, chunk: &[u8]) -> std::io::Result<()> {
+        use std::io::Write;
+        self.write_all(chunk)
+    }
+}
+
 #[cfg(windows)]
-fn http_get(url: &str, accept: &str) -> Result<Vec<u8>, UpdateError> {
+fn http_get_capped(url: &str, accept: &str, max_bytes: u64) -> Result<Vec<u8>, UpdateError> {
+    let mut body = Vec::new();
+    http_follow(url, accept, max_bytes, &mut body)?;
+    Ok(body)
+}
+
+#[cfg(not(windows))]
+fn http_get_capped(
+    _url: &str,
+    _accept: &str,
+    _max_bytes: u64,
+) -> Result<Vec<u8>, UpdateError> {
+    Err(UpdateError::Network(
+        pick(
+            "cek pembaruan hanya tersedia pada build Windows",
+            "update checks are only available on Windows builds",
+        )
+        .to_string(),
+    ))
+}
+
+/// Stream a download straight to `file` under a hard byte cap. The
+/// body is never held whole in memory.
+#[cfg(windows)]
+fn http_download_to_file(
+    url: &str,
+    accept: &str,
+    file: &mut std::fs::File,
+    max_bytes: u64,
+) -> Result<u64, UpdateError> {
+    http_follow(url, accept, max_bytes, file)
+}
+
+#[cfg(not(windows))]
+fn http_download_to_file(
+    _url: &str,
+    _accept: &str,
+    _file: &mut std::fs::File,
+    _max_bytes: u64,
+) -> Result<u64, UpdateError> {
+    Err(UpdateError::Network(
+        pick(
+            "cek pembaruan hanya tersedia pada build Windows",
+            "update checks are only available on Windows builds",
+        )
+        .to_string(),
+    ))
+}
+
+#[cfg(windows)]
+fn http_follow(
+    url: &str,
+    accept: &str,
+    max_bytes: u64,
+    sink: &mut dyn HttpSink,
+) -> Result<u64, UpdateError> {
+    // The initial URL is allowlisted too, not only redirect hops.
+    validate_download_url(url)?;
     let mut current_url = url.to_string();
     // Maksimal 5 hop redirect manual, masing-masing divalidasi.
     for _hop in 0..=5 {
         let mut last_failure: Option<WinHttpFailure> = None;
         let mut response = None;
         for (attempt, proxy) in ProxyMode::FALLBACK_ORDER.iter().enumerate() {
-            match http_get_once(&current_url, accept, *proxy) {
+            sink.reset()?;
+            match http_get_once(&current_url, accept, *proxy, max_bytes, sink) {
                 Ok(result) => {
                     response = Some(result);
                     break;
@@ -1146,7 +1929,7 @@ fn http_get(url: &str, accept: &str) -> Result<Vec<u8>, UpdateError> {
                 }
             }
         }
-        let (status, location, body) = match response {
+        let (status, location, written) = match response {
             Some(result) => result,
             None => {
                 return Err(UpdateError::Network(
@@ -1160,7 +1943,7 @@ fn http_get(url: &str, accept: &str) -> Result<Vec<u8>, UpdateError> {
         };
         let (host, _) = split_https_url(&current_url).unwrap_or_default();
         match status {
-            200 => return Ok(body),
+            200 => return Ok(written),
             301 | 302 | 303 | 307 | 308 => {
                 let location = location.ok_or_else(|| {
                     UpdateError::Unexpected(format!(
@@ -1178,9 +1961,6 @@ fn http_get(url: &str, accept: &str) -> Result<Vec<u8>, UpdateError> {
                 )));
             }
             404 => {
-                // Dibedakan sebagai NotFound agar check_for_update
-                // dapat menenangkan 404 releases/latest kanal stable;
-                // jalur unduhan aset tetap memperlakukannya error.
                 return Err(UpdateError::NotFound(format!(
                     "HTTP 404 {} {host}: {}",
                     pick("dari", "from"),
@@ -1209,7 +1989,9 @@ fn http_get_once(
     url: &str,
     accept: &str,
     proxy: ProxyMode,
-) -> Result<(u32, Option<String>, Vec<u8>), WinHttpFailure> {
+    max_bytes: u64,
+    sink: &mut dyn HttpSink,
+) -> Result<(u32, Option<String>, u64), WinHttpFailure> {
     use windows::Win32::Foundation::GetLastError;
     use windows::Win32::Networking::WinHttp::*;
     use windows::core::PCWSTR;
@@ -1344,36 +2126,52 @@ fn http_get_once(
             None
         };
 
-        let mut body = Vec::new();
-        let mut buffer = [0u8; 16_384];
-        loop {
-            let mut read: u32 = 0;
-            WinHttpReadData(
-                request.0,
-                buffer.as_mut_ptr() as *mut core::ffi::c_void,
-                buffer.len() as u32,
-                &mut read,
-            )
-            .map_err(|error| failure("WinHttpReadData", error))?;
-            if read == 0 {
-                break;
-            }
-            body.extend_from_slice(&buffer[..read as usize]);
-            if body.len() as u64 > MAX_DOWNLOAD_BYTES {
-                return Err(WinHttpFailure {
-                    step: "WinHttpReadData",
-                    proxy,
-                    hresult: None,
-                    win32_code: None,
-                    message: pick(
-                        "unduhan melebihi batas 128 MB; dibatalkan",
-                        "download exceeds the 128 MB limit; cancelled",
-                    )
-                    .to_string(),
-                });
+        // Only a 200 body reaches the sink. Redirect and error
+        // bodies are dropped with the connection, so a streamed
+        // download file never contains a redirect page.
+        let mut written: u64 = 0;
+        if status == 200 {
+            let mut buffer = [0u8; 16_384];
+            loop {
+                let mut read: u32 = 0;
+                WinHttpReadData(
+                    request.0,
+                    buffer.as_mut_ptr() as *mut core::ffi::c_void,
+                    buffer.len() as u32,
+                    &mut read,
+                )
+                .map_err(|error| failure("WinHttpReadData", error))?;
+                if read == 0 {
+                    break;
+                }
+                written += read as u64;
+                if written > max_bytes {
+                    return Err(WinHttpFailure {
+                        step: "WinHttpReadData",
+                        proxy,
+                        hresult: None,
+                        win32_code: None,
+                        message: format!(
+                            "{} ({} MB)",
+                            pick(
+                                "unduhan melebihi batas ukuran; dibatalkan",
+                                "download exceeds the size limit; cancelled",
+                            ),
+                            max_bytes / (1024 * 1024)
+                        ),
+                    });
+                }
+                sink.write_chunk(&buffer[..read as usize])
+                    .map_err(|error| WinHttpFailure {
+                        step: "HttpSink",
+                        proxy,
+                        hresult: None,
+                        win32_code: None,
+                        message: error.to_string(),
+                    })?;
             }
         }
-        Ok((status, location, body))
+        Ok((status, location, written))
     }
 }
 
@@ -1413,17 +2211,6 @@ fn query_location_header(
         let text = String::from_utf16_lossy(&buffer[..units]);
         Ok(Some(text.trim_end_matches('\0').to_string()))
     }
-}
-
-#[cfg(not(windows))]
-fn http_get(_url: &str, _accept: &str) -> Result<Vec<u8>, UpdateError> {
-    Err(UpdateError::Network(
-        pick(
-            "cek pembaruan hanya tersedia pada build Windows",
-            "update checks are only available on Windows builds",
-        )
-        .to_string(),
-    ))
 }
 
 fn split_https_url(url: &str) -> Option<(String, String)> {
@@ -2027,6 +2814,121 @@ mod rc12_hash_tests {
         std::fs::write(&app, b"x").unwrap();
         let err = run_update_helper_with_hash(&setup, &app, "").unwrap_err();
         assert!(err.contains("SHA-256"), "pesan: {err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod audit_updater_tests {
+    use super::*;
+
+    #[test]
+    fn release_notes_tag_name_is_not_a_release() {
+        let json = r#"[{"tag_name":"v2.0.0-rc15","name":"RC15","draft":false,"prerelease":true,
+          "body":"see \"tag_name\": \"v9.9.9\" in the notes",
+          "assets":[{"name":"LukeCapture-v2.0.0-rc15-windows-x64.exe",
+                      "browser_download_url":"https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc15/LukeCapture-v2.0.0-rc15-windows-x64.exe"}]}]"#;
+        let releases = parse_releases(json);
+        assert_eq!(releases.len(), 1);
+        assert_eq!(releases[0].tag, "v2.0.0-rc15");
+        assert!(releases[0].portable_asset().is_some());
+        assert!(parse_releases("not json").is_empty());
+        assert!(parse_releases(&"[".repeat(200)).is_empty());
+    }
+
+    #[test]
+    fn asset_names_must_match_version_and_be_unique() {
+        let mut release = Release {
+            tag: "v2.0.0-rc15".to_string(),
+            version: Version::parse("2.0.0-rc15").unwrap(),
+            prerelease: true,
+            assets: vec![
+                ReleaseAsset {
+                    name: "LukeCapture-v2.0.0-rc14-windows-x64-setup.exe".to_string(),
+                    download_url: "https://github.com/x".to_string(),
+                },
+                ReleaseAsset {
+                    name: "SHA256SUMS-v2.0.0-rc14.txt".to_string(),
+                    download_url: "https://github.com/y".to_string(),
+                },
+            ],
+        };
+        assert!(release.setup_asset().is_none());
+        assert!(release.checksums_asset().is_none());
+        release.assets.push(ReleaseAsset {
+            name: "LukeCapture-v2.0.0-rc15-windows-x64-setup.exe".to_string(),
+            download_url: "https://github.com/a".to_string(),
+        });
+        assert!(release.setup_asset().is_some());
+        release.assets.push(ReleaseAsset {
+            name: "LukeCapture-v2.0.0-rc15-windows-x64-setup.exe".to_string(),
+            download_url: "https://github.com/b".to_string(),
+        });
+        assert!(release.setup_asset().is_none(), "duplicate asset is ambiguous");
+    }
+
+    #[test]
+    fn initial_download_url_allowlist() {
+        assert!(validate_download_url(
+            "https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc15/x.exe"
+        )
+        .is_ok());
+        assert!(validate_download_url(
+            "https://api.github.com/repos/lukmannurh/Luke-Capture/releases?per_page=20"
+        )
+        .is_ok());
+        for bad in [
+            "https://evil.example.com/lukmannurh/Luke-Capture/releases/download/v1/x.exe",
+            "https://github.com/other/repo/releases/download/v1/x.exe",
+            "http://github.com/lukmannurh/Luke-Capture/releases/download/v1/x.exe",
+            "https://objects.githubusercontent.com/x.exe",
+        ] {
+            assert!(validate_download_url(bad).is_err(), "{bad}");
+        }
+        assert!(!redirect_host_allowed("raw.githubusercontent.com"));
+        assert!(!redirect_host_allowed("user-images.githubusercontent.com"));
+    }
+
+    #[test]
+    fn run_value_ownership() {
+        let app = Path::new(r"C:\Users\u\AppData\Local\Programs\LukeCapture\LukeCapture.exe");
+        assert_eq!(
+            run_value_target(r"C:\Program Files\Luke Capture\LukeCapture.exe --tray")
+                .as_deref(),
+            Some(r"C:\Program Files\Luke Capture\LukeCapture.exe")
+        );
+        assert!(run_value_should_remove(
+            &format!("\"{}\" --tray", app.display()),
+            app,
+            |_| true
+        ));
+        assert!(run_value_should_remove(
+            r#""C:\dummy\LukeCapture.exe" --tray"#,
+            app,
+            |_| false
+        ));
+        assert!(!run_value_should_remove(
+            r"C:\Windows\System32\notepad.exe",
+            app,
+            |_| true
+        ));
+        assert!(!run_value_should_remove(r"C:\Other\Other.exe", app, |_| false));
+    }
+
+    #[test]
+    fn detect_install_kind_requires_inno_dat_pair() {
+        let dir = std::env::temp_dir().join(format!(
+            "luke-capture-kind-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("LukeCapture.exe");
+        std::fs::write(&exe, b"MZ").unwrap();
+        std::fs::write(dir.join("unins000.exe"), b"MZ").unwrap();
+        assert_eq!(detect_install_kind(&exe), InstallKind::Portable);
+        std::fs::write(dir.join("unins000.dat"), b"dat").unwrap();
+        assert_eq!(detect_install_kind(&exe), InstallKind::Installer);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

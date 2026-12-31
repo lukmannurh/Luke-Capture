@@ -23,16 +23,50 @@
   </p>
 </div>
 
-> **Status:** v2.0.0-rc14 is a pre-release. It is not code-signed yet. CI on
-> `windows-latest` passes build, `cargo fmt --check`, the i18n string check,
-> `clippy -D warnings`, 263 unit tests, 4 integration tests, the MSI and Inno
-> Setup installers, and an in-place upgrade from RC10. The same binary was also
-> driven under Wine 9.0 on Linux for the checks that need no Windows graphics
-> stack: capture, overlay, editor, CLI flags, installer and uninstaller. A
-> physical run on Windows 10 LTSC (Core i3 Gen 2) is still open; see
+> **Status:** the source tree is v2.0.0-rc15; the latest published
+> pre-release is v2.0.0-rc14 (download links below). Builds are not
+> code-signed yet. CI on `windows-latest` passes build,
+> `cargo fmt --check`, the i18n string check, `clippy -D warnings`, the
+> unit tests, the MSI and Inno Setup installers, and an in-place upgrade
+> from RC10. The binary was also driven under Wine on Linux for the
+> checks that need no Windows graphics stack. A physical run on
+> Windows 10 LTSC (Core i3 Gen 2) is still open; see
 > [TESTING-CHECKLIST.md](TESTING-CHECKLIST.md).
 
-### What changed in this pre-release (rc14)
+### What changed in rc15 (unreleased)
+
+- **Updater hardening:** downloads stream to a uniquely named file under a
+  hard size cap instead of loading into RAM; the initial download URL and
+  every redirect hop are allowlisted to official GitHub release hosts;
+  release JSON is parsed structurally, so a `tag_name` inside release
+  notes cannot fake a release; asset names must match the release version
+  exactly and duplicates are rejected; the portable swap verifies the
+  staged SHA-256 in the helper and rolls back to the previous exe if the
+  new one cannot start. An MSI installation is detected and never
+  portable-swapped.
+- **Installer ownership:** Inno `AppMutex` covers the Hub as well as the
+  tray, so silent updates close the app instead of aborting. Both
+  uninstallers remove `Run\LukeCapture` only when it belongs to this
+  installation. Inno and MSI refuse to install over each other, keeping
+  one Apps & features entry.
+- **Config:** UTF-16 (Notepad) config files decode; a zero-byte config is
+  reported corrupt with a backup instead of silently defaulting; saves use
+  a unique temp file with fsync and never delete the old config first;
+  unknown keys are backed up before a save; dead keys
+  `filename_pattern`/`cleanup_temp_files` were removed.
+- **CLI:** exact argument counts for every mode (extra arguments are
+  rejected), `--delay` only before a capture mode, `--help` in both
+  languages with the real required arguments, and non-Unicode arguments
+  no longer panic.
+- **i18n checker:** wrapped calls no longer exempt a leaked literal next
+  to them, two statements on one line are checked separately, `concat!`
+  fragments are joined, canvas `painter.text` is checked, and the audit
+  probes run in CI as `--self-test`.
+- **PE hardening:** the release build links ASLR, DEP and Control Flow
+  Guard flags, and CI verifies the DLL characteristics in the binary.
+
+<details>
+<summary>Earlier: what changed in rc14</summary>
 
 - **Hold Ctrl while dragging** to lock a draft shape: lines and arrows snap to
   45-degree steps with a fixed length, rectangles and ellipses become square.
@@ -59,6 +93,8 @@
   `explorer /select` path is quoted.
 - Temporary-file sweep covers `*.partial.mp4`, `*.partial.gif`, and
   `.luke-backup`.
+
+</details>
 
 <details>
 <summary>Earlier: what changed in rc12</summary>
@@ -96,7 +132,7 @@ background after you close the app.
   <img src="assets/screenshot-hub.png" alt="Luke Capture Control Hub window on Windows" width="720">
 </div>
 
-Control Hub on Windows, `v2.0.0-rc14` build. Closing this window ends the process; the app does not sit in the tray unless you enable it.
+Control Hub on Windows, `v2.0.0-rc14` build (latest published pre-release). Closing this window ends the process; the app does not sit in the tray unless you enable it.
 
 ## Features
 
@@ -186,14 +222,15 @@ extract the ZIP and run `LukeCapture.exe`.
 CLI modes: `--hub` (add `--settings` to open Settings directly), `--tray`,
 `--overlay`, `--fullscreen`, `--monitor N`, `--window N`, `--editor file`,
 `--record`, `--video-editor file.mp4`, `--list-monitors`, `--list-windows`,
-`--delay <seconds>` before any capture mode,
-`--version`, `--self-check`, `--check-update [stable|pre-release]` (checks
-only, never installs). An unknown flag exits with an error on stderr and a
-non-zero exit code, without a GUI dialog.
+`--delay <seconds>` before a capture mode, `--version`, `--self-check`,
+`--check-update [stable|pre-release]` (checks only, never installs).
+`--help` lists every mode with its arguments, in the interface language.
+An unknown flag or an unexpected extra argument exits with an error on
+stderr and a non-zero exit code, without a GUI dialog.
 
 ## Building from source
 
-Windows with the MSVC toolchain and Rust stable:
+Windows with the MSVC toolchain and Rust 1.95 (the pinned CI toolchain):
 
 ```powershell
 cargo build --release --locked --target x86_64-pc-windows-msvc

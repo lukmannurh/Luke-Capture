@@ -56,6 +56,8 @@ pub struct WasapiCapture {
     /// RefCell karena `read_normalized_status` meminjam &self dan
     /// capture ini memang hanya dipakai satu thread.
     resampler: std::cell::RefCell<StatefulResampler>,
+    /// Channel mask from WAVEFORMATEXTENSIBLE, when reported.
+    channel_mask: Option<u32>,
     /// B08-N3: guard COM thread audio; dideklarasikan terakhir
     /// agar drop sesudah client/capture (urutan field).
     _com: ComGuard,
@@ -356,19 +358,39 @@ impl WasapiCapture {
                     ],
                 ));
             }
-            // WAVEFORMATEXTENSIBLE: SubFormat + valid bits sesudah cbSize.
-            let (subformat_tag, valid_bits) = if format_tag == 0xFFFE && cb_size >= 22 {
-                let extensible = std::ptr::read_unaligned(mix.0 as *const WAVEFORMATEXTENSIBLE);
-                let sub = extensible.SubFormat;
-                let tag = if (sub.data2, sub.data3, sub.data4) == SUBFORMAT_TAIL {
-                    Some(sub.data1)
+            // WAVEFORMATEXTENSIBLE: SubFormat, valid bits, and
+            // the channel mask. The mask names each speaker
+            // position, so the downmix does not guess the
+            // layout from the channel count alone. A mask of
+            // zero means the device did not specify positions.
+            let (subformat_tag, valid_bits, channel_mask) =
+                if format_tag == 0xFFFE && cb_size >= 22 {
+                    let extensible =
+                        std::ptr::read_unaligned(mix.0 as *const WAVEFORMATEXTENSIBLE);
+                    let sub = extensible.SubFormat;
+                    let tag = if (sub.data2, sub.data3, sub.data4) == SUBFORMAT_TAIL {
+                        Some(sub.data1)
+                    } else {
+                        None
+                    };
+                    let mask = extensible.dwChannelMask;
+                    (
+                        tag,
+                        extensible.Samples.wValidBitsPerSample,
+                        if mask == 0 { None } else { Some(mask) },
+                    )
                 } else {
-                    None
+                    (None, container_bits, None)
                 };
-                (tag, extensible.Samples.wValidBitsPerSample)
-            } else {
-                (None, container_bits)
-            };
+            if let Some(mask) = channel_mask {
+                if mask.count_ones() as u16 != format.channels {
+                    crate::logging::log(&tr_format(
+                        "Mask channel audio 0x{} tidak cocok dengan {} channel; memakai urutan channel standar",
+                        "Audio channel mask 0x{} does not match {} channels; using the standard channel order",
+                        &[&format!("{mask:08X}"), &format.channels.to_string()],
+                    ));
+                }
+            }
             let sample_format =
                 classify_wasapi_format(format_tag, subformat_tag, container_bits, valid_bits)
             .ok_or_else(|| {
@@ -454,7 +476,11 @@ impl WasapiCapture {
                 format,
                 sample_format,
                 block_align,
-                resampler: std::cell::RefCell::new(StatefulResampler::new(format)),
+                resampler: std::cell::RefCell::new(StatefulResampler::with_channel_mask(
+                    format,
+                    channel_mask,
+                )),
+                channel_mask,
                 _com: com,
                 _not_send: std::marker::PhantomData,
             })
@@ -467,6 +493,10 @@ impl WasapiCapture {
 
     pub fn sample_format(&self) -> PcmSampleFormat {
         self.sample_format
+    }
+
+    pub fn channel_mask(&self) -> Option<u32> {
+        self.channel_mask
     }
 
     /// Sample ternormalisasi 48 kHz stereo f32. Kosong berarti belum ada

@@ -501,7 +501,10 @@ impl SingleInstance {
                 },
             )?
         };
+        // SAFETY: reading the last-error of the CreateMutexW
+        // call directly above, on this thread.
         if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+            // SAFETY: handle created above, closed exactly once.
             unsafe {
                 let _ = CloseHandle(handle);
             }
@@ -567,6 +570,8 @@ unsafe extern "system" fn monitor_enum_proc(
     let monitors = unsafe { &mut *(data.0 as *mut Vec<MonitorInfo>) };
     let mut info = MONITORINFOEXW::default();
     info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+    // SAFETY: monitor handle from the OS callback; info struct
+    // has cbSize set and lives for the synchronous call.
     let ok = unsafe { GetMonitorInfoW(monitor, &mut info.monitorInfo) };
     if ok.as_bool() {
         let mut dpi_x = 96;
@@ -704,8 +709,21 @@ struct Palette {
     text: eframe::egui::Color32,
     secondary: eframe::egui::Color32,
     teal: eframe::egui::Color32,
+    /// Fill for primary buttons: white label text stays >= 4.5:1
+    /// in both themes (the bright dark-theme teal only reached
+    /// 2.49:1 under white text).
+    primary: eframe::egui::Color32,
     red: eframe::egui::Color32,
     green: eframe::egui::Color32,
+    /// Warning/FAILED text: amber dark enough for the light
+    /// theme, bright enough for the dark theme.
+    amber: eframe::egui::Color32,
+}
+
+/// Warning text colour for the active theme (WCAG-checked in
+/// the palette tests).
+pub(crate) fn warning_color(dark: bool) -> eframe::egui::Color32 {
+    palette(dark).amber
 }
 
 fn palette(dark: bool) -> Palette {
@@ -714,23 +732,31 @@ fn palette(dark: bool) -> Palette {
         Palette {
             bg: Color32::from_rgb(0x11, 0x13, 0x17),
             card: Color32::from_rgb(0x1B, 0x1F, 0x26),
-            border: Color32::from_rgb(0x30, 0x36, 0x3D),
+            // Component border >= 3:1 against card (was 1.35:1).
+            border: Color32::from_rgb(0x6E, 0x7A, 0x8A),
             text: Color32::from_rgb(0xF3, 0xF4, 0xF6),
             secondary: Color32::from_rgb(0xCB, 0xD5, 0xE1),
             teal: Color32::from_rgb(0x14, 0xB8, 0xA6),
-            red: Color32::from_rgb(0xDC, 0x26, 0x26),
+            primary: Color32::from_rgb(0x0F, 0x76, 0x6E),
+            // Small red text on dark bg (was 3.85:1).
+            red: Color32::from_rgb(0xF8, 0x71, 0x71),
             green: Color32::from_rgb(0x22, 0xC5, 0x5E),
+            amber: Color32::from_rgb(0xFB, 0xBF, 0x24),
         }
     } else {
         Palette {
             bg: Color32::from_rgb(0xF5, 0xF6, 0xF8),
             card: Color32::from_rgb(0xFF, 0xFF, 0xFF),
-            border: Color32::from_rgb(0xD0, 0xD7, 0xDE),
+            // Component border >= 3:1 against card (was 1.45:1).
+            border: Color32::from_rgb(0x7C, 0x87, 0x96),
             text: Color32::from_rgb(0x11, 0x18, 0x27),
             secondary: Color32::from_rgb(0x37, 0x41, 0x51),
             teal: Color32::from_rgb(0x0F, 0x76, 0x6E),
+            primary: Color32::from_rgb(0x0F, 0x76, 0x6E),
             red: Color32::from_rgb(0xDC, 0x26, 0x26),
             green: Color32::from_rgb(0x16, 0x65, 0x2D),
+            // FAILED/warning amber on white (was 1.99:1).
+            amber: Color32::from_rgb(0xB4, 0x53, 0x09),
         }
     }
 }
@@ -843,11 +869,99 @@ fn hub_page_position(ctx: &eframe::egui::Context, inner_size: [f32; 2]) -> [f32;
     ]
 }
 
+/// Whether Windows itself is in dark mode, read live from the
+/// Personalize key so "system" theme follows a Windows theme
+/// change without restarting (S0882/S0884). Missing value (older
+/// Windows) counts as light.
+pub(crate) fn system_prefers_dark() -> bool {
+    use windows::Win32::System::Registry::{
+        HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW,
+    };
+    let mut value: u32 = 1;
+    let mut bytes = std::mem::size_of::<u32>() as u32;
+    // SAFETY: HKCU read of one DWORD into a stack buffer whose
+    // size is passed explicitly; names are null-terminated.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+            w!("AppsUseLightTheme"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut value as *mut u32 as *mut core::ffi::c_void),
+            Some(&mut bytes),
+        )
+    };
+    status.is_ok() && value == 0
+}
+
+/// Windows high-contrast (forced colors) state via
+/// SystemParametersInfoW(SPI_GETHIGHCONTRAST).
+fn high_contrast_active() -> bool {
+    // HIGHCONTRASTW layout from winuser.h; the windows crate
+    // feature for it is not enabled, declared like comdlg32.
+    #[repr(C)]
+    struct HighContrastW {
+        cb_size: u32,
+        flags: u32,
+        default_scheme: *mut u16,
+    }
+    #[link(name = "user32")]
+    // SAFETY: FFI declaration matching the documented Win32 ABI.
+    unsafe extern "system" {
+        fn SystemParametersInfoW(
+            action: u32,
+            param: u32,
+            value: *mut core::ffi::c_void,
+            win_ini: u32,
+        ) -> i32;
+    }
+    const SPI_GETHIGHCONTRAST: u32 = 0x0042;
+    const HCF_HIGHCONTRASTON: u32 = 0x0000_0001;
+    let mut info = HighContrastW {
+        cb_size: std::mem::size_of::<HighContrastW>() as u32,
+        flags: 0,
+        default_scheme: std::ptr::null_mut(),
+    };
+    // SAFETY: stack struct with cbSize set; the call only writes
+    // flags/default_scheme, nothing is retained afterwards.
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETHIGHCONTRAST,
+            info.cb_size,
+            &mut info as *mut HighContrastW as *mut core::ffi::c_void,
+            0,
+        )
+    };
+    ok != 0 && info.flags & HCF_HIGHCONTRASTON != 0
+}
+
 /// Applies the RC5 type scale (title 19, body/button 14, primary 15
 /// semibold, caption 12 minimum — nothing below 12) and palette.
 /// Segoe UI is the Windows system sans egui picks up via `system_fonts`.
 pub(crate) fn apply_design(ctx: &eframe::egui::Context, dark: bool) {
     use eframe::egui::{CornerRadius, FontFamily, FontId, Stroke, TextStyle, Visuals};
+    if high_contrast_active() {
+        // Windows forced-colors/high-contrast: keep egui's plain
+        // high-contrast visuals instead of overriding them with
+        // the brand palette (S0898). Type scale still applies.
+        ctx.set_visuals(if dark {
+            Visuals::dark()
+        } else {
+            Visuals::light()
+        });
+        ctx.all_styles_mut(|style| {
+            style.text_styles.insert(
+                TextStyle::Body,
+                FontId::new(14.0, FontFamily::Proportional),
+            );
+            style.text_styles.insert(
+                TextStyle::Small,
+                FontId::new(12.0, FontFamily::Proportional),
+            );
+        });
+        return;
+    }
     let colors = palette(dark);
     let mut visuals = if dark {
         Visuals::dark()
@@ -860,7 +974,14 @@ pub(crate) fn apply_design(ctx: &eframe::egui::Context, dark: bool) {
     visuals.faint_bg_color = colors.card;
     visuals.override_text_color = Some(colors.text);
     visuals.hyperlink_color = colors.teal;
-    visuals.selection.bg_fill = colors.teal;
+    // Selection: tinted fill with the theme text colour on top,
+    // instead of bright teal under near-white text (2.26:1).
+    visuals.selection.bg_fill = if dark {
+        eframe::egui::Color32::from_rgb(0x13, 0x4E, 0x4A)
+    } else {
+        eframe::egui::Color32::from_rgb(0x99, 0xF6, 0xE4)
+    };
+    visuals.selection.stroke = Stroke::new(1.0, colors.text);
     visuals.widgets.noninteractive.bg_fill = colors.card;
     visuals.widgets.noninteractive.weak_bg_fill = colors.card;
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, colors.border);
@@ -875,7 +996,8 @@ pub(crate) fn apply_design(ctx: &eframe::egui::Context, dark: bool) {
     // disabled = alpha tegas 0,38. Tombol manual hub_button
     // menggambar state yang sama persis (Button::fill bawaan egui
     // menimpa hover, jadi tidak dipakai untuk tombol utama).
-    visuals.disabled_alpha = 0.38;
+    // Disabled controls stay identifiable (0.38 was too faint).
+    visuals.disabled_alpha = 0.55;
     // RC12: isi bagian track yang sudah dilewati memakai warna teal,
     // supaya posisi seek dan volume terbaca di tema terang maupun gelap.
     visuals.slider_trailing_fill = true;
@@ -944,6 +1066,80 @@ static HOTKEY_CONFLICTS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(V
 const WM_HOTKEY_RELOAD: u32 = WM_APP + 77;
 const WM_HOTKEY_RETRY: u32 = WM_APP + 78;
 
+/// Per-source state of the Pre-Record level meter. The badge
+/// must never claim ON before the device actually opened, after
+/// a mid-session read failure, or while silently running on a
+/// fallback device (S0505-S0508).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum AudioSourceState {
+    Opening,
+    Live,
+    Failed,
+    Fallback,
+}
+
+impl AudioSourceState {
+    fn to_u32(self) -> u32 {
+        match self {
+            Self::Opening => 0,
+            Self::Live => 1,
+            Self::Failed => 2,
+            Self::Fallback => 3,
+        }
+    }
+
+    fn from_u32(value: u32) -> Self {
+        match value {
+            1 => Self::Live,
+            2 => Self::Failed,
+            3 => Self::Fallback,
+            _ => Self::Opening,
+        }
+    }
+}
+
+/// Live controls for the level-meter thread, updated by the UI
+/// on every Pre-Record frame.
+struct LevelControls {
+    mic_enabled: AtomicBool,
+    system_enabled: AtomicBool,
+    mic_gain_bits: AtomicU32,
+    mic_muted: AtomicBool,
+    mic_agc: AtomicBool,
+    system_gain_bits: AtomicU32,
+    system_muted: AtomicBool,
+    mic_state: AtomicU32,
+    system_state: AtomicU32,
+}
+
+impl Default for LevelControls {
+    fn default() -> Self {
+        Self {
+            mic_enabled: AtomicBool::new(true),
+            system_enabled: AtomicBool::new(true),
+            mic_gain_bits: AtomicU32::new(1.0f32.to_bits()),
+            mic_muted: AtomicBool::new(false),
+            mic_agc: AtomicBool::new(false),
+            system_gain_bits: AtomicU32::new(1.0f32.to_bits()),
+            system_muted: AtomicBool::new(false),
+            mic_state: AtomicU32::new(AudioSourceState::Opening.to_u32()),
+            system_state: AtomicU32::new(AudioSourceState::Opening.to_u32()),
+        }
+    }
+}
+
+impl LevelControls {
+    fn mic_gain(&self) -> f32 {
+        f32::from_bits(self.mic_gain_bits.load(Ordering::Relaxed)).clamp(0.0, 3.0)
+    }
+
+    fn system_gain(&self) -> f32 {
+        // Config values above the 150% cap are clamped here too
+        // (S0513), not only in the slider.
+        f32::from_bits(self.system_gain_bits.load(Ordering::Relaxed)).clamp(0.0, 1.5)
+    }
+}
+
 struct HubApp {
     view: HubView,
     config: Config,
@@ -969,7 +1165,13 @@ struct HubApp {
     /// saat layar rekam dibuka.
     mic_devices: Vec<crate::audio::windows::AudioDeviceInfo>,
     loopback_devices: Vec<crate::audio::windows::AudioDeviceInfo>,
-    devices_loaded: bool,
+    devices_loaded_at: Option<std::time::Instant>,
+    /// Live VU controls shared with the level-meter thread:
+    /// gain/mute/AGC/enabled changes apply without restarting
+    /// the meter (S0509-S0513), and per-source open state drives
+    /// the badges (S0505-S0508).
+    level_controls: Arc<LevelControls>,
+    system_dark_checked_at: Option<std::time::Instant>,
     /// Error buka mikrofon dari thread level (akses ditolak dll).
     mic_open_error: Arc<std::sync::Mutex<Option<String>>>,
     mic_signal_seen: Arc<AtomicBool>,
@@ -1145,7 +1347,10 @@ fn spawn_update_check(
                     );
                     set_status(message.clone());
                     if let Ok(mut slot) = up_to_date_dialog.lock() {
-                        *slot = Some(format!("⚠ {message}"));
+                        *slot = Some(format!(
+                            "{}: {message}",
+                            pick(lang, "Peringatan", "Warning")
+                        ));
                     }
                 } else if let Ok(mut slot) = status.lock() {
                     slot.clear();
@@ -1186,14 +1391,67 @@ impl HubApp {
         ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Close);
     }
 
+    /// Push the current Pre-Record audio settings into the live
+    /// controls the meter thread reads every iteration.
+    fn sync_level_controls(&self) {
+        let controls = &self.level_controls;
+        controls
+            .mic_enabled
+            .store(self.config.recording.microphone, Ordering::Relaxed);
+        controls
+            .system_enabled
+            .store(self.config.recording.system_audio, Ordering::Relaxed);
+        controls.mic_gain_bits.store(
+            crate::audio::mic_volume_percent_to_gain(
+                self.config.recording.microphone_volume_percent,
+            )
+            .to_bits(),
+            Ordering::Relaxed,
+        );
+        controls
+            .mic_muted
+            .store(self.config.recording.microphone_muted, Ordering::Relaxed);
+        controls
+            .mic_agc
+            .store(self.config.recording.microphone_agc, Ordering::Relaxed);
+        controls.system_gain_bits.store(
+            (self
+                .config
+                .recording
+                .system_volume_percent
+                .min(crate::audio::MAX_VOLUME_PERCENT) as f32
+                / 100.0)
+                .to_bits(),
+            Ordering::Relaxed,
+        );
+        controls
+            .system_muted
+            .store(self.config.recording.system_muted, Ordering::Relaxed);
+    }
+
     fn start_level_meter(&mut self) {
         if self.level_stop.is_some() {
             return;
         }
+        self.sync_level_controls();
         let stop = Arc::new(AtomicBool::new(false));
         self.level_stop = Some(stop.clone());
         self.level_started = Some(std::time::Instant::now());
         self.mic_signal_seen.store(false, Ordering::Relaxed);
+        // No stale values from a previous device/session: the
+        // Windows endpoint level and both VU peaks restart from
+        // unknown/zero (S0517/S0518).
+        self.mic_windows_level
+            .store(f32::NAN.to_bits(), Ordering::Relaxed);
+        self.mic_level.store(0.0f32.to_bits(), Ordering::Relaxed);
+        self.system_level
+            .store(0.0f32.to_bits(), Ordering::Relaxed);
+        self.level_controls
+            .mic_state
+            .store(AudioSourceState::Opening.to_u32(), Ordering::Relaxed);
+        self.level_controls
+            .system_state
+            .store(AudioSourceState::Opening.to_u32(), Ordering::Relaxed);
         if let Ok(mut slot) = self.mic_open_error.lock() {
             *slot = None;
         }
@@ -1202,101 +1460,210 @@ impl HubApp {
         let mic_open_error = self.mic_open_error.clone();
         let mic_signal_seen = self.mic_signal_seen.clone();
         let mic_windows_level = self.mic_windows_level.clone();
+        let controls = self.level_controls.clone();
         let microphone_device_id = self.config.recording.microphone_device_id.clone();
         let loopback_device_id = self.config.recording.loopback_device_id.clone();
-        let mic_gain = crate::audio::mic_volume_percent_to_gain(
-            self.config.recording.microphone_volume_percent,
-        );
-        let mic_muted = self.config.recording.microphone_muted;
-        let mic_agc_enabled = self.config.recording.microphone_agc;
-        let system_gain = self.config.recording.system_volume_percent as f32 / 100.0;
         self.level_join = Some(std::thread::spawn(move || {
-            // Level mic Windows untuk petunjuk <50% (RC9).
-            if let Some(level) =
-                crate::audio::windows::microphone_endpoint_volume(&microphone_device_id)
-            {
-                mic_windows_level.store(level.to_bits(), Ordering::Relaxed);
-            }
-            // Perangkat TERPILIH, sama dengan yang akan direkam
-            // (RC8 1.2); error buka dilaporkan, tidak ditelan.
-            let microphone = match crate::audio::windows::WasapiCapture::microphone_device(
-                &microphone_device_id,
-            ) {
-                Ok(capture) => Some(capture),
-                Err(error) => {
-                    crate::logging::log(&format!("level meter: mikrofon gagal dibuka: {error}"));
-                    // RC10: fallback mic default juga di Pre-Record.
-                    let fallback = if microphone_device_id.trim().is_empty() {
-                        None
-                    } else {
-                        crate::audio::windows::WasapiCapture::microphone_device("").ok()
-                    };
-                    if fallback.is_none()
-                        && let Ok(mut slot) = mic_open_error.lock()
-                    {
-                        *slot = Some(error);
-                    }
-                    fallback
-                }
-            };
-            let system = match crate::audio::windows::WasapiCapture::system_loopback_device(
-                &loopback_device_id,
-            ) {
-                Ok(capture) => Some(capture),
-                Err(error) => {
-                    crate::logging::log(&format!("level meter: loopback gagal dibuka: {error}"));
-                    None
-                }
-            };
+            // Devices open lazily, only while their toggle is ON,
+            // so the OS microphone indicator stays off for a
+            // disabled source (S0539). A failed open/read latches
+            // Failed and retries after 2 s, never claims Live.
+            let mut microphone: Option<crate::audio::windows::WasapiCapture> = None;
+            let mut system: Option<crate::audio::windows::WasapiCapture> = None;
+            let mut mic_retry_at: Option<std::time::Instant> = None;
+            let mut system_retry_at: Option<std::time::Instant> = None;
             let mut mic_peak = 0.0f32;
             let mut system_peak = 0.0f32;
             let mut mic_agc = crate::audio::MicAgc::new();
-            let mut last_windows_poll = std::time::Instant::now();
+            let mut last_windows_poll: Option<std::time::Instant> = None;
+            let retry_due = |at: Option<std::time::Instant>| {
+                at.is_none_or(|when| when <= std::time::Instant::now())
+            };
             while !stop.load(Ordering::Relaxed) {
-                // RC10: polling ulang level mic Windows tiap 2 detik.
-                if last_windows_poll.elapsed() >= std::time::Duration::from_secs(2) {
-                    last_windows_poll = std::time::Instant::now();
-                    if let Some(level) =
+                // Windows endpoint level poll (2 s); a missing
+                // endpoint clears the value instead of leaving a
+                // stale warning behind (S0518).
+                if last_windows_poll
+                    .is_none_or(|when| when.elapsed() >= std::time::Duration::from_secs(2))
+                {
+                    last_windows_poll = Some(std::time::Instant::now());
+                    let level =
                         crate::audio::windows::microphone_endpoint_volume(&microphone_device_id)
-                    {
-                        mic_windows_level.store(level.to_bits(), Ordering::Relaxed);
-                    }
+                            .unwrap_or(f32::NAN);
+                    mic_windows_level.store(level.to_bits(), Ordering::Relaxed);
                 }
-                if let Some(capture) = &microphone
-                    && let Ok(mut samples) = capture.read_normalized()
-                {
-                    // RC10: gain slider + AGC diterapkan ke VU,
-                    // sama seperti yang masuk encoder.
-                    if mic_agc_enabled && !mic_muted {
-                        mic_agc.process(&mut samples, mic_gain);
+                // --- microphone open/close follows the toggle ---
+                if controls.mic_enabled.load(Ordering::Relaxed) {
+                    if microphone.is_none() && retry_due(mic_retry_at) {
+                        match crate::audio::windows::WasapiCapture::microphone_device(
+                            &microphone_device_id,
+                        ) {
+                            Ok(capture) => {
+                                microphone = Some(capture);
+                                controls
+                                    .mic_state
+                                    .store(AudioSourceState::Live.to_u32(), Ordering::Relaxed);
+                                if let Ok(mut slot) = mic_open_error.lock() {
+                                    *slot = None;
+                                }
+                            }
+                            Err(error) => {
+                                crate::logging::log(&format!(
+                                    "level meter: mikrofon gagal dibuka: {error}"
+                                ));
+                                // Fallback to the Windows default,
+                                // but say so: badge shows FALLBACK
+                                // with a warning, not plain ON
+                                // (S0506).
+                                let fallback = if microphone_device_id.trim().is_empty() {
+                                    None
+                                } else {
+                                    crate::audio::windows::WasapiCapture::microphone_device("")
+                                        .ok()
+                                };
+                                match fallback {
+                                    Some(capture) => {
+                                        microphone = Some(capture);
+                                        controls.mic_state.store(
+                                            AudioSourceState::Fallback.to_u32(),
+                                            Ordering::Relaxed,
+                                        );
+                                        if let Ok(mut slot) = mic_open_error.lock() {
+                                            *slot = Some(
+                                                tr(
+                                                    "Mikrofon terpilih tidak tersedia; memakai mikrofon default Windows",
+                                                    "Selected microphone is unavailable; using the Windows default microphone",
+                                                )
+                                                .to_string(),
+                                            );
+                                        }
+                                    }
+                                    None => {
+                                        controls.mic_state.store(
+                                            AudioSourceState::Failed.to_u32(),
+                                            Ordering::Relaxed,
+                                        );
+                                        if let Ok(mut slot) = mic_open_error.lock() {
+                                            *slot = Some(error);
+                                        }
+                                        mic_retry_at = Some(
+                                            std::time::Instant::now()
+                                                + std::time::Duration::from_secs(2),
+                                        );
+                                    }
+                                }
+                            }
+                        }
                     }
-                    let peak = if mic_muted {
-                        0.0
-                    } else {
-                        (peak_of(&samples) * mic_gain).clamp(0.0, 1.0)
-                    };
-                    if peak > 0.0 {
-                        mic_signal_seen.store(true, Ordering::Relaxed);
-                    }
-                    mic_peak = peak.max(mic_peak * 0.82);
-                } else {
-                    mic_peak *= 0.82;
+                } else if microphone.is_some() {
+                    microphone = None;
+                    mic_retry_at = None;
+                    controls
+                        .mic_state
+                        .store(AudioSourceState::Opening.to_u32(), Ordering::Relaxed);
                 }
-                if let Some(capture) = &system
-                    && let Ok(samples) = capture.read_normalized()
-                {
-                    system_peak = (peak_of(&samples) * system_gain)
-                        .clamp(0.0, 1.0)
-                        .max(system_peak * 0.82);
-                } else {
-                    system_peak *= 0.82;
+                // --- system loopback, same rules ---
+                if controls.system_enabled.load(Ordering::Relaxed) {
+                    if system.is_none() && retry_due(system_retry_at) {
+                        match crate::audio::windows::WasapiCapture::system_loopback_device(
+                            &loopback_device_id,
+                        ) {
+                            Ok(capture) => {
+                                system = Some(capture);
+                                controls.system_state.store(
+                                    AudioSourceState::Live.to_u32(),
+                                    Ordering::Relaxed,
+                                );
+                            }
+                            Err(error) => {
+                                crate::logging::log(&format!(
+                                    "level meter: loopback gagal dibuka: {error}"
+                                ));
+                                controls.system_state.store(
+                                    AudioSourceState::Failed.to_u32(),
+                                    Ordering::Relaxed,
+                                );
+                                system_retry_at = Some(
+                                    std::time::Instant::now()
+                                        + std::time::Duration::from_secs(2),
+                                );
+                            }
+                        }
+                    }
+                } else if system.is_some() {
+                    system = None;
+                    system_retry_at = None;
+                    controls
+                        .system_state
+                        .store(AudioSourceState::Opening.to_u32(), Ordering::Relaxed);
+                }
+                // --- read + live gain/mute/AGC (S0509-S0513) ---
+                let mic_gain = controls.mic_gain();
+                let mic_muted = controls.mic_muted.load(Ordering::Relaxed);
+                match microphone.as_ref().map(|capture| capture.read_normalized()) {
+                    Some(Ok(mut samples)) => {
+                        if controls.mic_agc.load(Ordering::Relaxed) && !mic_muted {
+                            mic_agc.process(&mut samples, mic_gain);
+                        }
+                        let peak = if mic_muted {
+                            0.0
+                        } else {
+                            (peak_of(&samples) * mic_gain).clamp(0.0, 1.0)
+                        };
+                        if peak > 0.0 {
+                            mic_signal_seen.store(true, Ordering::Relaxed);
+                        }
+                        mic_peak = peak.max(mic_peak * 0.82);
+                    }
+                    Some(Err(error)) => {
+                        // Read failure mid-session: badge goes
+                        // FAILED at once, device reopens after
+                        // the retry delay (S0507).
+                        crate::logging::log(&format!(
+                            "level meter: baca mikrofon gagal: {error}"
+                        ));
+                        microphone = None;
+                        controls
+                            .mic_state
+                            .store(AudioSourceState::Failed.to_u32(), Ordering::Relaxed);
+                        if let Ok(mut slot) = mic_open_error.lock() {
+                            *slot = Some(error);
+                        }
+                        mic_retry_at =
+                            Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
+                        mic_peak *= 0.82;
+                    }
+                    None => mic_peak *= 0.82,
+                }
+                let system_gain = controls.system_gain();
+                let system_muted = controls.system_muted.load(Ordering::Relaxed);
+                match system.as_ref().map(|capture| capture.read_normalized()) {
+                    Some(Ok(samples)) => {
+                        let peak = if system_muted {
+                            0.0
+                        } else {
+                            (peak_of(&samples) * system_gain).clamp(0.0, 1.0)
+                        };
+                        system_peak = peak.max(system_peak * 0.82);
+                    }
+                    Some(Err(error)) => {
+                        crate::logging::log(&format!(
+                            "level meter: baca loopback gagal: {error}"
+                        ));
+                        system = None;
+                        controls
+                            .system_state
+                            .store(AudioSourceState::Failed.to_u32(), Ordering::Relaxed);
+                        system_retry_at =
+                            Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
+                        system_peak *= 0.82;
+                    }
+                    None => system_peak *= 0.82,
                 }
                 mic_level.store(mic_peak.to_bits(), Ordering::Relaxed);
                 system_level.store(system_peak.to_bits(), Ordering::Relaxed);
                 std::thread::sleep(std::time::Duration::from_millis(60));
             }
-            // RC11 B08-N3: tanpa uninit manual; ComGuard RAII di
-            // dalam WasapiCapture berpasangan sendiri saat drop.
             drop(microphone);
             drop(system);
         }));
@@ -1306,27 +1673,45 @@ impl HubApp {
         if let Some(stop) = self.level_stop.take() {
             stop.store(true, Ordering::Relaxed);
         }
-        // RC10: JoinHandle disimpan; thread lama selesai dulu
-        // agar tidak menimpa state thread baru.
+        // JoinHandle disimpan; thread lama selesai dulu agar
+        // tidak menimpa state thread baru.
         if let Some(join) = self.level_join.take() {
             let _ = join.join();
         }
         self.level_started = None;
+        // A later start (possibly another device) must not show
+        // the previous session's endpoint level or peaks.
+        self.mic_windows_level
+            .store(f32::NAN.to_bits(), Ordering::Relaxed);
+        self.mic_level.store(0.0f32.to_bits(), Ordering::Relaxed);
+        self.system_level
+            .store(0.0f32.to_bits(), Ordering::Relaxed);
     }
 
-    /// Muat daftar perangkat sekali saat Pre-Record dibuka.
+    /// Device lists refresh while Pre-Record is open, so a
+    /// microphone plugged in after opening appears without
+    /// leaving the screen (S0538). Enumeration is throttled.
     fn ensure_audio_devices(&mut self) {
-        if self.devices_loaded {
+        let stale = self
+            .devices_loaded_at
+            .is_none_or(|when| when.elapsed() >= std::time::Duration::from_secs(5));
+        if !stale {
             return;
         }
-        self.devices_loaded = true;
-        self.mic_devices = crate::audio::windows::list_audio_devices(true);
-        self.loopback_devices = crate::audio::windows::list_audio_devices(false);
-        crate::logging::log(&format!(
-            "perangkat audio: {} mikrofon, {} loopback",
-            self.mic_devices.len(),
-            self.loopback_devices.len()
-        ));
+        self.devices_loaded_at = Some(std::time::Instant::now());
+        let mic_devices = crate::audio::windows::list_audio_devices(true);
+        let loopback_devices = crate::audio::windows::list_audio_devices(false);
+        if mic_devices.len() != self.mic_devices.len()
+            || loopback_devices.len() != self.loopback_devices.len()
+        {
+            crate::logging::log(&format!(
+                "perangkat audio: {} mikrofon, {} loopback",
+                mic_devices.len(),
+                loopback_devices.len()
+            ));
+        }
+        self.mic_devices = mic_devices;
+        self.loopback_devices = loopback_devices;
     }
 
     /// Manual "Cek Pembaruan": persist settings first (channel/toggle),
@@ -1336,7 +1721,25 @@ impl HubApp {
         // bersihkan toast lama; klik Cek Update tidak boleh
         // memunculkan banner "Pengaturan berhasil disimpan".
         self.settings_toast = None;
-        self.save_all_quiet(true);
+        if !self.save_all_quiet(true) {
+            // Persisting channel/toggle failed: say so and do not
+            // continue the update on stale settings (S0894).
+            let lang = self.prefs.language.clone();
+            self.settings_toast = Some((
+                format!(
+                    "{}: {}",
+                    pick(
+                        &lang,
+                        "Pengaturan gagal disimpan, cek pembaruan dibatalkan",
+                        "Settings could not be saved, update check cancelled",
+                    ),
+                    self.status
+                ),
+                false,
+                std::time::Instant::now(),
+            ));
+            return;
+        }
         spawn_update_check(
             self.config.update_channel,
             true,
@@ -1537,11 +1940,12 @@ impl HubApp {
     }
 
     fn save_all(&mut self) {
-        self.save_all_quiet(false);
+        let _ = self.save_all_quiet(false);
     }
 
     /// `quiet=true`: simpan tanpa toast (jalur Cek Update).
-    fn save_all_quiet(&mut self, quiet: bool) {
+    /// Returns whether both files were written.
+    fn save_all_quiet(&mut self, quiet: bool) -> bool {
         self.config.recording.countdown_seconds = self.countdown_ui;
         // A capture/record process may have recorded a newer Save-As
         // folder while this Hub was open; never revert it from memory.
@@ -1606,6 +2010,7 @@ impl HubApp {
         } else {
             self.settings_toast = Some((self.status.clone(), success, std::time::Instant::now()));
         }
+        success
     }
 
     /// Gambar toast simpan pengaturan mengambang di viewport
@@ -1778,56 +2183,57 @@ fn peak_of(samples: &[f32]) -> f32 {
         .clamp(0.0, 1.0)
 }
 
-/// RC12 B04-N5: the badge must not claim ON when the device failed.
+/// The badge must not claim ON before the device opened, after
+/// a failure, or on a silent fallback (batch 11).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum MicBadgeState {
     Off,
+    Opening,
     Live,
     Failed,
+    Fallback,
 }
 
 impl MicBadgeState {
-    fn from_status(enabled: bool, open_error: Option<&str>) -> Self {
+    fn from_source(enabled: bool, state: AudioSourceState) -> Self {
         if !enabled {
             Self::Off
-        } else if open_error.is_some_and(|error| !error.trim().is_empty()) {
-            Self::Failed
         } else {
-            Self::Live
+            match state {
+                AudioSourceState::Opening => Self::Opening,
+                AudioSourceState::Live => Self::Live,
+                AudioSourceState::Failed => Self::Failed,
+                AudioSourceState::Fallback => Self::Fallback,
+            }
         }
     }
 }
 
-const AMBER: eframe::egui::Color32 = eframe::egui::Color32::from_rgb(0xF5, 0x9E, 0x0B);
-
-/// Badge dua status untuk aliran yang tidak punya status gagal sendiri
-/// (misalnya suara sistem).
-fn on_off_badge(ui: &mut eframe::egui::Ui, dark: bool, active: bool, language: &str) {
-    let state = if active {
-        MicBadgeState::Live
-    } else {
-        MicBadgeState::Off
-    };
-    badge(ui, dark, state, language);
-}
-
 fn badge(ui: &mut eframe::egui::Ui, dark: bool, state: MicBadgeState, language: &str) {
     let colors = palette(dark);
+    // Vector status dot (no glyph-font dependence) + label.
     let (label, color) = match state {
         MicBadgeState::Live => (pick(language, "AKTIF", "ON"), colors.green),
-        MicBadgeState::Failed => (pick(language, "GAGAL", "FAILED"), AMBER),
+        MicBadgeState::Opening => (pick(language, "MEMBUKA", "OPENING"), colors.secondary),
+        MicBadgeState::Failed => (pick(language, "GAGAL", "FAILED"), colors.amber),
+        MicBadgeState::Fallback => (pick(language, "CADANGAN", "FALLBACK"), colors.amber),
         MicBadgeState::Off => (pick(language, "MATI", "OFF"), colors.red),
     };
     eframe::egui::Frame::group(ui.style())
         .fill(colors.card)
         .stroke(eframe::egui::Stroke::new(1.0, color))
         .show(ui, |ui| {
-            ui.label(
-                eframe::egui::RichText::new(label)
-                    .size(12.0)
-                    .strong()
-                    .color(color),
-            );
+            ui.horizontal(|ui| {
+                let (rect, _) =
+                    ui.allocate_exact_size(eframe::egui::vec2(9.0, 9.0), eframe::egui::Sense::hover());
+                ui.painter().circle_filled(rect.center(), 4.0, color);
+                ui.label(
+                    eframe::egui::RichText::new(label)
+                        .size(12.0)
+                        .strong()
+                        .color(color),
+                );
+            });
         });
 }
 
@@ -2079,7 +2485,7 @@ pub(crate) fn hub_button_state(
     let pressed = enabled && response.is_pointer_button_down_on();
     let green = Color32::from_rgb(0x15, 0x80, 0x3D);
     let (base_fill, base_text, accent) = match kind {
-        1 => (colors.teal, Color32::WHITE, colors.teal),
+        1 => (colors.primary, Color32::WHITE, colors.primary),
         2 => (colors.card, colors.red, colors.red),
         3 => (green, Color32::WHITE, green),
         _ => (colors.card, colors.text, colors.teal),
@@ -2087,7 +2493,7 @@ pub(crate) fn hub_button_state(
     let (fill, text_color, border, border_width) = if !enabled {
         (
             colors.bg,
-            colors.secondary.gamma_multiply(0.45),
+            colors.secondary.gamma_multiply(0.65),
             colors.border.gamma_multiply(0.6),
             1.0,
         )
@@ -2100,7 +2506,9 @@ pub(crate) fn hub_button_state(
         (fill, base_text, accent, 1.5)
     } else if hovered {
         let fill = match kind {
-            1 | 3 => mix_color(base_fill, Color32::WHITE, 0.14),
+            // Darken on hover: lightening dropped white label
+            // text below 4.5:1 on the primary fill.
+            1 | 3 => mix_color(base_fill, Color32::BLACK, 0.12),
             2 => mix_color(colors.card, colors.red, 0.08),
             _ => colors.bg,
         };
@@ -2414,13 +2822,46 @@ fn volume_slider_row(
 /// lebar wrap-nya tidak dibatasi lebar kolom. Di sini lebar
 /// maksimum dikunci ke lebar tersedia dan mode wrap eksplisit.
 fn wrapped_warning_label(ui: &mut eframe::egui::Ui, color: eframe::egui::Color32, text: String) {
+    // Vector warning triangle instead of the U+26A0 glyph, whose
+    // rendering depends on the fallback font (S0886).
+    let text = text
+        .strip_prefix("\u{26a0} ")
+        .map(str::to_string)
+        .unwrap_or(text);
     let width = ui.available_width().max(80.0);
-    ui.scope(|ui| {
-        ui.set_max_width(width);
-        ui.add(
-            eframe::egui::Label::new(eframe::egui::RichText::new(text).size(12.5).color(color))
-                .wrap(),
+    ui.horizontal_top(|ui| {
+        let (rect, _) =
+            ui.allocate_exact_size(eframe::egui::vec2(16.0, 16.0), eframe::egui::Sense::hover());
+        let painter = ui.painter();
+        let top = eframe::egui::pos2(rect.center().x, rect.top() + 1.0);
+        let left = eframe::egui::pos2(rect.left() + 1.0, rect.bottom() - 1.0);
+        let right = eframe::egui::pos2(rect.right() - 1.0, rect.bottom() - 1.0);
+        painter.add(eframe::egui::Shape::convex_polygon(
+            vec![top, right, left],
+            color,
+            eframe::egui::Stroke::NONE,
+        ));
+        painter.line_segment(
+            [
+                eframe::egui::pos2(rect.center().x, rect.top() + 6.0),
+                eframe::egui::pos2(rect.center().x, rect.bottom() - 5.0),
+            ],
+            eframe::egui::Stroke::new(2.0, eframe::egui::Color32::WHITE),
         );
+        painter.circle_filled(
+            eframe::egui::pos2(rect.center().x, rect.bottom() - 3.0),
+            1.2,
+            eframe::egui::Color32::WHITE,
+        );
+        ui.scope(|ui| {
+            ui.set_max_width((width - 24.0).max(60.0));
+            ui.add(
+                eframe::egui::Label::new(
+                    eframe::egui::RichText::new(text).size(12.5).color(color),
+                )
+                .wrap(),
+            );
+        });
     });
 }
 
@@ -2929,6 +3370,9 @@ impl HubApp {
         let colors = palette(dark);
         let lang = self.prefs.language.clone();
         self.ensure_audio_devices();
+        // Slider/mute/AGC/toggle changes reach the VU thread on
+        // this frame, not only at meter start.
+        self.sync_level_controls();
         // Jarak vertikal rapat (4 px, bukan 8) di kedua kolom:
         // seluruh kontrol audio termasuk slider Volume suara
         // sistem terlihat tanpa scroll pada tinggi jendela
@@ -3009,7 +3453,7 @@ impl HubApp {
                 ),
                 (
                     "seimbang",
-                    pick(&lang, "Seimbang 1080p", "Balanced 1080p"),
+                    pick(&lang, "Seimbang (maks 1080p)", "Balanced (up to 1080p)"),
                     pick(
                         &lang,
                         "Keseimbangan kualitas dan beban",
@@ -3125,9 +3569,11 @@ impl HubApp {
                 .lock()
                 .ok()
                 .and_then(|slot| slot.clone());
-            let mic_badge = MicBadgeState::from_status(
+            let mic_badge = MicBadgeState::from_source(
                 self.config.recording.microphone,
-                mic_error.as_deref(),
+                AudioSourceState::from_u32(
+                    self.level_controls.mic_state.load(Ordering::Relaxed),
+                ),
             );
             ui.horizontal(|ui| {
                 ui.checkbox(
@@ -3151,7 +3597,9 @@ impl HubApp {
             // Peringatan mikrofon kosong/akses ditolak (RC8 1.2).
             // `mic_error` sudah dibaca di atas agar badge dan peringatan
             // memakai nilai yang sama.
-            if self.config.recording.microphone {
+            if self.config.recording.microphone
+                && matches!(mic_badge, MicBadgeState::Failed | MicBadgeState::Fallback)
+            {
                 if let Some(error) = mic_error {
                     wrapped_warning_label(
                         ui,
@@ -3172,7 +3620,7 @@ impl HubApp {
                 {
                     wrapped_warning_label(
                         ui,
-                        eframe::egui::Color32::from_rgb(0xB4, 0x53, 0x09),
+                        colors.amber,
                         pick(
                             &lang,
                             "⚠ Sinyal mikrofon kosong. Periksa pilihan perangkat di atas (mungkin perangkat virtual).",
@@ -3217,7 +3665,7 @@ impl HubApp {
             {
                 wrapped_warning_label(
                     ui,
-                    eframe::egui::Color32::from_rgb(0xB4, 0x53, 0x09),
+                    colors.amber,
                     format!(
                         "⚠ {} {:.0}%. {}",
                         pick(
@@ -3240,7 +3688,17 @@ impl HubApp {
                     ui_text(&lang, "system_audio"),
                 )
                 .on_hover_cursor(eframe::egui::CursorIcon::PointingHand);
-                on_off_badge(ui, dark, self.config.recording.system_audio, &lang);
+                badge(
+                    ui,
+                    dark,
+                    MicBadgeState::from_source(
+                        self.config.recording.system_audio,
+                        AudioSourceState::from_u32(
+                            self.level_controls.system_state.load(Ordering::Relaxed),
+                        ),
+                    ),
+                    &lang,
+                );
             });
             let loopback_devices = self.loopback_devices.clone();
             if audio_device_dropdown(
@@ -3417,9 +3875,9 @@ impl HubApp {
                     .on_hover_cursor(eframe::egui::CursorIcon::PointingHand);
                 ui.horizontal(|ui| {
                     ui.label(pick(&lang, "Kanal pembaruan", "Update channel"));
-                    ui.radio_value(&mut self.config.update_channel, UpdateChannel::Stable, "Stable")
+                    ui.radio_value(&mut self.config.update_channel, UpdateChannel::Stable, pick(&lang, "Stabil", "Stable"))
                         .on_hover_cursor(eframe::egui::CursorIcon::PointingHand);
-                    ui.radio_value(&mut self.config.update_channel, UpdateChannel::PreRelease, "Pre-release")
+                    ui.radio_value(&mut self.config.update_channel, UpdateChannel::PreRelease, pick(&lang, "Pra-rilis", "Pre-release"))
                         .on_hover_cursor(eframe::egui::CursorIcon::PointingHand);
                 });
                 ui.label(
@@ -3540,9 +3998,10 @@ impl HubApp {
                 }
                 if let Some((index, combo)) = self.hotkey_pending_plain.clone() {
                     ui.colored_label(
-                        eframe::egui::Color32::from_rgb(0xB4, 0x53, 0x09),
+                        colors.amber,
                         format!(
-                            "⚠ {}",
+                            "{}: {}",
+                            pick(&lang, "Peringatan", "Warning"),
                             pick(
                                 &lang,
                                 "Hotkey huruf/angka biasa tanpa Ctrl/Alt/Shift akan merebut tombol itu di semua aplikasi.",
@@ -3609,7 +4068,8 @@ impl HubApp {
                 for conflict in &conflicts {
                     ui.label(
                         eframe::egui::RichText::new(format!(
-                            "⚠ {}: {conflict}. {}",
+                            "{}: {}: {conflict}. {}",
+                            pick(&lang, "Peringatan", "Warning"),
                             pick(
                                 &lang,
                                 "Hotkey bentrok dengan aplikasi lain",
@@ -3644,14 +4104,18 @@ impl HubApp {
                     .size(12.0)
                     .color(colors.secondary),
                 );
-                ui.label(
-                    eframe::egui::RichText::new(format!(
-                        "{}: {}",
-                        pick(&lang, "Lokasi config aktif", "Active config location"),
-                        default_config_path().display()
-                    ))
-                    .size(12.0)
-                    .color(colors.secondary),
+                ui.add(
+                    eframe::egui::Label::new(
+                        eframe::egui::RichText::new(format!(
+                            "{}: {}",
+                            pick(&lang, "Lokasi config aktif", "Active config location"),
+                            default_config_path().display()
+                        ))
+                        .size(12.5)
+                        .color(colors.secondary),
+                    )
+                    .wrap()
+                    .selectable(true),
                 );
                 if secondary_button(
                     ui,
@@ -3800,8 +4264,17 @@ impl eframe::App for HubApp {
         {
             ctx.request_repaint_after(std::time::Duration::from_millis(500));
         }
-        if self.system_dark.is_none() {
-            self.system_dark = Some(root_ui.visuals().dark_mode);
+        // Follow a Windows theme change while the Hub is open:
+        // re-read the system preference at most every 2 s
+        // instead of caching the first frame forever (S0882).
+        let theme_stale = self
+            .system_dark_checked_at
+            .is_none_or(|when| when.elapsed() >= std::time::Duration::from_secs(2));
+        if theme_stale {
+            self.system_dark_checked_at = Some(std::time::Instant::now());
+            self.system_dark = Some(system_prefers_dark());
+            // Idle Hub must still notice the change.
+            ctx.request_repaint_after(std::time::Duration::from_secs(2));
         }
         let dark = ThemeMode::parse(&self.prefs.theme)
             .unwrap_or_default()
@@ -4071,7 +4544,14 @@ fn apply_run_at_startup(enabled: bool) -> Result<(), String> {
             if status.0 == 0 || status.0 == 2 {
                 Ok(())
             } else {
-                Err(format!("RegDeleteValueW LukeCapture gagal: {}", status.0))
+                Err(format!(
+                    "{}: {}",
+                    tr(
+                        "RegDeleteValueW LukeCapture gagal",
+                        "RegDeleteValueW LukeCapture failed"
+                    ),
+                    status.0
+                ))
             }
         };
         let _ = RegCloseKey(key);
@@ -4351,7 +4831,9 @@ fn run_hub(initial_view: HubView) -> Result<(), String> {
                 system_level: Arc::new(AtomicU32::new(0)),
                 mic_devices: Vec::new(),
                 loopback_devices: Vec::new(),
-                devices_loaded: false,
+                devices_loaded_at: None,
+                level_controls: Arc::new(LevelControls::default()),
+                system_dark_checked_at: None,
                 mic_open_error: Arc::new(std::sync::Mutex::new(None)),
                 mic_signal_seen: Arc::new(AtomicBool::new(false)),
                 mic_windows_level: Arc::new(AtomicU32::new(f32::NAN.to_bits())),
@@ -5853,6 +6335,10 @@ struct OverlayState {
     adjusting: bool,
     drag_handle: Option<usize>,
     move_offset: Option<(i32, i32)>,
+    /// Measured mode-bar segment widths per DPI scale bits,
+    /// filled by GetTextExtentPoint32W on first use so hit
+    /// testing and painting always agree (S0251).
+    segment_widths: std::cell::Cell<Option<(u32, [i32; 4])>>,
 }
 
 /// 8 resize-handle centres (virtual-screen coords): TL T TR R BR B BL L.
@@ -5890,19 +6376,18 @@ fn overlay_segments() -> [(&'static str, Option<OverlayMode>); 4] {
     ]
 }
 
-/// `B07-N8`: lebar segmen dulu tetap dalam piksel fisik (88/112/144/128)
-/// sementara font ikut DPI. Pada 125% dan 150% label seperti
-/// "Layar Penuh" dan "Batal (Esc)" terpotong. Semua ukuran sekarang
-/// dikalikan skala DPI yang sama dengan font.
-const OVERLAY_SEGMENT_WIDTHS: [i32; 4] = [88, 112, 144, 128];
 const OVERLAY_BAR_TOP: i32 = 16;
 const OVERLAY_BAR_HEIGHT: i32 = 40;
 
-fn overlay_segment_rects_for(width: i32, scale: f32) -> Vec<RECT> {
-    let widths: Vec<i32> = OVERLAY_SEGMENT_WIDTHS
-        .iter()
-        .map(|segment_width| scaled(*segment_width, scale))
-        .collect();
+/// Segment width for one measured label: icon room + label +
+/// padding, with a minimum touch target. Pure, unit-tested.
+fn overlay_segment_width(text_width: i32, scale: f32) -> i32 {
+    (text_width.max(0) + scaled(52, scale)).max(scaled(72, scale))
+}
+
+/// Segment rects from measured widths, centred in `width`.
+/// Pure layout: painting and hit testing share this result.
+fn overlay_segment_rects_from_widths(width: i32, scale: f32, widths: [i32; 4]) -> Vec<RECT> {
     let total: i32 = widths.iter().sum();
     let top = scaled(OVERLAY_BAR_TOP, scale);
     let height = scaled(OVERLAY_BAR_HEIGHT, scale);
@@ -5922,8 +6407,53 @@ fn overlay_segment_rects_for(width: i32, scale: f32) -> Vec<RECT> {
         .collect()
 }
 
-fn overlay_segment_rects(width: i32) -> Vec<RECT> {
-    overlay_segment_rects_for(width, dpi_scale())
+/// Measure the four segment labels with the overlay font at
+/// this window's DPI (S0251/S0264). Falls back to a per-character
+/// estimate if text measurement fails, never to a fixed width
+/// that clips long labels.
+fn overlay_measured_widths(hwnd: HWND, scale: f32) -> [i32; 4] {
+    if let Some((bits, widths)) = OVERLAY_STATE.with(|state| state.borrow().segment_widths.get())
+        && bits == scale.to_bits()
+    {
+        return widths;
+    }
+    // SAFETY: screen DC borrowed and released on this path; the
+    // font is created, selected, restored, and deleted here.
+    let widths = unsafe {
+        let hdc = GetDC(Some(hwnd));
+        let font = segoe_font(14, 600, scale, false);
+        let old_font = SelectObject(hdc, font.into());
+        let mut widths = [0i32; 4];
+        for (index, (label, _)) in overlay_segments().iter().enumerate() {
+            let wide: Vec<u16> = label.encode_utf16().collect();
+            let mut extent = SIZE::default();
+            let measured = GetTextExtentPoint32W(hdc, &wide, &mut extent).as_bool()
+                && extent.cx > 0;
+            let text_width = if measured {
+                extent.cx
+            } else {
+                scaled((label.chars().count() as i32) * 8, scale)
+            };
+            widths[index] = overlay_segment_width(text_width, scale);
+        }
+        SelectObject(hdc, old_font);
+        let _ = DeleteObject(font.into());
+        let _ = ReleaseDC(Some(hwnd), hdc);
+        widths
+    };
+    OVERLAY_STATE.with(|state| {
+        state
+            .borrow()
+            .segment_widths
+            .set(Some((scale.to_bits(), widths)));
+    });
+    widths
+}
+
+/// Mode-bar rects for this overlay window at its own DPI.
+fn overlay_segment_rects(hwnd: HWND, width: i32) -> Vec<RECT> {
+    let scale = dpi_scale_for(hwnd);
+    overlay_segment_rects_from_widths(width, scale, overlay_measured_widths(hwnd, scale))
 }
 
 fn run_overlay() -> Result<(), String> {
@@ -6081,7 +6611,7 @@ unsafe extern "system" fn overlay_window_proc(
                 OVERLAY_STATE.with(|state| {
                     let mut state = state.borrow_mut();
                     // Mode bar first: Area | Jendela | Layar Penuh | Batal.
-                    let segments = overlay_segment_rects(state.virtual_rect.width as i32);
+                    let segments = overlay_segment_rects(hwnd, state.virtual_rect.width as i32);
                     for (index, segment) in segments.iter().enumerate() {
                         if local.0 >= segment.left
                             && local.0 < segment.right
@@ -6154,7 +6684,7 @@ unsafe extern "system" fn overlay_window_proc(
                 OVERLAY_STATE.with(|state| {
                     let mut state = state.borrow_mut();
                     state.current = Some(point);
-                    let segments = overlay_segment_rects(state.virtual_rect.width as i32);
+                    let segments = overlay_segment_rects(hwnd, state.virtual_rect.width as i32);
                     state.hover_segment = segments.iter().position(|segment| {
                         local.0 >= segment.left
                             && local.0 < segment.right
@@ -6276,6 +6806,64 @@ unsafe extern "system" fn overlay_window_proc(
                 PostQuitMessage(0);
                 LRESULT(0)
             }
+            WM_DISPLAYCHANGE => {
+                // Monitor/resolution changed under the overlay:
+                // adopt the new virtual rect, drop the stale
+                // background snapshot, and resize to cover it
+                // (S0261). Selection outside the new desktop is
+                // cleared rather than captured blind.
+                if let Ok(rect) = virtual_screen_rect() {
+                    OVERLAY_STATE.with(|state| {
+                        let mut state = state.borrow_mut();
+                        state.virtual_rect = rect;
+                        state.background = None;
+                        state.dimmed_bgra.clear();
+                        state.clean_bgra.clear();
+                        state.segment_widths.set(None);
+                        if state
+                            .selected
+                            .is_some_and(|selected| selected.intersection(rect) != Some(selected))
+                        {
+                            state.selected = None;
+                            state.adjusting = false;
+                        }
+                    });
+                    let _ = SetWindowPos(
+                        hwnd,
+                        Some(HWND_TOPMOST),
+                        rect.x,
+                        rect.y,
+                        rect.width as i32,
+                        rect.height as i32,
+                        SWP_NOACTIVATE,
+                    );
+                }
+                let _ = InvalidateRect(Some(hwnd), None, true);
+                LRESULT(0)
+            }
+            WM_DPICHANGED => {
+                // Per-monitor DPI change: follow the OS suggested
+                // rect and re-measure the mode bar at the new
+                // scale (S0262).
+                OVERLAY_STATE.with(|state| state.borrow().segment_widths.set(None));
+                let suggested = lparam.0 as *const RECT;
+                if !suggested.is_null() {
+                    // SAFETY: lparam of WM_DPICHANGED points to the
+                    // OS suggested RECT, valid during this message.
+                    let rect = unsafe { *suggested };
+                    let _ = SetWindowPos(
+                        hwnd,
+                        Some(HWND_TOPMOST),
+                        rect.left,
+                        rect.top,
+                        rect.right - rect.left,
+                        rect.bottom - rect.top,
+                        SWP_NOACTIVATE | SWP_NOZORDER,
+                    );
+                }
+                let _ = InvalidateRect(Some(hwnd), None, true);
+                LRESULT(0)
+            }
             WM_ERASEBKGND => LRESULT(1),
             WM_PAINT => {
                 paint_overlay(hwnd);
@@ -6377,105 +6965,27 @@ unsafe fn overlay_mode_icon(dc: HDC, index: usize, cx: i32, cy: i32) {
     }
 }
 
-fn paint_overlay(hwnd: HWND) {
-    // SAFETY: paint sinkron di thread overlay; state dipinjam
-    // selama paint, buffer BGRA TIDAK di-clone per frame (RC9 7:
-    // clone background+dimmed+clean tiap WM_PAINT adalah alokasi
-    // layar-penuh berulang). Handle GDI dibuat/dibebaskan
-    // berpasangan di paint_overlay_locked.
+/// Mode bar + hint pill of the selection overlay, split out of
+/// the giant paint block (batch 04) so each unsafe region stays
+/// reviewable.
+///
+/// # Safety
+/// `memory_dc` must be a live DC with the overlay font selected;
+/// all GDI objects created here are freed before returning.
+unsafe fn paint_overlay_mode_bar(
+    hwnd: HWND,
+    memory_dc: HDC,
+    width: i32,
+    mode: OverlayMode,
+    hover_segment: Option<usize>,
+    adjusting: bool,
+) {
+    // SAFETY: see the function safety contract above.
     unsafe {
-        let mut paint = PAINTSTRUCT::default();
-        let hdc = BeginPaint(hwnd, &mut paint);
-        OVERLAY_STATE.with(|state| {
-            paint_overlay_locked(hdc, &state.borrow());
-        });
-        let _ = EndPaint(hwnd, &paint);
-    }
-}
-
-// SAFETY: pemanggilan Win32/COM dengan handle milik proses ini; argumen pointer/string valid selama pemanggilan sinkron dan handle dibebaskan berpasangan pada jalur yang sama.
-unsafe fn paint_overlay_locked(hdc: HDC, state: &OverlayState) {
-    unsafe {
-        let selection = if state.adjusting {
-            state.selected
-        } else {
-            match state.mode {
-                OverlayMode::Window => state.hover_window,
-                _ => match (state.start, state.current) {
-                    (Some(start), Some(current)) if state.dragging => {
-                        Some(Rect::from_corners(start.0, start.1, current.0, current.1))
-                    }
-                    _ => None,
-                },
-            }
-        };
-        let virtual_rect = state.virtual_rect;
-        let background = &state.background;
-        let dimmed = &state.dimmed_bgra;
-        let clean = &state.clean_bgra;
-        let current = state.current;
-        let mode = state.mode;
-        let hover_segment = state.hover_segment;
-        let adjusting = state.adjusting;
-        let width = virtual_rect.width as i32;
-        let height = virtual_rect.height as i32;
-        let memory_dc = CreateCompatibleDC(Some(hdc));
-        let bitmap = CreateCompatibleBitmap(hdc, width, height);
-        let old_bitmap = SelectObject(memory_dc, bitmap.into());
-        let scale = dpi_scale();
-        let font = segoe_font(14, 600, scale, false);
-        let small_font = segoe_font(12, 400, scale, true);
-        let old_font = SelectObject(memory_dc, font.into());
-        let _ = SetBkMode(memory_dc, TRANSPARENT);
-
-        if let Some(background) = &background {
-            let mut info = BITMAPINFO::default();
-            info.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
-            info.bmiHeader.biWidth = background.width as i32;
-            info.bmiHeader.biHeight = -(background.height as i32);
-            info.bmiHeader.biPlanes = 1;
-            info.bmiHeader.biBitCount = 32;
-            info.bmiHeader.biCompression = BI_RGB.0;
-            let _ = StretchDIBits(
-                memory_dc,
-                0,
-                0,
-                width,
-                height,
-                0,
-                0,
-                background.width as i32,
-                background.height as i32,
-                Some(dimmed.as_ptr() as *const c_void),
-                &info,
-                DIB_RGB_COLORS,
-                SRCCOPY,
-            );
-            if let Some(selection) = selection {
-                let left = selection.x - virtual_rect.x;
-                let top = selection.y - virtual_rect.y;
-                let _ = StretchDIBits(
-                    memory_dc,
-                    left,
-                    top,
-                    selection.width as i32,
-                    selection.height as i32,
-                    left,
-                    top,
-                    selection.width as i32,
-                    selection.height as i32,
-                    Some(clean.as_ptr() as *const c_void),
-                    &info,
-                    DIB_RGB_COLORS,
-                    SRCCOPY,
-                );
-            }
-        }
-
         // Floating pill mode bar (RC9 5.2): satu kapsul gelap
         // membulat, segmen aktif teal membulat, ikon vektor +
         // label. Putih di atas gelap (kontras > 14:1).
-        let segments = overlay_segment_rects(width);
+        let segments = overlay_segment_rects(hwnd, width);
         if let (Some(first), Some(last)) = (segments.first(), segments.last()) {
             let bar = RECT {
                 left: first.left - 6,
@@ -6577,6 +7087,107 @@ unsafe fn paint_overlay_locked(hdc: HDC, state: &OverlayState) {
             let _ = TextOutW(memory_dc, hint_rect.left + 8, hint_rect.top + 5, &wide);
         }
 
+    }
+}
+
+fn paint_overlay(hwnd: HWND) {
+    // Paint is synchronous on the overlay thread; the state is
+    // borrowed for the paint and BGRA buffers are not cloned.
+    // SAFETY: BeginPaint/EndPaint pair on this hwnd; GDI handles
+    // are created and freed inside paint_overlay_locked.
+    unsafe {
+        let mut paint = PAINTSTRUCT::default();
+        let hdc = BeginPaint(hwnd, &mut paint);
+        OVERLAY_STATE.with(|state| {
+            paint_overlay_locked(hwnd, hdc, &state.borrow());
+        });
+        let _ = EndPaint(hwnd, &paint);
+    }
+}
+
+// SAFETY: pemanggilan Win32/COM dengan handle milik proses ini; argumen pointer/string valid selama pemanggilan sinkron dan handle dibebaskan berpasangan pada jalur yang sama.
+unsafe fn paint_overlay_locked(hwnd: HWND, hdc: HDC, state: &OverlayState) {
+    unsafe {
+        let selection = if state.adjusting {
+            state.selected
+        } else {
+            match state.mode {
+                OverlayMode::Window => state.hover_window,
+                _ => match (state.start, state.current) {
+                    (Some(start), Some(current)) if state.dragging => {
+                        Some(Rect::from_corners(start.0, start.1, current.0, current.1))
+                    }
+                    _ => None,
+                },
+            }
+        };
+        let virtual_rect = state.virtual_rect;
+        let background = &state.background;
+        let dimmed = &state.dimmed_bgra;
+        let clean = &state.clean_bgra;
+        let current = state.current;
+        let mode = state.mode;
+        let hover_segment = state.hover_segment;
+        let adjusting = state.adjusting;
+        let width = virtual_rect.width as i32;
+        let height = virtual_rect.height as i32;
+        let memory_dc = CreateCompatibleDC(Some(hdc));
+        let bitmap = CreateCompatibleBitmap(hdc, width, height);
+        let old_bitmap = SelectObject(memory_dc, bitmap.into());
+        // This window's DPI, not the system DPI (S0264).
+        let scale = dpi_scale_for(hwnd);
+        let font = segoe_font(14, 600, scale, false);
+        let small_font = segoe_font(12, 400, scale, true);
+        let old_font = SelectObject(memory_dc, font.into());
+        let _ = SetBkMode(memory_dc, TRANSPARENT);
+
+        if let Some(background) = &background {
+            let mut info = BITMAPINFO::default();
+            info.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+            info.bmiHeader.biWidth = background.width as i32;
+            info.bmiHeader.biHeight = -(background.height as i32);
+            info.bmiHeader.biPlanes = 1;
+            info.bmiHeader.biBitCount = 32;
+            info.bmiHeader.biCompression = BI_RGB.0;
+            let _ = StretchDIBits(
+                memory_dc,
+                0,
+                0,
+                width,
+                height,
+                0,
+                0,
+                background.width as i32,
+                background.height as i32,
+                Some(dimmed.as_ptr() as *const c_void),
+                &info,
+                DIB_RGB_COLORS,
+                SRCCOPY,
+            );
+            if let Some(selection) = selection {
+                let left = selection.x - virtual_rect.x;
+                let top = selection.y - virtual_rect.y;
+                let _ = StretchDIBits(
+                    memory_dc,
+                    left,
+                    top,
+                    selection.width as i32,
+                    selection.height as i32,
+                    left,
+                    top,
+                    selection.width as i32,
+                    selection.height as i32,
+                    Some(clean.as_ptr() as *const c_void),
+                    &info,
+                    DIB_RGB_COLORS,
+                    SRCCOPY,
+                );
+            }
+        }
+
+        // SAFETY: memory_dc/font are live for this paint; the
+        // helper only draws into that DC.
+        paint_overlay_mode_bar(hwnd, memory_dc, width, mode, hover_segment, adjusting);
         if let Some(selection) = selection {
             let left = selection.x - virtual_rect.x;
             let top = selection.y - virtual_rect.y;
@@ -6910,7 +7521,11 @@ fn run_video_editor(
     saved: bool,
 ) -> Result<(), String> {
     let Some(path) = argument else {
-        return Err("Editor video membutuhkan file MP4. Buka dari Recent Captures.".to_string());
+        return Err(tr(
+            "Editor video membutuhkan file MP4. Buka dari Recent Captures.",
+            "The video editor needs an MP4 file. Open it from Recent Captures.",
+        )
+        .to_string());
     };
     let app = crate::editor_video::windows_ui::VideoEditorApp::new(path, from_review, saved)?;
     let options = eframe::NativeOptions {
@@ -7007,13 +7622,19 @@ fn run_editor(argument: Option<PathBuf>) -> Result<(), String> {
     );
     if let Err(error) = result {
         // SAFETY: Win32 UI/shell: handle milik proses ini atau diterima dari OS selama pemanggilan; string UTF-16 null-terminated dan hidup selama pemanggilan sinkron.
+        let body = wide_null(tr(
+            "Editor OpenGL tidak dapat dibuka di driver grafis ini. Screenshot mentah tetap aman.\n\nPilih Yes untuk menyalin screenshot ke clipboard, No untuk menutup.",
+            "The OpenGL editor could not be opened on this graphics driver. The raw screenshot is still safe.\n\nChoose Yes to copy the screenshot to the clipboard, No to close.",
+        ));
+        let title = wide_null(tr(
+            "Luke Capture - Pemulihan Editor",
+            "Luke Capture - Editor Recovery",
+        ));
         unsafe {
             let choice = MessageBoxW(
                 None,
-                w!(
-                    "Editor OpenGL tidak dapat dibuka di driver grafis ini. Screenshot mentah tetap aman.\n\nPilih Yes untuk menyalin screenshot ke clipboard, No untuk menutup."
-                ),
-                w!("Luke Capture - Pemulihan Editor"),
+                PCWSTR(body.as_ptr()),
+                PCWSTR(title.as_ptr()),
                 MB_YESNO | MB_ICONWARNING,
             );
             if choice == IDYES {
@@ -7040,20 +7661,23 @@ fn run_encode_test_cli(request: &crate::encode::EncodeTestRequest) -> Result<(),
         let report = &entry.report;
         let validation = &report.validation;
         println!(
-            "Encode test {} OK: {} ({} byte, {:.2} detik, {}x{}, audio={}, encoder={}, frame={}, drop={}, silence={}, hardware=[{}])",
+            "Encode test {} OK: {} ({} byte, {:.2} {}, {}x{}, audio={}, encoder={}, frame={}, drop={}, silence={}, hardware=[{}])",
             entry.scenario.name(),
             validation.path.display(),
             validation.file_bytes,
             validation.duration_seconds(),
+            tr("detik", "seconds"),
             validation.video_width,
             validation.video_height,
             if validation.has_audio {
                 match (validation.audio_sample_rate, validation.audio_channels) {
-                    (Some(rate), Some(channels)) => format!("AAC {rate} Hz {channels} kanal"),
-                    _ => "ada".to_string(),
+                    (Some(rate), Some(channels)) => {
+                        format!("AAC {rate} Hz {channels} {}", tr("kanal", "channels"))
+                    }
+                    _ => tr("ada", "present").to_string(),
                 }
             } else {
-                "tidak ada".to_string()
+                tr("tidak ada", "none").to_string()
             },
             report.encoder_mode.name(),
             report.video_frames_written,
@@ -7335,6 +7959,8 @@ pub fn scaled(value: i32, scale: f32) -> i32 {
 /// lagi dipakai; fungsi ini hanya membuat font GDI baru.
 pub unsafe fn segoe_font(point_size: i32, weight: i32, scale: f32, monospace: bool) -> HFONT {
     let height = -((point_size as f32 * scale * 96.0 / 72.0).round() as i32);
+    // SAFETY: CreateFontW with a static null-terminated face
+    // name; the returned HFONT is owned by the caller.
     unsafe {
         CreateFontW(
             height,
@@ -7836,11 +8462,12 @@ struct DrawItemStruct {
 }
 
 fn dialog_is_dark() -> bool {
-    // Merged prefs: config.toml theme is primary. "system" stays light
-    // here; native dialogs have no egui visuals to ask.
+    // Merged prefs: config.toml theme is primary; "system"
+    // resolves against the live Windows preference, the same
+    // answer the Hub gives (S0884).
     ThemeMode::parse(&load_ui_prefs().theme)
         .unwrap_or_default()
-        .resolves_dark(false)
+        .resolves_dark(system_prefers_dark())
 }
 
 /// Small native dialog with stacked full-width buttons (40 px logical,
@@ -8858,23 +9485,99 @@ mod rc12_mic_badge_tests {
     use super::*;
 
     #[test]
-    fn badge_mic_tidak_pernah_aktif_saat_gagal() {
-        assert_eq!(MicBadgeState::from_status(false, None), MicBadgeState::Off);
-        assert_eq!(MicBadgeState::from_status(true, None), MicBadgeState::Live);
+    fn badge_never_claims_on_before_live() {
         assert_eq!(
-            MicBadgeState::from_status(true, Some("akses ditolak")),
+            MicBadgeState::from_source(false, AudioSourceState::Live),
+            MicBadgeState::Off
+        );
+        assert_eq!(
+            MicBadgeState::from_source(true, AudioSourceState::Opening),
+            MicBadgeState::Opening,
+            "not ON while the device is still opening"
+        );
+        assert_eq!(
+            MicBadgeState::from_source(true, AudioSourceState::Live),
+            MicBadgeState::Live
+        );
+        assert_eq!(
+            MicBadgeState::from_source(true, AudioSourceState::Failed),
             MicBadgeState::Failed
         );
         assert_eq!(
-            MicBadgeState::from_status(true, Some("   ")),
-            MicBadgeState::Live,
-            "pesan kosong bukan kegagalan"
+            MicBadgeState::from_source(true, AudioSourceState::Fallback),
+            MicBadgeState::Fallback
         );
         assert_eq!(
-            MicBadgeState::from_status(false, Some("akses ditolak")),
+            MicBadgeState::from_source(false, AudioSourceState::Failed),
             MicBadgeState::Off,
-            "mic mati oleh pengguna tetap MATI"
+            "user-disabled source stays OFF"
         );
+        for state in [
+            AudioSourceState::Opening,
+            AudioSourceState::Live,
+            AudioSourceState::Failed,
+            AudioSourceState::Fallback,
+        ] {
+            assert_eq!(AudioSourceState::from_u32(state.to_u32()), state);
+        }
+        assert_eq!(AudioSourceState::from_u32(99), AudioSourceState::Opening);
+    }
+
+    #[test]
+    fn level_controls_clamp_live_gains() {
+        let controls = LevelControls::default();
+        controls
+            .system_gain_bits
+            .store(4.0f32.to_bits(), Ordering::Relaxed);
+        assert_eq!(controls.system_gain(), 1.5);
+        controls
+            .mic_gain_bits
+            .store(9.0f32.to_bits(), Ordering::Relaxed);
+        assert_eq!(controls.mic_gain(), 3.0);
+        controls
+            .mic_gain_bits
+            .store((-1.0f32).to_bits(), Ordering::Relaxed);
+        assert_eq!(controls.mic_gain(), 0.0);
+    }
+
+    fn relative_luminance(color: eframe::egui::Color32) -> f64 {
+        let channel = |value: u8| {
+            let value = value as f64 / 255.0;
+            if value <= 0.03928 {
+                value / 12.92
+            } else {
+                ((value + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * channel(color.r()) + 0.7152 * channel(color.g()) + 0.0722 * channel(color.b())
+    }
+
+    fn contrast(a: eframe::egui::Color32, b: eframe::egui::Color32) -> f64 {
+        let (hi, lo) = {
+            let (x, y) = (relative_luminance(a), relative_luminance(b));
+            if x >= y { (x, y) } else { (y, x) }
+        };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    #[test]
+    fn palette_tokens_meet_wcag_targets() {
+        use eframe::egui::Color32;
+        for dark in [true, false] {
+            let colors = palette(dark);
+            // Component borders >= 3:1 against card and bg.
+            assert!(contrast(colors.border, colors.card) >= 3.0, "dark={dark} border/card");
+            assert!(contrast(colors.border, colors.bg) >= 3.0, "dark={dark} border/bg");
+            // White primary-button text >= 4.5:1.
+            assert!(contrast(Color32::WHITE, colors.primary) >= 4.5, "dark={dark} primary");
+            // Small status text >= 4.5:1 on card.
+            assert!(contrast(colors.red, colors.card) >= 4.5, "dark={dark} red");
+            assert!(contrast(colors.amber, colors.card) >= 4.5, "dark={dark} amber");
+            assert!(contrast(colors.green, colors.card) >= 4.5, "dark={dark} green");
+            assert!(contrast(colors.teal, colors.card) >= 4.5, "dark={dark} teal");
+            assert!(contrast(colors.text, colors.bg) >= 4.5, "dark={dark} text");
+            assert!(contrast(colors.secondary, colors.bg) >= 4.5, "dark={dark} secondary");
+        }
     }
 }
 
@@ -8883,37 +9586,46 @@ mod rc12_overlay_dpi_tests {
     use super::*;
 
     #[test]
-    fn segmen_overlay_ikut_skala_dpi() {
+    fn measured_segment_widths_drive_layout() {
+        // A long label gets a wider segment than a short one;
+        // no fixed width can clip it (S0251).
+        assert!(overlay_segment_width(140, 1.0) > overlay_segment_width(40, 1.0));
+        assert_eq!(overlay_segment_width(0, 1.0), scaled(72, 1.0));
+        assert_eq!(overlay_segment_width(-5, 1.5), scaled(72, 1.5));
         for scale in [1.0f32, 1.25, 1.5, 2.0] {
-            let rects = overlay_segment_rects_for(1920, scale);
+            let widths = [
+                overlay_segment_width(scaled(36, scale), scale),
+                overlay_segment_width(scaled(58, scale), scale),
+                overlay_segment_width(scaled(92, scale), scale),
+                overlay_segment_width(scaled(76, scale), scale),
+            ];
+            let rects = overlay_segment_rects_from_widths(1920, scale, widths);
             assert_eq!(rects.len(), 4);
-            let expected_total = scaled(88 + 112 + 144 + 128, scale);
+            let expected_total: i32 = widths.iter().sum();
             let actual_total = rects.last().unwrap().right - rects[0].left;
-            assert_eq!(actual_total, expected_total, "skala {scale}");
-
-            // Bersambung tanpa celah atau tumpang tindih.
+            assert_eq!(actual_total, expected_total, "scale {scale}");
             for pair in rects.windows(2) {
-                assert_eq!(pair[0].right, pair[1].left, "skala {scale}");
+                assert_eq!(pair[0].right, pair[1].left, "scale {scale}");
             }
-            // Tinggi bar ikut skala.
             for rect in &rects {
                 assert_eq!(rect.bottom - rect.top, scaled(40, scale));
                 assert_eq!(rect.top, scaled(16, scale));
             }
-            // Tetap terpusat.
             let left_margin = rects[0].left;
             let right_margin = 1920 - rects.last().unwrap().right;
-            assert!((left_margin - right_margin).abs() <= 1, "skala {scale}");
+            assert!((left_margin - right_margin).abs() <= 1, "scale {scale}");
         }
     }
 
     #[test]
-    fn layar_sempit_tidak_membuat_segmen_terbalik() {
-        // Lebar virtual lebih kecil dari bar: segmen tetap berurutan
-        // dan tidak pernah right < left.
-        let rects = overlay_segment_rects_for(600, 1.0);
+    fn narrow_screen_keeps_segments_ordered() {
+        let widths = [120, 130, 160, 140];
+        let rects = overlay_segment_rects_from_widths(600, 1.0, widths);
         for rect in &rects {
             assert!(rect.right > rect.left);
+        }
+        for pair in rects.windows(2) {
+            assert_eq!(pair[0].right, pair[1].left);
         }
     }
 }

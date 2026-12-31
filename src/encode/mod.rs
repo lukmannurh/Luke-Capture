@@ -1216,10 +1216,15 @@ pub fn strip_hresult_tokens(detail: &str) -> String {
         index += ch_len;
     }
     // Rapikan sisa pembungkus: "(HRESULT )", "()", spasi ganda.
+    // Also drop a bare "HRESULT"/"HRESULT:" label left behind by
+    // the token removal, so the formatted message prints the
+    // label exactly once as well as the code.
     let cleaned = out
         .replace("(HRESULT )", "")
         .replace("(HRESULT)", "")
-        .replace("()", "");
+        .replace("()", "")
+        .replace("HRESULT:", "")
+        .replace("HRESULT", "");
     cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
@@ -1232,6 +1237,22 @@ pub fn format_stage_hresult_error(stage: &str, detail: &str, code: i32) -> Strin
     } else {
         format!("{stage}: {detail} (HRESULT {})", format_hresult(code))
     }
+}
+
+/// Ring-pool slot for the Nth sample written by one writer.
+/// Eight slots keep a sample/buffer pair out of reuse for eight
+/// further samples, so the sink writer has finished with it in
+/// practice before its buffer is rewritten (S0301/S0302).
+pub const SAMPLE_POOL_SLOTS: usize = 8;
+
+pub const fn sample_pool_slot(sequence: u64) -> usize {
+    (sequence % SAMPLE_POOL_SLOTS as u64) as usize
+}
+
+/// Byte length as the u32 Media Foundation expects, rejecting
+/// (never truncating) lengths above u32::MAX (S0171).
+pub fn sample_len_u32(len: usize) -> Option<u32> {
+    u32::try_from(len).ok()
 }
 
 /// Slot frame untuk timestamp: pembulatan ke slot fps terdekat.
@@ -2492,6 +2513,28 @@ mod nv12_tests {
         // Detail kosong / hanya token: tetap satu HRESULT.
         let bare = format_stage_hresult_error("MFStartup", "(0x80004005)", 0x8000_4005u32 as i32);
         assert_eq!(bare.matches("0x").count(), 1, "{bare}");
+
+        // A bare "HRESULT:" label in the detail must not survive
+        // next to the formatted one.
+        let labelled = format_stage_hresult_error(
+            "WriteSample",
+            "rejected HRESULT: 0x80070057",
+            0x8007_0057u32 as i32,
+        );
+        assert_eq!(labelled.matches("HRESULT").count(), 1, "{labelled}");
+        assert_eq!(labelled.matches("0x").count(), 1, "{labelled}");
+    }
+
+    #[test]
+    fn sample_pool_slots_cycle_and_lengths_never_truncate() {
+        let slots: Vec<usize> = (0..20).map(sample_pool_slot).collect();
+        assert_eq!(slots[..8], [0, 1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(slots[8], 0);
+        assert_eq!(sample_pool_slot(u64::MAX), 7);
+        assert_eq!(sample_len_u32(0), Some(0));
+        assert_eq!(sample_len_u32(u32::MAX as usize), Some(u32::MAX));
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(sample_len_u32(u32::MAX as usize + 1), None);
     }
     #[test]
     fn scale_sharp_area_average_tidak_membuang_piksel() {

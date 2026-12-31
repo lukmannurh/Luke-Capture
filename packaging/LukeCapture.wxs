@@ -1,5 +1,5 @@
 <?ifndef ProductVersion?>
-<?define ProductVersion="2.0.10.0"?>
+<?define ProductVersion="2.0.15.0"?>
 <?endif?>
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
   <!-- MSI hanya membandingkan 3 field pertama ProductVersion.
@@ -14,6 +14,13 @@
        atau Windows Service. -->
   <Package Name="Luke Capture" Manufacturer="Lukman Nurhakim" Version="$(var.ProductVersion)" UpgradeCode="7F3D2E4A-9B61-4C2D-8E5A-1A2B3C4D5E70" Scope="perUser">
     <MajorUpgrade AllowSameVersionUpgrades="yes" DowngradeErrorMessage="A newer version of Luke Capture is already installed." />
+    <!-- One uninstall entry only: refuse to install over an Inno
+         Setup installation in the same per-user Programs folder.
+         Uninstalling (REMOVE=ALL) is never blocked. -->
+    <Property Id="INNO_INSTALL_LOCATION">
+      <RegistrySearch Id="InnoInstallLocation" Root="HKCU" Key="Software\Microsoft\Windows\CurrentVersion\Uninstall\{7F3D2E4A-9B61-4C2D-8E5A-1A2B3C4D5E6F}_is1" Name="InstallLocation" Type="raw" />
+    </Property>
+    <LaunchCondition Message="Luke Capture is installed through the setup.exe installer. Uninstall that first, then run this MSI. Your configuration and results are kept." Condition="NOT INNO_INSTALL_LOCATION OR REMOVE=&quot;ALL&quot; OR UPGRADINGPRODUCTCODE" />
     <MediaTemplate EmbedCab="yes" />
     <StandardDirectory Id="LocalAppDataFolder">
       <Directory Id="ProgramsFolder" Name="Programs">
@@ -44,6 +51,7 @@
       <Shortcut Id="StartMenuShortcutFile" Name="Luke Capture" Target="[INSTALLFOLDER]LukeCapture.exe" WorkingDirectory="INSTALLFOLDER" />
       <RemoveFolder Id="RemoveAppProgramMenuFolder" On="uninstall" />
       <RegistryValue Root="HKCU" Key="Software\LukeCapture" Name="installed" Type="integer" Value="1" KeyPath="yes" />
+      <RegistryValue Root="HKCU" Key="Software\LukeCapture" Name="InstallFolder" Type="string" Value="[INSTALLFOLDER]" />
     </Component>
     <!-- RC7 Tahap 1 (audit RC6 1.1): MSI tidak pernah membuat nilai
          Run\LukeCapture saat install (anti-background), tetapi wajib
@@ -61,7 +69,14 @@
          RC8: Return="ignore" diverifikasi tetap ada dan disengaja:
          reg.exe delete gagal (exit 1) bila nilai Run tidak ada,
          dan kegagalan itu tidak boleh menggagalkan uninstall. -->
-    <CustomAction Id="RemoveRunValueOnUninstall" Directory="INSTALLFOLDER" ExeCommand="[SystemFolder]reg.exe delete &quot;HKCU\Software\Microsoft\Windows\CurrentVersion\Run&quot; /v LukeCapture /f" Execute="deferred" Impersonate="yes" Return="ignore" />
+    <!-- Ownership-checked removal: the app itself decides whether
+         Run\LukeCapture belongs to this installation (points at
+         this exe, or at a missing LukeCapture.exe) before deleting
+         it. Another program's value survives MSI uninstall, the
+         same rule the Inno uninstaller applies. Deferred, runs as
+         the user, before files are removed; Return=ignore because
+         the value may not exist. -->
+    <CustomAction Id="RemoveRunValueOnUninstall" Directory="INSTALLFOLDER" ExeCommand="&quot;[INSTALLFOLDER]LukeCapture.exe&quot; --remove-owned-run-value &quot;[INSTALLFOLDER]LukeCapture.exe&quot;" Execute="deferred" Impersonate="yes" Return="ignore" />
     <InstallExecuteSequence>
       <Custom Action="RemoveRunValueOnUninstall" After="InstallInitialize" Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
     </InstallExecuteSequence>

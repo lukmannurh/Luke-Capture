@@ -1,8 +1,9 @@
 use std::path::{Path, PathBuf};
 
 const RESERVED: &[&str] = &[
-    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
-    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "CLOCK$", "COM0", "COM1", "COM2", "COM3",
+    "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "LPT0", "LPT1", "LPT2", "LPT3", "LPT4",
+    "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
 ];
 
 /// Panjang dalam unit UTF-16 — satuan yang dipakai Windows
@@ -16,7 +17,15 @@ pub fn utf16_len(text: &str) -> usize {
 /// ekstensi berkas asli di Explorer (mis. `foto\u{202E}gpj.exe`
 /// tampil seperti `fotoexe.jpg`), jadi selalu disaring.
 fn is_bidi_control(ch: char) -> bool {
-    matches!(ch, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+    matches!(
+        ch,
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
 }
 
 pub fn sanitize_file_stem(input: &str) -> String {
@@ -39,10 +48,16 @@ pub fn sanitize_file_stem(input: &str) -> String {
     } else {
         trimmed
     };
+    // Superscript digits are device-name aliases on Windows
+    // (COM\u{b9} opens COM1), so normalise them before the check.
     let stem = candidate
         .split('.')
         .next()
         .unwrap_or_default()
+        .trim_end_matches(['.', ' '])
+        .replace('\u{b9}', "1")
+        .replace('\u{b2}', "2")
+        .replace('\u{b3}', "3")
         .to_ascii_uppercase();
     if RESERVED.contains(&stem.as_str()) {
         format!("_{candidate}")
@@ -70,7 +85,51 @@ pub fn unique_output_path(directory: &Path, stem: &str, extension: &str) -> Path
             return candidate;
         }
     }
-    directory.join(format!("{safe_stem}-overflow.{safe_ext}"))
+    // Overflow candidates are checked too: the first free name wins,
+    // never a name that already exists.
+    for index in 1..1_000 {
+        let candidate = if index == 1 {
+            directory.join(format!("{safe_stem}-overflow.{safe_ext}"))
+        } else {
+            directory.join(format!("{safe_stem}-overflow-{index}.{safe_ext}"))
+        };
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    directory.join(format!(
+        "{safe_stem}-overflow-{}-{}.{safe_ext}",
+        std::process::id(),
+        crate::utils::timestamp_stem("%Y%m%d-%H%M%S")
+    ))
+}
+
+/// Reserve a unique output path by creating the empty file with
+/// create_new. Unlike `unique_output_path` (advisory, check-then-use
+/// has a TOCTOU window), the returned path is owned by the caller;
+/// write to it or remove it. Returns None when the directory is not
+/// writable or every candidate is taken.
+pub fn reserve_unique_output_path(
+    directory: &Path,
+    stem: &str,
+    extension: &str,
+) -> Option<PathBuf> {
+    for _ in 0..100 {
+        let candidate = unique_output_path(directory, stem, extension);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => {
+                drop(file);
+                return Some(candidate);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return None,
+        }
+    }
+    None
 }
 
 pub fn is_path_inside(parent: &Path, child: &Path) -> bool {
@@ -223,7 +282,7 @@ pub fn review_temp_dir() -> PathBuf {
 /// tidak lagi mengotori folder hasil pengguna secara default.
 pub fn internal_meta_dir() -> PathBuf {
     match std::env::var_os("APPDATA") {
-        Some(appdata) if !appdata.is_empty() => {
+        Some(appdata) if PathBuf::from(&appdata).is_absolute() => {
             PathBuf::from(appdata).join("LukeCapture").join("meta")
         }
         _ => std::env::temp_dir().join("LukeCapture").join("meta"),
@@ -236,7 +295,13 @@ pub fn internal_meta_dir() -> PathBuf {
 /// Mengembalikan `None` bila nama berkas video tidak dikenal.
 pub fn metadata_sidecar_path(video_path: &Path, save_beside_video: bool) -> Option<PathBuf> {
     let file_name = video_path.file_name()?.to_string_lossy().into_owned();
-    let stem = file_name.strip_suffix(".mp4").unwrap_or(&file_name);
+    let stem = if file_name.len() > 4
+        && file_name[file_name.len() - 4..].eq_ignore_ascii_case(".mp4")
+    {
+        &file_name[..file_name.len() - 4]
+    } else {
+        &file_name
+    };
     let sidecar_name = format!("{stem}.lcmeta.json");
     if save_beside_video {
         Some(video_path.with_file_name(sidecar_name))
@@ -378,6 +443,31 @@ mod rc10_path_tests {
         let cut = truncate_title_for_filename(&title, 10);
         assert_eq!(utf16_len(&cut), 10);
         assert_eq!(cut.chars().count(), 5);
+    }
+    #[test]
+    fn reserved_baru_dan_bidi_lengkap_diamankan() {
+        assert_eq!(sanitize_file_stem("CONIN$"), "_CONIN$");
+        assert_eq!(sanitize_file_stem("conout$.txt"), "_conout$.txt");
+        assert_eq!(sanitize_file_stem("COM0"), "_COM0");
+        assert_eq!(sanitize_file_stem("COM\u{b9}"), "_COM\u{b9}");
+        assert_eq!(sanitize_file_stem("LPT\u{b3}.png"), "_LPT\u{b3}.png");
+        for hidden in ['\u{061c}', '\u{200b}', '\u{200f}', '\u{feff}'] {
+            assert_eq!(sanitize_file_stem(&format!("a{hidden}b")), "ab");
+        }
+    }
+    #[test]
+    fn reserve_unique_path_membuat_berkas_dan_tidak_bentrok() {
+        let dir = std::env::temp_dir().join(format!(
+            "luke-capture-reserve-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = reserve_unique_output_path(&dir, "capture", "png").unwrap();
+        let second = reserve_unique_output_path(&dir, "capture", "png").unwrap();
+        assert_ne!(first, second);
+        assert!(first.exists() && second.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
     #[test]
     fn karakter_ilegal_diganti() {

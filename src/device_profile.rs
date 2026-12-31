@@ -382,6 +382,8 @@ mod windows_detect {
     }
 
     #[link(name = "ntdll")]
+    // SAFETY: FFI declaration matching the documented ntdll ABI;
+    // callers pass a sized, zeroed version struct.
     unsafe extern "system" {
         fn RtlGetVersion(version_information: *mut RtlOsVersionInfoW) -> i32;
     }

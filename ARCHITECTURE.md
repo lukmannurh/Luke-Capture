@@ -458,7 +458,7 @@ Weaknesses to acknowledge:
 - Recorder: separate capture/audio/encoder threads, bounded channel of 4 packets, controlled frame dropping, active monotonic timestamps, NV12, Media Foundation H.264/AAC, WASAPI loopback/microphone, floating toolbar.
 - Video editor: Media Foundation Source Reader for preview; optional FFmpeg without bundle/auto-download for lossless trim/GIF/WebM/remux.
 - Security: separate external-process arguments, file-name sanitization, rotating local log without screen/clipboard content, static CRT, Per-Monitor DPI V2 manifest, no telemetry.
-- Honest limit: CI proves compilation, unit tests, smoke tests, and binary audit. Interactive tray, hotkeys, physical DPI, old-iGPU OpenGL, physical microphone, multi-monitor, and i3 Gen 2 performance remain AWAITING PHYSICAL TEST.
+- Honest limit: CI proves compilation, unit tests, smoke tests, and binary audit. Interactive tray, hotkeys, physical DPI, old-iGPU OpenGL, physical microphone, multi-monitor, and i3 Gen 2 performance remain outstanding physical-test items.
 
 ## 18. v2.0.0-rc6 implementation status (config/updater/CLI/packaging)
 
@@ -483,7 +483,7 @@ Weaknesses to acknowledge:
 
 ## 20. v2.0.0-rc9 implementation status
 
-Status: AWAITING PHYSICAL TEST on Windows 10 LTSC / Core i3 Gen 2.
+Status: physical test on Windows 10 LTSC / Core i3 Gen 2 outstanding.
 
 - Image/Video/Preview editors open maximized; inline text stable (fixed Id + suppress outside-click); 16-preset color grid + More Colors... + 1:1 eyedropper from the original buffer.
 - Video Editor in 3 zones (Back/Main Menu, preview + interactive crop, timeline with thumbnails/playhead/trim) and native Media Foundation MP4 export (trim, cut middle, crop, volume, speed) without FFmpeg; optional FFmpeg only for lossless/WebM/remux.
@@ -496,7 +496,7 @@ Status: AWAITING PHYSICAL TEST on Windows 10 LTSC / Core i3 Gen 2.
 
 ## 21. v2.0.0-rc10 implementation status
 
-Status: AWAITING PHYSICAL TEST on Windows 10 LTSC / Core i3 Gen 2; not final, not code-signed.
+Status: physical test on Windows 10 LTSC / Core i3 Gen 2 outstanding; not final, not code-signed.
 
 - Diagonal 1366x768 root cause: MF video processor aligns row pitch (NV12 1366 -> 1376, RGB32 -> 5472) while `MF_MT_DEFAULT_STRIDE` may be absent; the old fallback assumed tight stride. `effective_stride` now derives the real pitch from the sample buffer length (sign preserved for bottom-up), BT.709 above 720p / BT.601 below, odd NV12 dimensions rejected cleanly. CI encodes/exports 1366x768 and pixel-checks a vertical white|black boundary.
 - Check-for-Updates toast: `check_updates_now` saved settings through the toast-raising path; it now saves quietly and the update dialogs are modal with the toast cleared.
@@ -507,7 +507,7 @@ Status: AWAITING PHYSICAL TEST on Windows 10 LTSC / Core i3 Gen 2; not final, no
 
 ## 22. v2.0.0-rc11 implementation status
 
-Status: IN PROGRESS: awaiting green CI and physical test on Windows 10 LTSC / Core i3 Gen 2; not final, not code-signed. Figures are recorded in `BENCHMARK-REPORT.md` only after the release binary exists.
+Status: superseded by rc14/rc15 below. Physical test on Windows 10 LTSC / Core i3 Gen 2 remains outstanding; not final, not code-signed.
 
 - Packaging fixes carried in from PR #1: a failed native export no longer leaves a `*.partial.mp4` behind; the Inno wizard keeps `{app}\Captures` after a successful install where the user chose it (`MediaFolderKept`), while a cancelled wizard still removes the empty folder; the WiX build receives `-d ProductVersion=$numeric` so the MSI version derives from the Cargo version (rc11 = 2.0.11.0, final 2.0.0 = 2.0.99.0) with no hardcoded version in `packaging/LukeCapture.wxs`.
 - CI QA gates added for RC11 (`.github/workflows/windows.yml`): ffprobe asserts on the 640x360 and 1366x768 encode tests (video `bit_rate` floor, `avg_frame_rate` = 30, `nb_frames`, `|audio - video| < 40 ms`); native export duration asserted within ±2% at the speed the CLI test path covers; ISCC 0-warning assert; an interactive-wizard clean install asserting `{app}\Captures` still exists after the wizard finishes; MSI `ProductVersion` numeric derivation simulated for 2.0.0 -> 2.0.99.0; seven new mandatory UI screenshots (Hub Edit Video (File), editor Select + Delete Object, transparent inline text, HSV + #HEX color picker, Video Editor split segment selected, Review with exactly one `Saved:` line, recording toolbar without clipped text). Screenshot state triggers use `LUKE_CAPTURE_CI_*` environment variables read by the app; a missing or undersized screenshot fails CI.
@@ -577,3 +577,64 @@ Status: IN PROGRESS: awaiting green CI and physical test on Windows 10 LTSC / Co
   uninstall. Measured `--delay 3`: capture started 3.0 s later than the same
   run without the flag. Encoding and MP4 export cannot be judged on the host,
   because Wine's Media Foundation has no H.264 encoder.
+
+## 25. v2.0.0-rc14 implementation status
+
+- Published pre-release. CI `windows-latest` run `52756331401`: format,
+  i18n check, `cargo check`, `clippy -D warnings`, 263 unit tests and 4
+  integration tests, Inno and MSI installers, in-place upgrade from RC10,
+  27 mandatory UI screenshots. Exe 5,537,280 bytes; MSI `ProductVersion`
+  2.0.14.0. Figures in `BENCHMARK-REPORT.md`.
+- Editor input: Ctrl-locked draft shapes and wheel-over-slider through one
+  choke point; crop cuts the preview outside crop mode; transport buttons
+  are 46 px circles; preview decode is sequential with a 33 ms gate.
+- Installer: the uninstaller removes only the output folder the wizard
+  created, only when empty and setup never finished; `Run\LukeCapture`
+  ownership check in the Inno uninstaller.
+
+## 26. v2.0.0-rc15 implementation status (source, unreleased)
+
+- Updater (`src/updater.rs`): structural JSON parsing of the Releases
+  response (depth-capped; release-notes text cannot fake a release);
+  exact-version, duplicate-safe asset selection; initial download URL
+  allowlisted to this repository's GitHub release downloads and redirect
+  hosts narrowed to exact GitHub hosts; downloads stream to a
+  create-new file in a unique temp directory under per-type caps
+  (releases JSON 8 MiB, SHA256SUMS 64 KiB, setup/portable 128 MiB);
+  helper copy is uniquely named and hash-verified against the running
+  exe; portable swap takes a mandatory SHA-256, re-verifies the staged
+  file in the helper, preserves a pre-existing `.old` backup, and rolls
+  back when the new exe cannot start; a failed helper never deletes a
+  setup path that failed validation; MSI installations are detected via
+  the recorded `InstallFolder` and are not portable-swapped.
+- Config (`src/config.rs`): UTF-16 LE/BE BOM decoding, zero-byte config
+  treated as corrupt with backup, BOM-safe unknown-key warning with
+  full nested paths, unknown keys backed up before save, unreadable
+  existing config refused, unique-temp write with fsync and no
+  delete-destination fallback, safe writable probe (unique create-new
+  name, 60 s cache), AppData config preferred over creating a portable
+  one, empty/relative `APPDATA` rejected, `delay_seconds` clamped to
+  60, preset/tray strings canonicalised, dead keys
+  `filename_pattern`/`cleanup_temp_files` removed, single-pass
+  `tr_format` placeholders, BOM/single-quote tolerant language read.
+- CLI (`src/main.rs`): `args_os` (non-Unicode arguments cannot panic;
+  helper paths keep the raw `OsString`), exact arity for every mode,
+  `--delay` restricted to capture modes, bilingual `--help` generated
+  from the mode table with real required arguments, unknown first
+  arguments masked in the log, bilingual `--check-update` output,
+  internal `--remove-owned-run-value` mode for the MSI uninstaller.
+- Logging (`src/logging.rs`): interprocess lock file around rotation
+  and append, symlinked log replaced not followed, ESC/bidi/zero-width
+  control characters stripped from messages.
+- Packaging: Inno `AppMutex` lists tray and Hub mutexes (silent update
+  closes the app via CloseApplications instead of aborting); Inno and
+  MSI refuse to install over each other; MSI records `InstallFolder`
+  and removes `Run\LukeCapture` through the app's ownership check;
+  unquoted Run values with spaces parse to their `.exe`; write probes
+  use fresh names; initial config write failures are reported.
+- CI: i18n `--self-test` probes run before the tree scan, Rust pinned
+  to 1.95, release link flags for ASLR/DEP/CFG with dumpbin DLL
+  characteristic verification, manual release dispatch requires the
+  expected exe SHA-256.
+- Physical test on Windows 10 LTSC / Core i3 Gen 2 remains outstanding.
+  Nothing in this section is a physical-test claim.

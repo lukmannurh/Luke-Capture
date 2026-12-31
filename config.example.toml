@@ -1,36 +1,34 @@
 output_directory = ""
-# true: dialog Simpan Sebagai muncul setiap screenshot/rekaman selesai.
-# false: simpan langsung ke last_save_folder (atau output_directory).
+# true: the Save As dialog appears after every screenshot/recording.
+# false: save directly to last_save_folder (or output_directory).
 always_ask_save_location = true
-# Folder terakhir dipilih di dialog Simpan Sebagai.
-# Kosong = pakai output_directory / folder hasil default.
+# Folder last chosen in the Save As dialog.
+# Empty = use output_directory / the default results folder.
 last_save_folder = ""
-# Cek pembaruan otomatis saat Control Hub dibuka.
+# Check for updates automatically when the Control Hub opens.
 check_updates_auto = true
-# Kanal pembaruan: "stable" atau "pre-release".
+# Update channel: "stable" or "pre-release".
 update_channel = "pre-release"
-# Tema: "system" (ikuti Windows), "light", atau "dark".
+# Theme: "system" (follow Windows), "light", or "dark".
 theme = "system"
 image_format = "png"
-filename_pattern = "capture-%Y-%m-%d_%H-%M-%S"
 delay_seconds = 0
 include_cursor = false
 copy_to_clipboard = true
 open_editor_after_capture = true
-# hub = Control Hub, snip = langsung pilih area
+# hub = Control Hub, snip = select an area directly
 tray_left_click = "hub"
-cleanup_temp_files = true
-# RC6: false (default) = tombol X menutup Luke Capture sepenuhnya,
-# tidak ada proses latar belakang. true = hanya proses tray ringan
-# yang tetap aktif untuk hotkey global.
+# false (default) = the X button closes Luke Capture completely,
+# no background process. true = only a light tray process stays
+# active for global hotkeys.
 close_to_tray = false
-# RC6: jalankan saat Windows menyala. Default false; entri Registry
-# Run hanya dibuat bila Anda mengaktifkannya di Pengaturan.
+# Run at Windows startup. Default false; the Registry Run entry is
+# only created when you enable it in Settings.
 run_at_startup = false
-# RC6: false (default) = screenshot TIDAK auto-simpan ke disk
-# (clipboard/editor dulu, file ditulis saat Simpan ditekan).
+# false (default) = screenshots are NOT auto-saved to disk
+# (clipboard/editor first, the file is written when you press Save).
 auto_save_screenshots = false
-# Bahasa antarmuka: "id" (Indonesia) atau "en" (English).
+# Interface language: "id" (Indonesian) or "en" (English).
 language = "id"
 
 [hotkeys]
@@ -45,18 +43,18 @@ fps = 30
 system_audio = true
 microphone = false
 countdown_seconds = 0
-# Volume Pre-Record: mic 0-300%, sistem 0-150% (100 normal) + mute.
+# Pre-Record volume: microphone 0-300%, system 0-150% (100 normal) + mute.
 microphone_volume_percent = 100
-# RC9: AGC/auto-boost mic ringan (default true).
+# Light microphone AGC/auto-boost (default true).
 microphone_agc = true
 system_volume_percent = 100
 microphone_muted = false
 system_muted = false
-# RC8: kursor ikut terekam (default true).
+# Include the cursor in recordings (default true).
 show_cursor = true
-# RC8: ID perangkat mikrofon/loopback terpilih; kosong = default Windows.
+# Selected microphone/loopback device IDs; empty = Windows default.
 microphone_device_id = ""
 loopback_device_id = ""
-# RC8: false (default) = .lcmeta.json internal di
-# %APPDATA%\LukeCapture\meta; true = di samping MP4.
+# false (default) = internal .lcmeta.json in
+# %APPDATA%\LukeCapture\meta; true = next to the MP4.
 save_metadata_sidecar = false

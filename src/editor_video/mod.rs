@@ -195,11 +195,31 @@ impl VideoEdit {
     /// Menandai segmen tengah untuk dibuang. Rentang yang tumpang tindih
     /// digabung dan rentang di luar trim dipotong, bukan membuat state rusak.
     pub fn add_cut(&mut self, range: TimeRange) -> Result<(), VideoEditError> {
+        if range.end <= range.start {
+            return Err(VideoEditError::EmptyRange {
+                start: range.start,
+                end: range.end,
+            });
+        }
         if range.end > self.source_duration {
             return Err(VideoEditError::InvalidRemovedRange {
                 range,
                 source_duration: self.source_duration,
             });
+        }
+        // A cut that does not intersect the trim changes nothing;
+        // accepting it would create a phantom undo step.
+        if range.intersection(self.trim_range()).is_none() {
+            return Err(VideoEditError::CutOutsideTrim { range });
+        }
+        // A cut already fully covered by existing removed ranges
+        // is a duplicate: reject it instead of reporting success
+        // for a no-op (same phantom-undo problem).
+        let covered = normalize_ranges(self.removed_ranges.clone())
+            .iter()
+            .any(|existing| existing.start <= range.start && range.end <= existing.end);
+        if covered {
+            return Err(VideoEditError::DuplicateCut { range });
         }
         let old = self.removed_ranges.clone();
         self.removed_ranges.push(range);
@@ -294,6 +314,65 @@ impl VideoEdit {
             }
         }
         self.trim_end
+    }
+
+    /// Backward variant of `snap_to_kept` for J / seek-back: a
+    /// time inside a removed range (or past the trim) lands at
+    /// the end of the previous kept segment instead of jumping
+    /// forward over the gap. The 1 ms step back keeps the
+    /// playhead inside that segment, not on the removed frame.
+    pub fn snap_to_kept_backward(&self, time: Duration) -> Duration {
+        let mut previous_end: Option<Duration> = None;
+        for segment in self.kept_segments() {
+            if segment.contains(time) {
+                return time;
+            }
+            if time < segment.start {
+                break;
+            }
+            previous_end = Some(segment.end);
+        }
+        match previous_end {
+            Some(end) => end.saturating_sub(Duration::from_millis(1)).max(self.trim_start),
+            None => self.trim_start,
+        }
+    }
+
+    /// Nearest kept time for click-seek: inside a removed range
+    /// the closer kept boundary wins, so clicking a hole near
+    /// its start does not jump to its far end.
+    pub fn nearest_kept_time(&self, time: Duration) -> Duration {
+        let clamped = time.clamp(self.trim_start, self.trim_end);
+        if self.source_to_output(clamped).is_some() || clamped >= self.trim_end {
+            return clamped.min(self.trim_end);
+        }
+        let forward = self.snap_to_kept(clamped);
+        let backward = self.snap_to_kept_backward(clamped);
+        if forward >= self.trim_end
+            || clamped.saturating_sub(backward) <= forward.saturating_sub(clamped)
+        {
+            backward
+        } else {
+            forward
+        }
+    }
+
+    /// Output position for display: like `source_to_output`,
+    /// but a playhead inside a removed range shows the output
+    /// position of the nearest kept boundary instead of the
+    /// total output duration.
+    pub fn source_to_output_nearest(&self, source_time: Duration) -> Duration {
+        if let Some(output) = self.source_to_output(source_time) {
+            return output;
+        }
+        let mut kept_before = Duration::ZERO;
+        for segment in self.kept_segments() {
+            if source_time < segment.start {
+                return divide_duration(kept_before, self.speed.factor());
+            }
+            kept_before += segment.duration();
+        }
+        self.output_duration()
     }
 
     /// Durasi materi sumber yang dipertahankan, sebelum perubahan kecepatan.
@@ -492,6 +571,12 @@ pub enum VideoEditError {
         source_duration: Duration,
     },
     NothingKept,
+    CutOutsideTrim {
+        range: TimeRange,
+    },
+    DuplicateCut {
+        range: TimeRange,
+    },
     InvalidCrop {
         crop: Rect,
         source_width: u32,
@@ -528,6 +613,16 @@ impl fmt::Display for VideoEditError {
                 range.start, range.end
             ),
             Self::NothingKept => write!(f, "Semua bagian video dibuang; tidak ada output."),
+            Self::CutOutsideTrim { range } => write!(
+                f,
+                "Potongan {:?} sampai {:?} di luar trim; tidak ada yang berubah.",
+                range.start, range.end
+            ),
+            Self::DuplicateCut { range } => write!(
+                f,
+                "Potongan {:?} sampai {:?} sudah dibuang sebelumnya.",
+                range.start, range.end
+            ),
             Self::InvalidCrop {
                 crop,
                 source_width,
@@ -607,6 +702,29 @@ impl VideoEditError {
                 "Semua bagian video dibuang; tidak ada output."
             }
             .to_string(),
+            Self::CutOutsideTrim { range } => {
+                if en {
+                    format!(
+                        "Cut {:?} to {:?} is outside the trim; nothing changed.",
+                        range.start, range.end
+                    )
+                } else {
+                    format!(
+                        "Potongan {:?} sampai {:?} di luar trim; tidak ada yang berubah.",
+                        range.start, range.end
+                    )
+                }
+            }
+            Self::DuplicateCut { range } => {
+                if en {
+                    format!("Cut {:?} to {:?} was already removed.", range.start, range.end)
+                } else {
+                    format!(
+                        "Potongan {:?} sampai {:?} sudah dibuang sebelumnya.",
+                        range.start, range.end
+                    )
+                }
+            }
             Self::InvalidCrop {
                 crop,
                 source_width,
@@ -675,11 +793,11 @@ fn yuv_to_rgba(y: f32, u: f32, v: f32) -> [u8; 4] {
 /// baris Y dalam byte (>= width); UV plane mulai sesudah
 /// `stride * height` byte. Mengembalikan None bila buffer kurang.
 pub fn nv12_to_rgba(bytes: &[u8], width: u32, height: u32, stride: usize) -> Option<Vec<u8>> {
-    // RC10 S135: dimensi ganjil ditolak bersih (NV12 4:2:0
-    // butuh genap; 3x3 dulu bisa panic di indeks UV).
-    if !width.is_multiple_of(2) || !height.is_multiple_of(2) {
-        return None;
-    }
+    // Odd dimensions are valid video (e.g. 853x480 crops): the
+    // chroma plane holds ceil(w/2) pairs and ceil(h/2) rows, and
+    // the last column/row reuses the final chroma sample. Every
+    // index below is bounds-checked, so odd sizes convert
+    // instead of being rejected or panicking.
     let width = width as usize;
     let height = height as usize;
     if width == 0 || height == 0 || stride < width {
@@ -687,16 +805,24 @@ pub fn nv12_to_rgba(bytes: &[u8], width: u32, height: u32, stride: usize) -> Opt
     }
     let uv_offset = stride.checked_mul(height)?;
     let uv_rows = height.div_ceil(2);
-    if bytes.len() < uv_offset + stride * uv_rows {
+    // Tight odd-width buffers (normalize_nv12 output) store
+    // chroma rows one byte wider than the luma rows.
+    let chroma_width = width.div_ceil(2) * 2;
+    let uv_stride = if stride == width && width % 2 == 1 {
+        chroma_width
+    } else {
+        stride
+    };
+    if bytes.len() < uv_offset + uv_stride * (uv_rows - 1) + chroma_width.min(uv_stride) {
         return None;
     }
     let mut rgba = Vec::with_capacity(width * height * 4);
     for row in 0..height {
         for column in 0..width {
             let y = bytes[row * stride + column] as f32;
-            let uv_index = uv_offset + (row / 2) * stride + (column / 2) * 2;
-            let u = bytes[uv_index] as f32;
-            let v = bytes[uv_index + 1] as f32;
+            let uv_index = uv_offset + (row / 2) * uv_stride + (column / 2) * 2;
+            let u = *bytes.get(uv_index)? as f32;
+            let v = *bytes.get(uv_index + 1)? as f32;
             rgba.extend_from_slice(&yuv_to_rgba(y, u, v));
         }
     }
@@ -706,12 +832,11 @@ pub fn nv12_to_rgba(bytes: &[u8], width: u32, height: u32, stride: usize) -> Opt
 /// Konversi frame YUY2 (packed Y0 U Y1 V) menjadi RGBA rapat
 /// top-down. `stride` pitch baris dalam byte (>= width * 2).
 pub fn yuy2_to_rgba(bytes: &[u8], width: u32, height: u32, stride: usize) -> Option<Vec<u8>> {
-    if !width.is_multiple_of(2) {
-        return None;
-    }
     let width = width as usize;
     let height = height as usize;
-    if width == 0 || height == 0 || stride < width * 2 {
+    // Packed pairs cover ceil(w/2)*4 bytes; an odd last column
+    // shares the final pair.
+    if width == 0 || height == 0 || stride < width.div_ceil(2) * 4 {
         return None;
     }
     if bytes.len() < stride * height {
@@ -721,9 +846,9 @@ pub fn yuy2_to_rgba(bytes: &[u8], width: u32, height: u32, stride: usize) -> Opt
     for row in 0..height {
         for column in 0..width {
             let pair = row * stride + (column / 2) * 4;
-            let y = bytes[pair + (column % 2) * 2] as f32;
-            let u = bytes[pair + 1] as f32;
-            let v = bytes[pair + 3] as f32;
+            let y = *bytes.get(pair + (column % 2) * 2)? as f32;
+            let u = *bytes.get(pair + 1)? as f32;
+            let v = *bytes.get(pair + 3)? as f32;
             rgba.extend_from_slice(&yuv_to_rgba(y, u, v));
         }
     }
@@ -732,7 +857,10 @@ pub fn yuy2_to_rgba(bytes: &[u8], width: u32, height: u32, stride: usize) -> Opt
 
 /// Format waktu editor `mm:ss` (atau `h:mm:ss` di atas 1 jam).
 pub fn format_mm_ss(duration: Duration) -> String {
-    let total = duration.as_secs();
+    // Round to the nearest second so 19.9 s reads 00:20, the
+    // same value the one-decimal metadata summary shows,
+    // instead of truncating to 00:19.
+    let total = (duration.as_secs_f64()).round() as u64;
     let (hours, minutes, seconds) = (total / 3600, (total % 3600) / 60, total % 60);
     if hours > 0 {
         format!("{hours}:{minutes:02}:{seconds:02}")
@@ -750,9 +878,6 @@ pub fn format_mm_ss(duration: Duration) -> String {
 /// `|stride| * height` byte dengan orientasi yang sama.
 /// Mengembalikan `None` bila buffer kurang — tidak pernah panic.
 pub fn normalize_nv12(bytes: &[u8], width: u32, height: u32, stride: i32) -> Option<Vec<u8>> {
-    if !width.is_multiple_of(2) || !height.is_multiple_of(2) {
-        return None;
-    }
     let width = width as usize;
     let height = height as usize;
     let pitch = stride.unsigned_abs() as usize;
@@ -761,22 +886,25 @@ pub fn normalize_nv12(bytes: &[u8], width: u32, height: u32, stride: i32) -> Opt
     }
     let uv_offset = pitch.checked_mul(height)?;
     let uv_rows = height.div_ceil(2);
+    // Chroma row width in bytes: ceil(w/2) interleaved pairs.
+    let chroma_width = width.div_ceil(2) * 2;
     if bytes.len() < uv_offset + pitch * uv_rows {
         return None;
     }
     let bottom_up = stride < 0;
-    let mut out = vec![0u8; width * height * 3 / 2];
+    let mut out = vec![0u8; width * height + chroma_width * uv_rows];
     for row in 0..height {
         let source_row = if bottom_up { height - 1 - row } else { row };
         out[row * width..(row + 1) * width]
             .copy_from_slice(&bytes[source_row * pitch..source_row * pitch + width]);
     }
     let uv_out = width * height;
+    let copy_width = chroma_width.min(pitch);
     for row in 0..uv_rows {
         let source_row = if bottom_up { uv_rows - 1 - row } else { row };
         let source = uv_offset + source_row * pitch;
-        out[uv_out + row * width..uv_out + (row + 1) * width]
-            .copy_from_slice(&bytes[source..source + width]);
+        out[uv_out + row * chroma_width..uv_out + row * chroma_width + copy_width]
+            .copy_from_slice(&bytes[source..source + copy_width]);
     }
     Some(out)
 }
@@ -785,11 +913,13 @@ pub fn normalize_nv12(bytes: &[u8], width: u32, height: u32, stride: i32) -> Opt
 /// luar frame atau buffer kurang.
 pub fn crop_nv12(bytes: &[u8], width: u32, height: u32, crop: Rect) -> Option<Vec<u8>> {
     let crop = crop.even_dimensions();
+    let chroma_width = (width as usize).div_ceil(2) * 2;
+    let uv_rows = (height as usize).div_ceil(2);
     if crop.x < 0
         || crop.y < 0
         || crop.right() > width as i32
         || crop.bottom() > height as i32
-        || bytes.len() < width as usize * height as usize * 3 / 2
+        || bytes.len() < width as usize * height as usize + chroma_width * uv_rows
     {
         return None;
     }
@@ -805,7 +935,7 @@ pub fn crop_nv12(bytes: &[u8], width: u32, height: u32, crop: Rect) -> Option<Ve
     let uv_source = w * h;
     let uv_out = cw * ch;
     for row in 0..ch / 2 {
-        let source = uv_source + (cy / 2 + row) * w + cx;
+        let source = uv_source + (cy / 2 + row) * chroma_width + cx;
         out[uv_out + row * cw..uv_out + (row + 1) * cw]
             .copy_from_slice(&bytes[source..source + cw]);
     }
@@ -835,7 +965,7 @@ pub fn effective_stride(
         RawFrameFormat::Yuy2 => width as usize * 2,
     };
     let rows = match format {
-        RawFrameFormat::Nv12 => height as usize * 3 / 2,
+        RawFrameFormat::Nv12 => height as usize + (height as usize).div_ceil(2),
         _ => height as usize,
     };
     let declared_pitch = declared.unsigned_abs() as usize;
@@ -896,10 +1026,26 @@ pub fn segment_at(
     if playhead < edit.trim_start || playhead >= edit.trim_end {
         return None;
     }
+    // A playhead inside an already-removed range has no
+    // deletable segment; the highlight must not cover the hole.
+    if edit
+        .removed_ranges
+        .iter()
+        .any(|range| range.contains(playhead))
+    {
+        return None;
+    }
     let mut bounds: Vec<Duration> = vec![edit.trim_start];
+    // Removed-range edges are segment bounds too, so the
+    // returned segment never spans across a hole.
     let mut splits: Vec<Duration> = split_points
         .iter()
         .copied()
+        .chain(
+            edit.removed_ranges
+                .iter()
+                .flat_map(|range| [range.start, range.end]),
+        )
         .filter(|point| *point > edit.trim_start && *point < edit.trim_end)
         .collect();
     splits.sort_unstable();
@@ -1161,10 +1307,13 @@ mod rc10_tests {
 
     #[test]
     fn dimensi_ganjil_ditolak_tanpa_panic() {
-        assert!(normalize_nv12(&[0u8; 64], 3, 3, 4).is_none());
-        assert!(normalize_nv12(&[0u8; 4096], 1365, 767, 1366).is_none());
-        assert!(nv12_to_rgba(&[0u8; 64], 3, 3, 4).is_none());
-        assert!(yuy2_to_rgba(&[0u8; 64], 3, 2, 8).is_none());
+        // Odd sizes are valid video and now convert; only a
+        // too-small buffer is rejected, never a panic.
+        assert!(normalize_nv12(&[128u8; 64], 3, 3, 4).is_some());
+        assert!(normalize_nv12(&[128u8; 4096], 1365, 767, 1366).is_none());
+        assert_eq!(nv12_to_rgba(&[128u8; 64], 3, 3, 4).unwrap().len(), 36);
+        assert_eq!(yuy2_to_rgba(&[128u8; 64], 3, 2, 8).unwrap().len(), 24);
+        assert!(nv12_to_rgba(&[0u8; 4], 3, 3, 4).is_none());
     }
 
     #[test]
@@ -1215,9 +1364,26 @@ mod rc10_tests {
     }
 }
 
-/// Path parsial export: ekstensi mengikuti tujuan
-/// (`.partial.mp4` / `.partial.gif`, RC10 — GIF dulu salah
-/// memakai `.partial.mp4`).
+/// Unique token for partial/backup names: pid + process-wide
+/// counter + wall-clock nanos. Two exports to the same output
+/// (or a leftover file from a crashed run) never share a path,
+/// so no export deletes or truncates another export's file.
+fn unique_file_token() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|value| value.as_nanos())
+        .unwrap_or(0);
+    format!("{}-{counter}-{nanos:x}", std::process::id())
+}
+
+/// Partial export path. The extension follows the target and
+/// the name still ends in `.partial.<ext>` so the stale-orphan
+/// sweep keeps recognising it, but a unique token sits before
+/// that suffix: concurrent exports to one output do not race
+/// on a single deterministic partial file.
 pub fn partial_path(output: &std::path::Path) -> PathBufAlias {
     let mut name = output
         .file_name()
@@ -1228,6 +1394,8 @@ pub fn partial_path(output: &std::path::Path) -> PathBufAlias {
         .extension()
         .map(|ext| ext.to_string_lossy().to_lowercase())
         .unwrap_or_else(|| "mp4".to_string());
+    name.push('.');
+    name.push_str(&unique_file_token());
     name.push_str(".partial.");
     name.push_str(&extension);
     output.with_file_name(name)
@@ -1236,15 +1404,99 @@ pub fn partial_path(output: &std::path::Path) -> PathBufAlias {
 /// Alias agar helper di atas terbaca ringkas.
 pub type PathBufAlias = std::path::PathBuf;
 
-/// RC10 H-4: ganti output lama HANYA sesudah hasil baru siap,
-/// tanpa menghapus output lama sebelum rename sukses. Output
-/// lama dipindah ke nama cadangan, parsial di-rename ke tujuan,
-/// cadangan dihapus; bila rename gagal cadangan dipulihkan
-/// sehingga pengguna tidak kehilangan file sebelumnya.
+/// Recover an orphaned backup from a crash inside a previous
+/// replace: if the output itself is missing but a unique
+/// `*.luke-backup` sibling for it exists, rename the newest
+/// one back. Only our unique-token pattern is touched; a
+/// user's own `<name>.luke-backup` file is never read or
+/// deleted.
+fn recover_orphan_backup(output: &std::path::Path) {
+    if output.exists() {
+        return;
+    }
+    let Some(parent) = output.parent() else { return };
+    let parent = if parent.as_os_str().is_empty() {
+        std::path::Path::new(".")
+    } else {
+        parent
+    };
+    let prefix = format!(
+        "{}.",
+        output.file_name().unwrap_or_default().to_string_lossy()
+    );
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return;
+    };
+    let mut newest: Option<(std::time::SystemTime, PathBufAlias)> = None;
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with(&prefix) && name.ends_with(".luke-backup") {
+            let modified = entry
+                .metadata()
+                .and_then(|meta| meta.modified())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            if newest.as_ref().is_none_or(|(at, _)| modified > *at) {
+                newest = Some((modified, entry.path()));
+            }
+        }
+    }
+    if let Some((_, backup)) = newest {
+        let _ = std::fs::rename(&backup, output);
+    }
+}
+
+/// Replace the old output only after the new result is ready.
+/// On Windows this is a single `MoveFileExW` with
+/// REPLACE_EXISTING + WRITE_THROUGH: there is no crash window
+/// where the output is missing, and no backup file is created
+/// or deleted. Elsewhere (unit tests) a unique-token backup
+/// is used and restored if the second rename fails; a
+/// pre-existing user file is never removed.
 pub fn replace_output_atomic(
     partial: &std::path::Path,
     output: &std::path::Path,
 ) -> std::io::Result<()> {
+    recover_orphan_backup(output);
+    // Flush the partial to disk before it becomes the output.
+    if let Ok(file) = std::fs::File::open(partial) {
+        let _ = file.sync_all();
+    }
+    #[cfg(windows)]
+    {
+        // SAFETY: both paths are NUL-terminated UTF-16 buffers
+        // that live for the whole call; flags are documented
+        // MoveFileExW constants.
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn MoveFileExW(
+                existing: *const u16,
+                new_name: *const u16,
+                flags: u32,
+            ) -> i32;
+        }
+        const MOVEFILE_REPLACE_EXISTING: u32 = 0x0000_0001;
+        const MOVEFILE_WRITE_THROUGH: u32 = 0x0000_0008;
+        let wide = |path: &std::path::Path| {
+            path.to_string_lossy()
+                .encode_utf16()
+                .chain([0])
+                .collect::<Vec<u16>>()
+        };
+        let (from, to) = (wide(partial), wide(output));
+        let ok = unsafe {
+            MoveFileExW(
+                from.as_ptr(),
+                to.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if ok != 0 {
+            return Ok(());
+        }
+        // Fall through to the backup path below (e.g. the
+        // destination is locked by a player); it restores the
+        // old file if the rename still fails.
+    }
     if !output.exists() {
         return std::fs::rename(partial, output);
     }
@@ -1254,10 +1506,14 @@ pub fn replace_output_atomic(
             .unwrap_or_default()
             .to_string_lossy()
             .into_owned();
+        name.push('.');
+        name.push_str(&unique_file_token());
         name.push_str(".luke-backup");
         output.with_file_name(name)
     };
-    let _ = std::fs::remove_file(&backup);
+    // The backup name is unique and never pre-deleted: if it
+    // somehow exists, rename would fail rather than destroy a
+    // file we do not own.
     std::fs::rename(output, &backup)?;
     match std::fs::rename(partial, output) {
         Ok(()) => {
@@ -1265,8 +1521,6 @@ pub fn replace_output_atomic(
             Ok(())
         }
         Err(error) => {
-            // Pulihkan output lama; parsial dibiarkan untuk
-            // dibersihkan pemanggil.
             let _ = std::fs::rename(&backup, output);
             Err(error)
         }
@@ -1295,6 +1549,95 @@ pub fn peaks_from_pcm16_stereo(bytes: &[u8], buckets: usize) -> Vec<f32> {
         }
     }
     peaks
+}
+
+/// Streaming waveform peaks for arbitrarily long audio.
+///
+/// Buckets cover a span of frames that doubles (merging
+/// neighbour pairs) whenever the stream outgrows the current
+/// resolution, so memory stays at `buckets` floats no matter
+/// how long the file is, and the finished peaks always map
+/// across the whole duration instead of only the first
+/// minutes. Partial PCM frames split across chunks are
+/// carried over.
+pub struct StreamingPeaks {
+    buckets: usize,
+    peaks: Vec<f32>,
+    span_frames: u64,
+    frames_seen: u64,
+    carry: Vec<u8>,
+}
+
+impl StreamingPeaks {
+    pub fn new(buckets: usize) -> Self {
+        Self {
+            buckets,
+            peaks: vec![0.0; buckets],
+            span_frames: 1,
+            frames_seen: 0,
+            carry: Vec::new(),
+        }
+    }
+
+    pub fn push_pcm16_stereo(&mut self, bytes: &[u8]) {
+        if self.buckets == 0 {
+            return;
+        }
+        let mut data: &[u8] = bytes;
+        let mut joined: Vec<u8>;
+        if !self.carry.is_empty() {
+            joined = std::mem::take(&mut self.carry);
+            joined.extend_from_slice(bytes);
+            data = &joined;
+        }
+        let frames = data.len() / 4;
+        for frame in 0..frames {
+            while self.frames_seen / self.span_frames >= self.buckets as u64 {
+                // Merge neighbour pairs and double the span.
+                for index in 0..self.buckets / 2 {
+                    self.peaks[index] = self.peaks[index * 2].max(self.peaks[index * 2 + 1]);
+                }
+                if self.buckets % 2 == 1 {
+                    self.peaks[self.buckets / 2] = self.peaks[self.buckets - 1];
+                }
+                for peak in &mut self.peaks[self.buckets.div_ceil(2)..] {
+                    *peak = 0.0;
+                }
+                self.span_frames *= 2;
+            }
+            let bucket = (self.frames_seen / self.span_frames) as usize;
+            for channel in 0..2 {
+                let offset = frame * 4 + channel * 2;
+                let sample = i16::from_le_bytes([data[offset], data[offset + 1]]);
+                let value = (sample as f32 / 32768.0).abs();
+                if value > self.peaks[bucket] {
+                    self.peaks[bucket] = value;
+                }
+            }
+            self.frames_seen += 1;
+        }
+        self.carry = data[frames * 4..].to_vec();
+    }
+
+    pub fn finish(self) -> Vec<f32> {
+        if self.buckets == 0 || self.frames_seen == 0 {
+            return vec![0.0; self.buckets];
+        }
+        let filled = (self.frames_seen.div_ceil(self.span_frames) as usize).min(self.buckets);
+        // Resample the filled buckets across the full width so
+        // bucket i always covers the same fraction of the
+        // whole stream, however long it was.
+        (0..self.buckets)
+            .map(|index| {
+                let start = index * filled / self.buckets;
+                let end = ((index + 1) * filled / self.buckets).max(start + 1).min(filled);
+                self.peaks[start..end]
+                    .iter()
+                    .copied()
+                    .fold(0.0f32, f32::max)
+            })
+            .collect()
+    }
 }
 
 #[cfg(test)]
@@ -1380,5 +1723,138 @@ mod rc12_snap_tests {
             );
             t += Duration::from_millis(500);
         }
+    }
+}
+
+#[cfg(test)]
+mod audit_fix_tests {
+    use super::*;
+
+    fn secs(value: u64) -> Duration {
+        Duration::from_secs(value)
+    }
+
+    #[test]
+    fn add_cut_rejects_empty_outside_trim_and_duplicate() {
+        let mut edit = VideoEdit::new(secs(60), 1920, 1080).unwrap();
+        edit.set_trim(secs(10), secs(50)).unwrap();
+        // Empty range (constructed directly, bypassing ::new).
+        assert!(matches!(
+            edit.add_cut(TimeRange { start: secs(20), end: secs(20) }),
+            Err(VideoEditError::EmptyRange { .. })
+        ));
+        // Fully outside the trim: no-op must not succeed.
+        assert!(matches!(
+            edit.add_cut(TimeRange::new(secs(52), secs(55)).unwrap()),
+            Err(VideoEditError::CutOutsideTrim { .. })
+        ));
+        assert!(edit.removed_ranges.is_empty());
+        edit.add_cut(TimeRange::new(secs(20), secs(30)).unwrap()).unwrap();
+        // Exact duplicate and fully-covered sub-range.
+        assert!(matches!(
+            edit.add_cut(TimeRange::new(secs(20), secs(30)).unwrap()),
+            Err(VideoEditError::DuplicateCut { .. })
+        ));
+        assert!(matches!(
+            edit.add_cut(TimeRange::new(secs(22), secs(25)).unwrap()),
+            Err(VideoEditError::DuplicateCut { .. })
+        ));
+        // Partial overlap that removes new material still works.
+        edit.add_cut(TimeRange::new(secs(28), secs(35)).unwrap()).unwrap();
+        assert_eq!(edit.removed_ranges.len(), 1);
+    }
+
+    #[test]
+    fn segment_at_respects_removed_bounds() {
+        let mut edit = VideoEdit::new(secs(60), 1920, 1080).unwrap();
+        edit.add_cut(TimeRange::new(secs(20), secs(30)).unwrap()).unwrap();
+        let splits = [secs(10), secs(40)];
+        // Inside the hole: no deletable segment.
+        assert_eq!(segment_at(&edit, &splits, secs(25)), None);
+        // Kept part before the hole stops at the hole edge.
+        assert_eq!(
+            segment_at(&edit, &splits, secs(15)),
+            TimeRange::new(secs(10), secs(20)).ok()
+        );
+        assert_eq!(
+            segment_at(&edit, &splits, secs(35)),
+            TimeRange::new(secs(30), secs(40)).ok()
+        );
+    }
+
+    #[test]
+    fn snap_backward_nearest_and_output_nearest() {
+        let mut edit = VideoEdit::new(secs(60), 1920, 1080).unwrap();
+        edit.set_trim(secs(5), secs(55)).unwrap();
+        edit.add_cut(TimeRange::new(secs(20), secs(30)).unwrap()).unwrap();
+        // Backward from inside the hole lands in the prior segment.
+        let back = edit.snap_to_kept_backward(secs(25));
+        assert!(back < secs(20) && back >= secs(19));
+        assert_eq!(edit.snap_to_kept_backward(secs(2)), secs(5));
+        // Nearest boundary wins for click-seek.
+        assert!(edit.nearest_kept_time(secs(22)) < secs(20));
+        assert_eq!(edit.nearest_kept_time(secs(28)), secs(30));
+        assert_eq!(edit.nearest_kept_time(secs(2)), secs(5));
+        // Display position inside the hole is the boundary
+        // output time (15 s kept before it), not the total.
+        assert_eq!(edit.source_to_output_nearest(secs(25)), secs(15));
+        assert_eq!(edit.source_to_output_nearest(secs(2)), Duration::ZERO);
+        assert_eq!(
+            edit.source_to_output_nearest(secs(58)),
+            edit.output_duration()
+        );
+    }
+
+    #[test]
+    fn timecode_rounds_and_uses_hours() {
+        assert_eq!(format_mm_ss(Duration::from_millis(19_900)), "00:20");
+        assert_eq!(format_mm_ss(Duration::from_millis(19_400)), "00:19");
+        assert_eq!(format_mm_ss(Duration::from_secs(4_500)), "1:15:00");
+        assert_eq!(format_mm_ss(Duration::from_millis(59_600)), "01:00");
+    }
+
+    #[test]
+    fn partial_paths_are_unique_and_keep_suffix() {
+        let output = std::path::Path::new("video.mp4");
+        let (a, b) = (partial_path(output), partial_path(output));
+        assert_ne!(a, b);
+        assert!(a.to_string_lossy().ends_with(".partial.mp4"));
+    }
+
+    #[test]
+    fn replace_output_keeps_user_backup_file() {
+        let dir = std::env::temp_dir().join(format!("luke-replace-{}", unique_file_token()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let output = dir.join("video.mp4");
+        let partial = dir.join("new.partial.mp4");
+        let user_backup = dir.join("video.mp4.luke-backup");
+        std::fs::write(&output, b"old").unwrap();
+        std::fs::write(&partial, b"new").unwrap();
+        std::fs::write(&user_backup, b"mine").unwrap();
+        replace_output_atomic(&partial, &output).unwrap();
+        assert_eq!(std::fs::read(&output).unwrap(), b"new");
+        assert_eq!(std::fs::read(&user_backup).unwrap(), b"mine");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn streaming_peaks_cover_whole_stream_in_chunks() {
+        // 100k frames: silence, then a loud tail. Peaks must
+        // show the tail in the last buckets (whole-duration
+        // mapping), fed in odd-sized chunks that split frames.
+        let mut pcm = vec![0u8; 90_000 * 4];
+        for _ in 0..10_000 {
+            pcm.extend_from_slice(&30_000i16.to_le_bytes());
+            pcm.extend_from_slice(&0i16.to_le_bytes());
+        }
+        let mut peaks = StreamingPeaks::new(10);
+        for chunk in pcm.chunks(7_777) {
+            peaks.push_pcm16_stereo(chunk);
+        }
+        let peaks = peaks.finish();
+        assert_eq!(peaks.len(), 10);
+        assert!(peaks[0] < 0.01, "{peaks:?}");
+        assert!(peaks[9] > 0.9, "{peaks:?}");
+        assert!(StreamingPeaks::new(4).finish().iter().all(|p| *p == 0.0));
     }
 }

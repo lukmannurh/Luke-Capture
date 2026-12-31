@@ -64,7 +64,35 @@ mod tests {
     }
 }
 
+/// Cursor events are a local sidecar only (never uploaded). The
+/// list is capped so a long recording cannot grow it without bound.
+pub const MAX_TELEMETRY_EVENTS: usize = 10_000;
+
+fn json_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            ch if ch.is_control() => out.push_str(&format!("\\u{:04x}", ch as u32)),
+            ch => out.push(ch),
+        }
+    }
+    out
+}
+
 impl Telemetry {
+    /// Append one event, dropping the oldest past the cap.
+    pub fn push_event(&mut self, event: TelemetryEvent) {
+        if self.events.len() >= MAX_TELEMETRY_EVENTS {
+            self.events.remove(0);
+        }
+        self.events.push(event);
+    }
+
     pub fn to_json(&self) -> String {
         let events: Vec<String> = self
             .events
@@ -72,7 +100,10 @@ impl Telemetry {
             .map(|e| {
                 format!(
                     "{{\"t_ms\":{},\"x\":{},\"y\":{},\"kind\":\"{}\"}}",
-                    e.t_ms, e.x, e.y, e.kind
+                    e.t_ms,
+                    e.x,
+                    e.y,
+                    json_escape(&e.kind)
                 )
             })
             .collect();
@@ -105,6 +136,27 @@ mod more_tests {
     #[test]
     fn aspect_16_9() {
         assert_eq!(aspect_locked_height(1920, 16, 9), 1080);
+    }
+    #[test]
+    fn kind_is_json_escaped_and_events_capped() {
+        let mut t = Telemetry::default();
+        t.push_event(TelemetryEvent {
+            t_ms: 1,
+            x: 0,
+            y: 0,
+            kind: "click\"}\n".into(),
+        });
+        let json = t.to_json();
+        assert!(json.contains("click\\\"}\\n"), "{json}");
+        for index in 0..MAX_TELEMETRY_EVENTS {
+            t.push_event(TelemetryEvent {
+                t_ms: index as u64,
+                x: 0,
+                y: 0,
+                kind: "move".into(),
+            });
+        }
+        assert_eq!(t.events.len(), MAX_TELEMETRY_EVENTS);
     }
     #[test]
     fn zoom_peak_mid() {

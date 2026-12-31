@@ -269,10 +269,22 @@ pub fn estimate_video_bitrate_bps(
     let estimate = crate::encode::estimate_bitrate_bps(width, height, fps, base_720p30);
     let (minimum, maximum) = match preset {
         RecordingPreset::Hemat => (1_200_000, 6_000_000),
-        RecordingPreset::Seimbang => (1_800_000, 8_500_000),
+        // Balanced text range is 8-15 Mbps at 1080p; the old
+        // 8.5 Mbps cap starved high-fps/large frames (S0361).
+        RecordingPreset::Seimbang => (1_800_000, 15_000_000),
         RecordingPreset::Tajam => (2_500_000, 16_000_000),
     };
     estimate.clamp(minimum, maximum)
+}
+
+/// Consecutive WGC frame errors before the session is treated as
+/// dead and reopened. The counter itself lives on each session
+/// (see capture::windows), never in a process-global static, so
+/// parallel sessions cannot reset or trip each other.
+pub const WGC_CONSECUTIVE_ERROR_LIMIT: u32 = 90;
+
+pub const fn wgc_consecutive_error_limit_reached(count: u32) -> bool {
+    count >= WGC_CONSECUTIVE_ERROR_LIMIT
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -559,7 +571,7 @@ mod tests {
         // 1080p30 Seimbang 6-8,5 Mbps.
         let full_hd = RecordingPreset::Seimbang.resolve(1_920, 1_080, Some(30));
         assert!(
-            (6_000_000..=8_500_000).contains(&full_hd.video_bitrate_bps),
+            (6_000_000..=15_000_000).contains(&full_hd.video_bitrate_bps),
             "1080p {} bps",
             full_hd.video_bitrate_bps
         );
@@ -579,6 +591,22 @@ mod tests {
             RecordingPreset::parse("seimbang"),
             Some(RecordingPreset::Seimbang)
         );
+    }
+
+    #[test]
+    fn wgc_error_limit_is_per_session_threshold() {
+        assert!(!wgc_consecutive_error_limit_reached(0));
+        assert!(!wgc_consecutive_error_limit_reached(
+            WGC_CONSECUTIVE_ERROR_LIMIT - 1
+        ));
+        assert!(wgc_consecutive_error_limit_reached(
+            WGC_CONSECUTIVE_ERROR_LIMIT
+        ));
+        assert!(wgc_consecutive_error_limit_reached(u32::MAX));
+        // Balanced 1080p60 must be allowed past the old 8.5 Mbps cap.
+        let balanced60 = estimate_video_bitrate_bps(RecordingPreset::Seimbang, 1_920, 1_080, 60);
+        assert!(balanced60 > 8_500_000, "balanced60 {balanced60}");
+        assert!(balanced60 <= 15_000_000);
     }
 
     #[test]

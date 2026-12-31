@@ -15,9 +15,10 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install Rust stable
+      - name: Install Rust 1.95 (pinned, matches Cargo rust-version)
         uses: dtolnay/rust-toolchain@stable
         with:
+          toolchain: "1.95"
           targets: x86_64-pc-windows-msvc
           components: clippy, rustfmt
 
@@ -40,7 +41,10 @@ jobs:
 
       - name: i18n UI strings wrapped (RC8 3.4)
         shell: pwsh
-        run: python scripts/check-i18n.py
+        run: |
+          python scripts/check-i18n.py --self-test
+          if ($LASTEXITCODE -ne 0) { throw 'check-i18n self-test failed' }
+          python scripts/check-i18n.py
 
       - name: Check Windows target
         run: cargo check --all-targets --locked --target x86_64-pc-windows-msvc
@@ -52,6 +56,11 @@ jobs:
         run: cargo test --all-targets --locked --target x86_64-pc-windows-msvc
 
       - name: Build release
+        env:
+          # PE hardening: ASLR (dynamic base, high-entropy VA), DEP
+          # (NX), and Control Flow Guard load config. The audit step
+          # below verifies the DLL characteristics are present.
+          RUSTFLAGS: "-C link-arg=/DYNAMICBASE -C link-arg=/HIGHENTROPYVA -C link-arg=/NXCOMPAT -C link-arg=/GUARD:CF"
         run: cargo build --release --locked --target x86_64-pc-windows-msvc
 
       - name: Audit binary and package portable artifact
@@ -89,6 +98,16 @@ jobs:
             throw "PE subsystem is not Windows GUI: $subsystem"
           }
 
+          # PE hardening characteristics must be present in the
+          # shipped binary, not just requested at link time.
+          $headerText = $headers -join "`n"
+          foreach ($trait in @('High Entropy Virtual Addresses', 'Dynamic base', 'NX compatible', 'Guard CF')) {
+            if ($headerText -notmatch [regex]::Escape($trait)) {
+              throw "PE DLL characteristic missing: $trait"
+            }
+          }
+          Write-Host 'PE hardening OK: High Entropy VA, Dynamic base (ASLR), NX compatible (DEP), Guard CF'
+
           $dlls = $dependents | Select-String -Pattern '^\s+([A-Za-z0-9_.-]+\.dll)\s*$' |
             ForEach-Object { $_.Matches[0].Groups[1].Value } | Sort-Object -Unique
           # Static CRT: tidak boleh bergantung pada runtime VC++ terpisah.
@@ -116,6 +135,7 @@ jobs:
             "PE subsystem: $($subsystem.Matches[0].Groups[1].Value)"
             "Manifest: PerMonitorV2 + CommonControls v6 embedded"
             "CRT: static (+crt-static), tanpa VCRUNTIME140/MSVCP140/api-ms-win-crt"
+            "PE hardening: High Entropy VA + Dynamic base (ASLR) + NX compatible (DEP) + Guard CF"
             "DLL dependencies:"
             ($dlls | ForEach-Object { "- $_" })
             "CI cannot verify: interactive tray, global hotkeys, DPI 125%/150%, Intel HD old driver, physical multi-monitor."

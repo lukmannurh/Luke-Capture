@@ -2,8 +2,7 @@ use crate::capture::{CaptureBackend, backend_chain};
 use crate::config::{tr, tr_format};
 use crate::geometry::Rect;
 use crate::image_buffer::ImageBuffer;
-use std::cell::RefCell;
-use std::sync::atomic::Ordering;
+use std::cell::{Cell, RefCell};
 use windows::Graphics::Capture::{Direct3D11CaptureFramePool, GraphicsCaptureItem};
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
@@ -92,6 +91,7 @@ pub fn draw_cursor_into_pixels(
     // GetIconInfo dimiliki pemanggil dan selalu di-DeleteObject;
     // GetDIBits menulis ke Vec yang ukurannya dihitung dari
     // dimensi bitmap; semua indeks piksel diperiksa batasnya.
+    // SAFETY: see the invariant directly above.
     unsafe {
         let mut info = CURSORINFO {
             cbSize: std::mem::size_of::<CURSORINFO>() as u32,
@@ -934,7 +934,6 @@ fn capture_wgc_target(
     }
 }
 
-static WGC_CONSECUTIVE_ERRORS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 enum SessionInner {
     Wgc {
@@ -948,6 +947,10 @@ enum SessionInner {
         /// SetIsCursorCaptureEnabled gagal: gambar kursor manual
         /// (fallback GDI) sesudah frame ditulis.
         manual_cursor: bool,
+        /// Consecutive TryGetNextFrame errors for THIS session only.
+        /// A process-global counter let one session reset or trip
+        /// another session's reopen threshold (S0366/S0367).
+        consecutive_errors: Cell<u32>,
     },
     Dxgi {
         device: ID3D11Device,
@@ -1155,9 +1158,6 @@ impl VideoCaptureSession {
             session
                 .StartCapture()
                 .map_err(|error| win_error(tr("WGC gagal mulai", "WGC failed to start"), error))?;
-            // B07-N5: penghitung ini statis. Sesi baru harus mulai dari nol,
-            // supaya error sesi lama tidak mempercepat ambang reopen sesi baru.
-            WGC_CONSECUTIVE_ERRORS.store(0, Ordering::Relaxed);
             Ok(SessionInner::Wgc {
                 device,
                 context,
@@ -1167,6 +1167,7 @@ impl VideoCaptureSession {
                 monitor_rect,
                 staging: RefCell::new(None),
                 manual_cursor,
+                consecutive_errors: Cell::new(0),
             })
         }
     }
@@ -1298,6 +1299,7 @@ impl VideoCaptureSession {
                     monitor_rect,
                     staging,
                     manual_cursor,
+                    consecutive_errors,
                     ..
                 }) => {
                     // RC10 H-5: error TryGetNextFrame = sesi mati
@@ -1306,7 +1308,7 @@ impl VideoCaptureSession {
                     // selamanya tanpa reopen.
                     let frame = match pool.TryGetNextFrame() {
                         Ok(frame) => {
-                            WGC_CONSECUTIVE_ERRORS.store(0, Ordering::Relaxed);
+                            consecutive_errors.set(0);
                             frame
                         }
                         // Null frame (desktop idle) dipetakan
@@ -1318,9 +1320,10 @@ impl VideoCaptureSession {
                             // Error lain beruntun = sesi mati:
                             // propagasikan agar reopen() jalan,
                             // bukan idle membeku selamanya.
-                            let count = WGC_CONSECUTIVE_ERRORS.fetch_add(1, Ordering::Relaxed) + 1;
-                            if count >= 90 {
-                                WGC_CONSECUTIVE_ERRORS.store(0, Ordering::Relaxed);
+                            let count = consecutive_errors.get().saturating_add(1);
+                            consecutive_errors.set(count);
+                            if crate::capture::wgc_consecutive_error_limit_reached(count) {
+                                consecutive_errors.set(0);
                                 return Err(tr_format(
                                     "WGC TryGetNextFrame gagal (HRESULT {}): {}",
                                     "WGC TryGetNextFrame failed (HRESULT {}): {}",

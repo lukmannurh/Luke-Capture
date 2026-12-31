@@ -1,5 +1,6 @@
 use crate::editor_video::{
-    RawFrameFormat, duration_from_hns, effective_stride, normalize_nv12, nv12_to_rgba, yuy2_to_rgba,
+    RawFrameFormat, duration_from_hns, effective_stride, hns_from_duration, normalize_nv12,
+    nv12_to_rgba, yuy2_to_rgba,
 };
 use crate::encode::format_hresult;
 use crate::image_buffer::ImageBuffer;
@@ -162,16 +163,16 @@ impl SourceReader {
             })?;
             let width = (frame_size >> 32) as u32;
             let height = frame_size as u32;
-            // RC10 S135: dimensi ganjil/nol ditolak bersih di
-            // pintu masuk, bukan panic di konverter NV12.
-            if width < 2 || height < 2 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
+            // Odd dimensions are valid video and the converters
+            // handle them; only degenerate sizes are rejected.
+            if width < 2 || height < 2 {
                 return Err(format!(
                     "{}: {}\n{} {width}x{height}",
                     crate::app::windows::tr("Video tidak dapat dibuka", "Could not open video"),
                     path.display(),
                     crate::app::windows::tr(
-                        "Dimensi video ganjil tidak didukung",
-                        "Odd video dimensions are not supported"
+                        "Dimensi video terlalu kecil",
+                        "Video dimensions are too small"
                     )
                 ));
             }
@@ -324,7 +325,7 @@ impl SourceReader {
         unsafe {
             let mut position = PROPVARIANT::default();
             (*position.Anonymous.Anonymous).vt = VT_I8;
-            (*position.Anonymous.Anonymous).Anonymous.hVal = (time.as_nanos() / 100) as i64;
+            (*position.Anonymous.Anonymous).Anonymous.hVal = hns_from_duration(time);
             self.reader
                 .SetCurrentPosition(&GUID::zeroed(), &position)
                 .map_err(|error| {
@@ -469,7 +470,9 @@ impl SourceReader {
                         )
                     }),
                 RawFrameFormat::Yuy2 => {
-                    let row_bytes = width as usize * 2;
+                    // Packed pairs: ceil(w/2)*4 bytes per row,
+                    // which also covers odd widths.
+                    let row_bytes = (width as usize).div_ceil(2) * 4;
                     let tight = if pitch >= row_bytes && bytes.len() >= pitch * height as usize {
                         let mut tight = vec![0u8; row_bytes * height as usize];
                         for row in 0..height as usize {
@@ -526,14 +529,28 @@ impl SourceReader {
     /// pengambilan frame acak; seek + baca sampai timestamp cocok.
     pub fn frame_at(&self, time: Duration) -> Result<ImageBuffer, String> {
         self.seek(time)?;
-        let target_hns = (time.as_nanos() / 100) as i64;
+        let target_hns = hns_from_duration(time);
         // Seek MF mendarat di keyframe sebelum target; sampel pertama
         // bisa jauh lebih awal (mis. kepala hitam 0,5 detik). Lewati
-        // sampel yang timestamp-nya < target-50ms.
-        for _ in 0..240 {
+        // sampel yang timestamp-nya < target-50ms. A long GOP can
+        // put the keyframe thousands of frames before the target,
+        // so there is no small fixed sample cap; instead stop if
+        // timestamps stop advancing (corrupt stream guard).
+        let mut last_timestamp: Option<i64> = None;
+        let mut stagnant = 0u32;
+        loop {
             let Some((timestamp, frame)) = self.next_sample()? else {
                 break;
             };
+            if last_timestamp == Some(timestamp) {
+                stagnant += 1;
+                if stagnant > 1_000 {
+                    break;
+                }
+            } else {
+                stagnant = 0;
+                last_timestamp = Some(timestamp);
+            }
             if timestamp < target_hns - 500_000 {
                 continue;
             }

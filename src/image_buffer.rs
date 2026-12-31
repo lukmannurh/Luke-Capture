@@ -1,6 +1,5 @@
 use crate::config::{ImageFormat, tr};
-use std::fs::File;
-use std::io::BufWriter;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone)]
@@ -53,49 +52,11 @@ impl ImageBuffer {
     }
 
     pub fn save(&self, path: &Path, format: ImageFormat) -> Result<(), ImageError> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let file = File::create(path)?;
-        let mut writer = BufWriter::new(file);
-        match format {
-            ImageFormat::Png => {
-                let encoder = image::codecs::png::PngEncoder::new_with_quality(
-                    &mut writer,
-                    image::codecs::png::CompressionType::Fast,
-                    image::codecs::png::FilterType::Adaptive,
-                );
-                image::ImageEncoder::write_image(
-                    encoder,
-                    &self.rgba,
-                    self.width,
-                    self.height,
-                    image::ExtendedColorType::Rgba8,
-                )?;
-            }
-            ImageFormat::Jpeg => {
-                let rgb = self.to_rgb();
-                let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut writer, 95);
-                image::ImageEncoder::write_image(
-                    encoder,
-                    &rgb,
-                    self.width,
-                    self.height,
-                    image::ExtendedColorType::Rgb8,
-                )?;
-            }
-            ImageFormat::Webp => {
-                let encoder = image::codecs::webp::WebPEncoder::new_lossless(&mut writer);
-                image::ImageEncoder::write_image(
-                    encoder,
-                    &self.rgba,
-                    self.width,
-                    self.height,
-                    image::ExtendedColorType::Rgba8,
-                )?;
-            }
-        }
-        Ok(())
+        // Encode fully in memory, then replace the destination
+        // atomically: a failed encode/write never destroys the
+        // previous file. JPEG quality 95 matches the editor UI.
+        let bytes = self.encode_to_vec(format, 95, true)?;
+        write_atomically(path, &bytes).map_err(ImageError::Io)
     }
 
     /// RGB untuk JPEG: alpha dikomposit di atas putih (JPEG tidak
@@ -338,28 +299,20 @@ impl ImageBuffer {
                 )?;
             }
             ImageFormat::Webp => {
-                if webp_lossless {
-                    let encoder = image::codecs::webp::WebPEncoder::new_lossless(&mut out);
-                    image::ImageEncoder::write_image(
-                        encoder,
-                        &self.rgba,
-                        self.width,
-                        self.height,
-                        image::ExtendedColorType::Rgba8,
-                    )?;
-                } else {
-                    // image crate WebP encoder is lossless-only; lossy export is
-                    // provided through optional FFmpeg in the video/editor layer.
-                    // Here we still return valid WebP rather than failing.
-                    let encoder = image::codecs::webp::WebPEncoder::new_lossless(&mut out);
-                    image::ImageEncoder::write_image(
-                        encoder,
-                        &self.rgba,
-                        self.width,
-                        self.height,
-                        image::ExtendedColorType::Rgba8,
-                    )?;
-                }
+                // The `image` crate WebP encoder is lossless-only, so
+                // output is always lossless whatever `webp_lossless`
+                // says. The editor UI presents it that way (checked,
+                // disabled) instead of offering a lossy mode that
+                // does not exist.
+                let _ = webp_lossless;
+                let encoder = image::codecs::webp::WebPEncoder::new_lossless(&mut out);
+                image::ImageEncoder::write_image(
+                    encoder,
+                    &self.rgba,
+                    self.width,
+                    self.height,
+                    image::ExtendedColorType::Rgba8,
+                )?;
             }
         }
         Ok(out)
@@ -437,6 +390,43 @@ impl ImageBuffer {
         let (width, height) = rgba.dimensions();
         Self::new(width, height, rgba.into_raw())
     }
+}
+
+/// Write `bytes` to `path` atomically: write a temp file in the
+/// same directory, flush it to disk, then rename over the
+/// destination. On any failure the temp file is removed and the
+/// previous destination (if any) is left untouched.
+pub fn write_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map(|parent| parent.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."));
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "image".to_string());
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let temp = parent.join(format!(".{name}.tmp-{}-{stamp}", std::process::id()));
+    let result = (|| -> std::io::Result<()> {
+        let mut file = std::fs::File::create(&temp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&temp, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result
 }
 
 #[cfg(test)]
@@ -552,5 +542,38 @@ mod rc10_tests {
         };
         assert!(e.display_lang("en").contains("too large"));
         assert!(e.display_lang("id").contains("terlalu besar"));
+    }
+    #[test]
+    fn atomic_write_replaces_and_leaves_no_temp() {
+        let dir = std::env::temp_dir().join(format!(
+            "luke-capture-atomic-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("shot.png");
+        std::fs::write(&path, b"old").unwrap();
+        write_atomically(&path, b"new-bytes").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new-bytes");
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "temp file left behind");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn webp_is_lossless_regardless_of_flag() {
+        let image = ImageBuffer::new(2, 2, vec![10, 20, 30, 255].repeat(4)).unwrap();
+        let lossless = image
+            .encode_to_vec(ImageFormat::Webp, 95, true)
+            .unwrap();
+        let flagged_lossy = image
+            .encode_to_vec(ImageFormat::Webp, 95, false)
+            .unwrap();
+        assert_eq!(lossless, flagged_lossy);
+        assert_eq!(&lossless[0..4], b"RIFF");
     }
 }

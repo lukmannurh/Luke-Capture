@@ -16,7 +16,7 @@
 use super::gif::{GifFrame, GifWriter};
 use super::{
     RawFrameFormat, VideoEdit, crop_nv12, effective_stride, hns_from_duration, normalize_nv12,
-    partial_path, peaks_from_pcm16_stereo, replace_output_atomic, yuy2_to_rgba,
+    StreamingPeaks, partial_path, replace_output_atomic, yuy2_to_rgba,
 };
 use crate::app::windows::tr;
 use crate::audio::{StereoTimeStretch, canonical_audio_timestamp_hns, soft_limit};
@@ -114,8 +114,10 @@ fn probe_streams(reader: &IMFSourceReader, path: &Path) -> Result<StreamLayout, 
         let mut video: Option<(u32, u32, u32, u32)> = None;
         let mut audio_index: Option<u32> = None;
         for index in 0..64u32 {
+            // Sparse stream numbering: keep probing past an
+            // error index instead of missing later streams.
             let Ok(media) = reader.GetNativeMediaType(index, 0) else {
-                break;
+                continue;
             };
             let Ok(major) = media.GetGUID(&MF_MT_MAJOR_TYPE) else {
                 continue;
@@ -278,7 +280,7 @@ fn frame_to_nv12(
         }
         RawFrameFormat::Yuy2 => {
             let pitch = stride.unsigned_abs() as usize;
-            let row_bytes = width as usize * 2;
+            let row_bytes = (width as usize).div_ceil(2) * 4;
             if pitch < row_bytes || bytes.len() < pitch * height as usize {
                 return None;
             }
@@ -303,7 +305,12 @@ fn frame_to_nv12(
 /// Ruang disk bebas folder tujuan (RC10: cek sebelum export agar
 /// gagal di awal dengan pesan jelas, bukan di tengah finalize).
 fn free_disk_bytes(path: &Path) -> Option<u64> {
-    let folder = path.parent().unwrap_or(path);
+    // A bare relative output name has an empty parent; check
+    // the current directory instead of skipping the check.
+    let folder = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
     let wide: Vec<u16> = folder.to_string_lossy().encode_utf16().chain([0]).collect();
     let mut free = 0u64;
     // SAFETY: path UTF-16 null-terminated hidup selama panggilan;
@@ -435,6 +442,23 @@ pub fn export_mp4_native(
     let reader = open_reader(source)?;
     let layout = probe_streams(&reader, source)?;
     if layout.width != edit.source_width || layout.height != edit.source_height {
+        if edit.crop.is_some() {
+            // Crop coordinates were validated against the edit
+            // dimensions; applying them to a different layout
+            // would crop the wrong area silently.
+            return Err(format!(
+                "{}: {}x{} {} {}x{}",
+                tr(
+                    "Dimensi video berubah sejak edit dibuat; crop tidak aman dipakai",
+                    "Video dimensions changed since the edit was made; crop is unsafe to apply"
+                ),
+                layout.width,
+                layout.height,
+                tr("vs edit", "vs edit"),
+                edit.source_width,
+                edit.source_height
+            ));
+        }
         crate::logging::log(&format!(
             "export native: dimensi sumber {}x{} berbeda dari edit {}x{}, memakai dimensi sumber",
             layout.width, layout.height, edit.source_width, edit.source_height
@@ -466,22 +490,37 @@ pub fn export_mp4_native(
         set_audio_type_pcm(&reader, audio_index)?;
     }
 
-    let crop = edit.encoder_crop();
+    // Odd source dimensions: H.264 output is even, so crop
+    // the final odd column/row instead of feeding the writer
+    // a frame size it did not declare.
+    let crop = edit.encoder_crop().or_else(|| {
+        (layout.width % 2 == 1 || layout.height % 2 == 1).then(|| {
+            crate::geometry::Rect::new(0, 0, layout.width & !1, layout.height & !1)
+        })
+    });
     let (out_width, out_height) = match crop {
         Some(rect) => (rect.width & !1, rect.height & !1),
         None => (layout.width & !1, layout.height & !1),
     };
     let output_fps = crate::encode::normalize_record_fps(layout.fps);
     let partial = partial_path(output);
-    let _ = std::fs::remove_file(&partial);
-    let writer = Mp4Writer::new(
+    let writer = match Mp4Writer::new(
         &partial,
         out_width,
         out_height,
         output_fps,
         0, // estimasi anti-burik dari dimensi
         want_audio.then_some(128_000),
-    )?;
+    ) {
+        Ok(writer) => writer,
+        Err(error) => {
+            // Writer creation may already have created the
+            // partial file (including its HW->SW fallback);
+            // never leave it behind.
+            let _ = std::fs::remove_file(&partial);
+            return Err(error);
+        }
+    };
 
     let result = export_segments(
         &reader,
@@ -503,6 +542,14 @@ pub fn export_mp4_native(
             return Err(error);
         }
     };
+    // Finalize itself is one synchronous Media Foundation
+    // call and cannot be interrupted, but honour a cancel
+    // that arrived before it and before the replace.
+    if cancel.load(Ordering::Relaxed) {
+        drop(writer);
+        let _ = std::fs::remove_file(&partial);
+        return Err(tr("Export dibatalkan", "Export cancelled").to_string());
+    }
     let report = match writer.finalize_validated() {
         Ok(report) => report,
         Err(error) => {
@@ -510,6 +557,10 @@ pub fn export_mp4_native(
             return Err(error.to_string());
         }
     };
+    if cancel.load(Ordering::Relaxed) {
+        let _ = std::fs::remove_file(&partial);
+        return Err(tr("Export dibatalkan", "Export cancelled").to_string());
+    }
     // RC10 H-4: output lama tidak dihapus sebelum rename
     // sukses; kegagalan rename membersihkan parsial dan
     // memulihkan output lama.
@@ -597,6 +648,9 @@ fn export_segments(
         let mut audio_in_frames_segment: u64 = 0;
         let mut audio_head_filled = false;
         let mut empty_reads: u32 = 0;
+        let mut segment_frames: u64 = 0;
+        let mut last_video_hns: Option<i64> = None;
+        let mut hit_eos = false;
         loop {
             if cancel.load(Ordering::Relaxed) {
                 return Err(tr("Export dibatalkan", "Export cancelled").to_string());
@@ -634,11 +688,18 @@ fn export_segments(
             }
             let Some(sample) = sample else {
                 if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
+                    hit_eos = true;
                     break;
                 }
                 empty_reads += 1;
                 if empty_reads > 10_000 {
-                    break;
+                    // A reader that stops producing samples is
+                    // an incomplete export, not a success.
+                    return Err(tr(
+                        "Export tidak lengkap: pembaca video berhenti memberi frame",
+                        "Export incomplete: the video reader stopped producing frames",
+                    )
+                    .to_string());
                 }
                 continue;
             };
@@ -685,6 +746,8 @@ fn export_segments(
                 let output_hns =
                     ((kept_before_hns + (clamped - segment_start_hns)) as f64 / speed) as i64;
                 writer.write_video_nv12(&frame, output_hns)?;
+                segment_frames += 1;
+                last_video_hns = Some(clamped);
                 if first_output_hns < 0 {
                     first_output_hns = output_hns;
                 }
@@ -725,10 +788,19 @@ fn export_segments(
                     if first_kept_hns > segment_start_hns {
                         let head_frames =
                             ((first_kept_hns - segment_start_hns) * 48_000 / 10_000_000) as usize;
-                        if head_frames > 0 {
-                            stretch.push(&vec![0.0f32; head_frames * 2]);
-                            audio_in_frames_segment += head_frames as u64;
+                        // Chunked: a long head gap must not
+                        // allocate one giant silence vector.
+                        let mut remaining = head_frames;
+                        while remaining > 0 {
+                            if cancel.load(Ordering::Relaxed) {
+                                return Err(tr("Export dibatalkan", "Export cancelled")
+                                    .to_string());
+                            }
+                            let chunk = remaining.min(48_000);
+                            stretch.push(&vec![0.0f32; chunk * 2]);
+                            audio_in_frames_segment += chunk as u64;
                             write_stretched(writer, &mut stretch, &mut audio_out_frames)?;
+                            remaining -= chunk;
                         }
                     }
                 }
@@ -752,15 +824,42 @@ fn export_segments(
                 }
             }
         }
+        // Coverage validation: EOS before the segment is
+        // covered means a truncated source/reader; finalizing
+        // would silently ship a shorter video as success.
+        // 250 ms tolerance covers the final frame interval.
+        if segment_frames == 0 {
+            return Err(tr(
+                "Export tidak lengkap: satu segmen tidak menghasilkan frame",
+                "Export incomplete: a segment produced no frames",
+            )
+            .to_string());
+        }
+        if hit_eos
+            && !video_done
+            && last_video_hns.is_none_or(|last| last < segment_end_hns - 2_500_000)
+        {
+            return Err(tr(
+                "Export tidak lengkap: video sumber berakhir sebelum segmen selesai",
+                "Export incomplete: the source video ended before the segment finished",
+            )
+            .to_string());
+        }
         // Audio segmen yang kurang (device sunyi/berlubang) diisi
         // silence agar durasi audio = durasi segmen persis.
+        // Chunked so a long silent tail stays bounded.
         if want_audio {
             let expected_frames =
                 ((segment_end_hns - segment_start_hns) as u64 * 48_000) / 10_000_000;
-            if audio_in_frames_segment < expected_frames {
-                let missing = (expected_frames - audio_in_frames_segment) as usize;
-                stretch.push(&vec![0.0f32; missing * 2]);
+            let mut missing = expected_frames.saturating_sub(audio_in_frames_segment);
+            while missing > 0 {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(tr("Export dibatalkan", "Export cancelled").to_string());
+                }
+                let chunk = missing.min(48_000);
+                stretch.push(&vec![0.0f32; chunk as usize * 2]);
                 write_stretched(writer, &mut stretch, &mut audio_out_frames)?;
+                missing -= chunk;
             }
         }
         if want_audio {
@@ -808,6 +907,12 @@ pub fn export_gif_native(
     let mut canvas: Option<(u32, u32)> = None;
     let result = (|| -> Result<u32, String> {
         let mut written = 0u32;
+        // Sequential decode: GIF timestamps only move forward,
+        // so seek once and advance sample by sample instead of
+        // a full seek+decode per frame (600 seeks at the cap).
+        let mut seeked = false;
+        let mut buffered: Option<(i64, crate::image_buffer::ImageBuffer)> = None;
+        let mut last_frame: Option<crate::image_buffer::ImageBuffer> = None;
         for index in 0..capped_frames {
             if cancel.load(Ordering::Relaxed) {
                 return Err(tr("Export dibatalkan", "Export cancelled").to_string());
@@ -816,7 +921,41 @@ pub fn export_gif_native(
             let Some(source_time) = edit.output_to_source(output_time) else {
                 break;
             };
-            let frame = reader.frame_at(source_time)?;
+            if !seeked {
+                reader.seek(source_time)?;
+                seeked = true;
+            }
+            let target_hns = hns_from_duration(source_time);
+            loop {
+                if buffered
+                    .as_ref()
+                    .is_some_and(|(timestamp, _)| *timestamp >= target_hns - 500_000)
+                {
+                    break;
+                }
+                match reader.next_sample()? {
+                    Some((timestamp, frame)) => {
+                        let reached = timestamp >= target_hns - 500_000;
+                        buffered = Some((timestamp, frame));
+                        if reached {
+                            break;
+                        }
+                    }
+                    None => break,
+                }
+            }
+            let frame = match buffered.as_ref().map(|(_, frame)| frame.clone()) {
+                Some(frame) => {
+                    last_frame = Some(frame.clone());
+                    frame
+                }
+                // EOS before the last GIF slot: reuse the final
+                // frame rather than failing the whole export.
+                None => match &last_frame {
+                    Some(frame) => frame.clone(),
+                    None => reader.frame_at(source_time)?,
+                },
+            };
             let frame = match edit.encoder_crop() {
                 Some(rect) => frame.crop(rect).map_err(|error| error.to_string())?,
                 None => frame,
@@ -879,6 +1018,12 @@ pub fn export_gif_native(
             return Err(error);
         }
     };
+    if cancel.load(Ordering::Relaxed) {
+        drop(writer);
+        drop(file);
+        let _ = std::fs::remove_file(&partial);
+        return Err(tr("Export dibatalkan", "Export cancelled").to_string());
+    }
     if let Some(gif) = writer
         && let Err(error) = gif.finish()
     {
@@ -1020,9 +1165,12 @@ pub fn audio_peaks(path: &Path, buckets: usize) -> Vec<f32> {
     if set_audio_type_pcm(&reader, audio_index).is_err() {
         return Vec::new();
     }
-    let mut pcm: Vec<u8> = Vec::new();
-    // Batas memori: maks ~10 menit PCM 48k stereo 16-bit.
-    const MAX_PCM: usize = 48_000 * 4 * 600;
+    // Streaming peaks: bounded memory and correct mapping
+    // for the whole file, however long it is (the old code
+    // buffered up to ~115 MB and mapped only the first
+    // 10 minutes across the full timeline).
+    let mut peaks = StreamingPeaks::new(buckets);
+    let mut empty_reads = 0u32;
     loop {
         // SAFETY: reader dimiliki fungsi ini; sample dilepas RAII.
         let read = unsafe {
@@ -1045,14 +1193,20 @@ pub fn audio_peaks(path: &Path, buckets: usize) -> Vec<f32> {
         if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
             break;
         }
-        if let Some(sample) = sample
-            && let Ok(bytes) = sample_bytes(&sample)
-        {
-            pcm.extend_from_slice(&bytes);
-            if pcm.len() >= MAX_PCM {
-                break;
+        match sample {
+            Some(sample) => {
+                empty_reads = 0;
+                if let Ok(bytes) = sample_bytes(&sample) {
+                    peaks.push_pcm16_stereo(&bytes);
+                }
+            }
+            None => {
+                empty_reads += 1;
+                if empty_reads > 10_000 {
+                    break;
+                }
             }
         }
     }
-    peaks_from_pcm16_stereo(&pcm, buckets)
+    peaks.finish()
 }
