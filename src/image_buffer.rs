@@ -413,11 +413,13 @@ impl ImageBuffer {
             path: absolute.clone(),
             error,
         })?;
-        let (width, height) = reader.into_dimensions().map_err(|error| ImageError::Decode {
-            path: absolute.clone(),
-            file_bytes,
-            error,
-        })?;
+        let (width, height) = reader
+            .into_dimensions()
+            .map_err(|error| ImageError::Decode {
+                path: absolute.clone(),
+                file_bytes,
+                error,
+            })?;
         if width as u64 * height as u64 > Self::MAX_PIXELS {
             return Err(ImageError::TooLarge { width, height });
         }
