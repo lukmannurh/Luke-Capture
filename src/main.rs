@@ -892,6 +892,10 @@ mod tests {
 mod rc12_help_tests {
     use super::*;
 
+    fn args(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| value.to_string()).collect()
+    }
+
     #[test]
     fn help_menyebut_semua_mode() {
         let text = help_text("2.0.0-rc.14");
