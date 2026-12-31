@@ -35,6 +35,9 @@ impl ImageBuffer {
     }
 
     pub fn from_bgra_top_down(width: u32, height: u32, bgra: &[u8]) -> Result<Self, ImageError> {
+        if width as u64 * height as u64 > Self::MAX_PIXELS {
+            return Err(ImageError::TooLarge { width, height });
+        }
         let expected = width as usize * height as usize * 4;
         if bgra.len() != expected {
             return Err(ImageError::InvalidBuffer {
@@ -72,7 +75,7 @@ impl ImageBuffer {
             }
             ImageFormat::Jpeg => {
                 let rgb = self.to_rgb();
-                let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut writer, 92);
+                let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut writer, 95);
                 image::ImageEncoder::write_image(
                     encoder,
                     &rgb,
@@ -281,6 +284,9 @@ impl ImageBuffer {
                 actual: 0,
             });
         }
+        if width as u64 * height as u64 > Self::MAX_PIXELS {
+            return Err(ImageError::TooLarge { width, height });
+        }
         let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
         for y in 0..height {
             let source_y = y as u64 * self.height as u64 / height as u64;
@@ -368,6 +374,9 @@ impl ImageBuffer {
         }
         let width = max_width;
         let height = ((self.height as u64 * width as u64) / self.width as u64).max(1) as u32;
+        if width as u64 * height as u64 > Self::MAX_PIXELS {
+            return self.clone();
+        }
         let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
         for y in 0..height {
             let source_y = (y as u64 * self.height as u64 / height as u64) as u32;
@@ -400,6 +409,18 @@ impl ImageBuffer {
         }
         // S142a: buka berkas = jalur baca; kegagalannya "tidak
         // dapat dibaca", bukan "tidak dapat ditulis".
+        let reader = image::ImageReader::open(&absolute).map_err(|error| ImageError::Read {
+            path: absolute.clone(),
+            error,
+        })?;
+        let (width, height) = reader.into_dimensions().map_err(|error| ImageError::Decode {
+            path: absolute.clone(),
+            file_bytes,
+            error,
+        })?;
+        if width as u64 * height as u64 > Self::MAX_PIXELS {
+            return Err(ImageError::TooLarge { width, height });
+        }
         let reader = image::ImageReader::open(&absolute).map_err(|error| ImageError::Read {
             path: absolute.clone(),
             error,
@@ -508,6 +529,18 @@ mod rc10_tests {
     fn jpeg_rgb_composites_alpha_over_white() {
         let img = ImageBuffer::new(2, 1, vec![0, 0, 0, 0, 255, 0, 0, 128]).unwrap();
         assert_eq!(img.to_rgb(), vec![255, 255, 255, 255, 127, 127]);
+    }
+    #[test]
+    fn resize_and_bgra_reject_over_100_megapixels_before_alloc() {
+        let img = ImageBuffer::new(2, 1, vec![0u8; 8]).unwrap();
+        assert!(matches!(
+            img.resize_nearest(20000, 6000),
+            Err(ImageError::TooLarge { .. })
+        ));
+        assert!(matches!(
+            ImageBuffer::from_bgra_top_down(20000, 6000, &[]),
+            Err(ImageError::TooLarge { .. })
+        ));
     }
     #[test]
     fn error_display_english() {
