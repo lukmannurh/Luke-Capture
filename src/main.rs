@@ -75,193 +75,193 @@ const MODE_HELP: &[ModeHelp] = &[
     ModeHelp {
         mode: "--help",
         argument: Some("-h"),
-        description: "Tampilkan bantuan ini",
+        description: "Show this help",
         internal: false,
     },
     ModeHelp {
         mode: "--hub",
         argument: None,
-        description: "Control Hub (default tanpa argumen)",
+        description: "Control Hub (default with no arguments)",
         internal: false,
     },
     ModeHelp {
         mode: "--settings",
         argument: None,
-        description: "Buka Pengaturan",
+        description: "Open Settings",
         internal: false,
     },
     ModeHelp {
         mode: "--tray",
         argument: None,
-        description: "Mulai langsung ke tray",
+        description: "Start directly in the tray",
         internal: false,
     },
     ModeHelp {
         mode: "--toast",
         argument: None,
-        description: "Tampilkan toast singkat",
+        description: "Show a short toast",
         internal: false,
     },
     ModeHelp {
         mode: "--overlay",
         argument: None,
-        description: "Pilih area di layar",
+        description: "Select an area on screen",
         internal: false,
     },
     ModeHelp {
         mode: "--delay",
-        argument: Some("<detik>"),
-        description: "Tunggu N detik sebelum menangkap (awalan mode tangkap)",
+        argument: Some("<seconds>"),
+        description: "Wait N seconds before capture (prefix for a capture mode)",
         internal: false,
     },
     ModeHelp {
         mode: "--fullscreen",
         argument: None,
-        description: "Tangkap seluruh layar",
+        description: "Capture the full screen",
         internal: false,
     },
     ModeHelp {
         mode: "--monitor",
         argument: Some("<n>"),
-        description: "Tangkap monitor ke-n",
+        description: "Capture monitor n",
         internal: false,
     },
     ModeHelp {
         mode: "--window",
         argument: Some("<n>"),
-        description: "Tangkap jendela ke-n",
+        description: "Capture window n",
         internal: false,
     },
     ModeHelp {
         mode: "--editor",
         argument: Some("[file]"),
-        description: "Editor gambar",
+        description: "Image editor",
         internal: false,
     },
     ModeHelp {
         mode: "--pin",
         argument: Some("<file>"),
-        description: "Sematkan gambar di layar",
+        description: "Pin an image on screen",
         internal: false,
     },
     ModeHelp {
         mode: "--record",
         argument: None,
-        description: "Rekam seluruh layar",
+        description: "Record the full screen",
         internal: false,
     },
     ModeHelp {
         mode: "--record-area",
         argument: None,
-        description: "Rekam area pilihan",
+        description: "Record a selected area",
         internal: false,
     },
     ModeHelp {
         mode: "--video-editor",
         argument: Some("[file]"),
-        description: "Editor video",
+        description: "Video editor",
         internal: false,
     },
     ModeHelp {
         mode: "--review",
         argument: Some("<file.mp4>"),
-        description: "Review rekaman",
+        description: "Review a recording",
         internal: false,
     },
     ModeHelp {
         mode: "--list-monitors",
         argument: None,
-        description: "Cetak daftar monitor",
+        description: "Print the monitor list",
         internal: false,
     },
     ModeHelp {
         mode: "--list-windows",
         argument: None,
-        description: "Cetak daftar jendela",
+        description: "Print the window list",
         internal: false,
     },
     ModeHelp {
         mode: "--version",
         argument: None,
-        description: "Cetak versi",
+        description: "Print the version",
         internal: false,
     },
     ModeHelp {
         mode: "--self-check",
         argument: None,
-        description: "Periksa lingkungan lokal",
+        description: "Check the local environment",
         internal: false,
     },
     ModeHelp {
         mode: "--check-update",
         argument: None,
-        description: "Periksa pembaruan",
+        description: "Check for updates",
         internal: false,
     },
     ModeHelp {
         mode: "--update-helper",
         argument: Some("<setup> <app> <sha256>"),
-        description: "Helper pembaruan",
+        description: "Update helper",
         internal: true,
     },
     ModeHelp {
         mode: "--portable-swap",
         argument: None,
-        description: "Tukar binari portable",
+        description: "Swap the portable binary",
         internal: true,
     },
     ModeHelp {
         mode: "--encode-test",
         argument: None,
-        description: "Uji encoder video+audio",
+        description: "Test the video and audio encoder",
         internal: true,
     },
     ModeHelp {
         mode: "--encode-test-video-only",
         argument: None,
-        description: "Uji encoder video saja",
+        description: "Test the video-only encoder",
         internal: true,
     },
     ModeHelp {
         mode: "--encode-test-video-audio",
         argument: None,
-        description: "Uji encoder video+audio",
+        description: "Test the video and audio encoder",
         internal: true,
     },
     ModeHelp {
         mode: "--encode-test-1366",
         argument: None,
-        description: "Uji encoder 1366x768",
+        description: "Test the encoder at 1366x768",
         internal: true,
     },
     ModeHelp {
         mode: "--thumbnail-test",
         argument: None,
-        description: "Uji pembuatan thumbnail",
+        description: "Test thumbnail creation",
         internal: true,
     },
     ModeHelp {
         mode: "--trim-test",
         argument: None,
-        description: "Uji pemotongan klip",
+        description: "Test clip trimming",
         internal: true,
     },
     ModeHelp {
         mode: "--export-test",
         argument: None,
-        description: "Uji ekspor video",
+        description: "Test video export",
         internal: true,
     },
     ModeHelp {
         mode: "--export-test-1366",
         argument: None,
-        description: "Uji ekspor 1366x768",
+        description: "Test export at 1366x768",
         internal: true,
     },
     ModeHelp {
         mode: "--export-test-speed",
         argument: None,
-        description: "Uji ekspor dengan perubahan kecepatan",
+        description: "Test export with a speed change",
         internal: true,
     },
 ];
@@ -269,7 +269,7 @@ const MODE_HELP: &[ModeHelp] = &[
 /// Teks bantuan. Setiap mode di `KNOWN_MODES` wajib muncul di sini;
 /// tes `help_menyebut_semua_mode` menjaga hal itu.
 pub fn help_text(version: &str) -> String {
-    let mut text = format!("Luke Capture {version}\n\nPenggunaan: LukeCapture.exe [mode]\n\nMode:");
+    let mut text = format!("Luke Capture {version}\n\nUsage: LukeCapture.exe [mode]\n\nMode:");
     for entry in MODE_HELP {
         let argument = entry.argument.map(|a| format!(" {a}")).unwrap_or_default();
         let tag = if entry.internal { " [internal]" } else { "" };
@@ -278,7 +278,7 @@ pub fn help_text(version: &str) -> String {
             entry.mode, argument, tag, entry.description
         ));
     }
-    text.push_str("\n\nTanpa argumen: Control Hub.");
+    text.push_str("\n\nWith no arguments: Control Hub.");
     text
 }
 
@@ -292,6 +292,24 @@ pub fn validate_cli(args: &[String]) -> Result<(), String> {
             "unknown mode: {}. Run without arguments for the Control Hub, or use --version / --self-check / --list-monitors / --list-windows.",
             &[mode],
         ));
+    }
+    // Wine hardware test, 31 Dec 2026: an invalid delay was
+    // silently treated as zero. Reject it here. A valid delay is a
+    // finite number from 0 to 60 seconds, followed by a capture mode.
+    if mode == "--delay" {
+        let value = args.get(1).map(String::as_str);
+        let seconds = value.and_then(|v| v.trim().parse::<f32>().ok());
+        let valid = matches!(seconds, Some(v) if v.is_finite() && (0.0..=60.0).contains(&v))
+            && args.get(2).is_some();
+        if !valid {
+            return Err(luke_capture::config::tr_format(
+                "--delay membutuhkan detik 0 sampai 60 lalu mode tangkap, diterima: {}",
+                "--delay requires seconds from 0 to 60, then a capture mode, got: {}",
+                &[value.unwrap_or("")],
+            ));
+        }
+        // Validate the capture mode that follows the delay.
+        return validate_cli(&args[2..]);
     }
     // --monitor/--window membutuhkan indeks numerik >= 0 yang valid;
     // tanpa itu jangan tebak indeks 0 dan jangan buka dialog GUI.
@@ -546,7 +564,7 @@ fn check_update(channel_arg: Option<&str>) -> Result<(), String> {
         }
         Ok(luke_capture::updater::UpdateCheck::Available(release)) => {
             println!(
-                "Pembaruan tersedia: {} (sekarang {}, kanal {})",
+                "Update available: {} (current {}, channel {})",
                 release.tag,
                 current,
                 channel.as_str()
@@ -560,7 +578,7 @@ fn check_update(channel_arg: Option<&str>) -> Result<(), String> {
         }
         Ok(luke_capture::updater::UpdateCheck::UpToDate) => {
             println!(
-                "Sudah versi terbaru: {} (kanal {})",
+                "Already on the latest version: {} (channel {})",
                 current,
                 channel.as_str()
             );
@@ -586,6 +604,16 @@ mod tests {
         assert!(validate_cli(&args(&["--window", "-1"])).is_err());
         assert!(validate_cli(&args(&["--monitor", "1.5"])).is_err());
         assert!(validate_cli(&args(&["--hub", "--bogus"])).is_err());
+        // Wine hardware test: invalid delay values are rejected.
+        for bad in ["abc", "-5", "99", "NaN", "inf"] {
+            assert!(
+                validate_cli(&args(&["--delay", bad, "--fullscreen"])).is_err(),
+                "--delay {bad} must be rejected"
+            );
+        }
+        assert!(validate_cli(&args(&["--delay", "3"])).is_err());
+        assert!(validate_cli(&args(&["--delay", "3", "--fullscreen"])).is_ok());
+        assert!(validate_cli(&args(&["--delay", "0", "--overlay"])).is_ok());
     }
 
     #[test]

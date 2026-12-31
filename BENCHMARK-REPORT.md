@@ -1,4 +1,38 @@
-# Luke Capture — Benchmark Report
+# Luke Capture: Benchmark Report
+
+## Wine hardware test, 31 Dec 2026
+
+The rc14 binary ran on a Linux VM through Wine 12.0-rc2 with local
+patches and supporting services. The VM had a shared quota of 1.5 CPU,
+8 GB RAM, no real GPU, and no real sound device. Software GPU
+(lavapipe) and virtual audio (PipeWire) were used. The binary was
+5.3 MB.
+
+Proven in Wine:
+
+- Suite: 144 of 165 scenarios passed. The other 21 were correct
+  argument rejections, GUI combinations that stayed alive, and invalid
+  delay values rejected by the test wrapper. The app now rejects an
+  invalid delay itself.
+- Two monitors, with per-monitor DPI 96 and 144.
+- Balloon toast text, after a local Wine explorer patch. The app
+  deleted its tray icon after 900 ms, before the shell showed the
+  balloon. The icon now stays alive for 6 seconds.
+- Check update against the real GitHub API: exit 0, already on the
+  latest version.
+- Tray dock, PrintScreen hotkey, DPI 125% and 150%, virtual speaker
+  and microphone, recording with H.264 video and AAC audio, and the
+  video editor.
+- Encode at 1366x768: 14.88 seconds for a 3.03 second video, with no
+  real GPU. Software encode on this VM is about 5 times slower than
+  real time. Bound to 1 CPU it took 15.41 seconds.
+- Record peak memory was 653.9 MB, including Wine and its services.
+  That number is larger than native Windows memory use.
+
+Not proven by this test: a real microphone and speaker, a real GPU
+with WGC and DXGI capture, the Microsoft Media Foundation muxer, and
+performance on the target laptop. The physical test on Windows 10 LTSC
+with a Core i3 Gen 2 remains required. This build is not final.
 
 ## v1.0.0-rc1 Windows CI
 
@@ -18,9 +52,9 @@ Run: https://github.com/lukmannurh/Luke-Capture/actions/runs/51246316321
 
 DLLs are Windows system DLLs only: advapi32, api-ms-win-core-synch-l1-2-0, api-ms-win-core-winrt-error-l1-1-0, api-ms-win-core-winrt-l1-1-0, api-ms-win-shcore-scaling-l1-1-1, bcryptprimitives, combase, d3d11, dwmapi, dwrite, dxgi, gdi32, imm32, KERNEL32, mfplat, mfreadwrite, ntdll, ole32, oleaut32, OPENGL32, shell32, uiautomationcore, user32, uxtheme.
 
-M1 to RC1 comparison: 4.116 MiB -> 4.536 MiB (+0.420 MiB, about +10.2%). The increase comes from the image/video editors, WGC/DXGI, Media Foundation, WASAPI, icons, and additional models/tests. Still far below the initial 10–25 MB target. No UPX. Release profile: opt-level z, fat LTO, codegen-units 1, panic abort, strip.
+M1 to RC1 comparison: 4.116 MiB -> 4.536 MiB (+0.420 MiB, about +10.2%). The increase comes from the image/video editors, WGC/DXGI, Media Foundation, WASAPI, icons, and additional models/tests. Still far below the initial 10 to 25 MB target. No UPX. Release profile: opt-level z, fat LTO, codegen-units 1, panic abort, strip.
 
-## AWAITING PHYSICAL TEST — Windows 10 LTSC / i3 Gen 2
+## AWAITING PHYSICAL TEST: Windows 10 LTSC / i3 Gen 2
 
 - Tray idle RAM and startup.
 - Hotkeys, interactive tray, single-instance.
@@ -50,7 +84,7 @@ Run: https://github.com/lukmannurh/Luke-Capture/actions/runs/51275454243
 
 ## v2.0.0-rc6
 
-Real RC6 metrics (exe size, SHA-256, idle RAM/CPU, CI `--check-update` result, shutdown test with 0 processes left, MSI `ProductVersion`, `VS_FIXEDFILEINFO`) are filled in from the RC6 release `windows-latest` CI run — AWAITING CI, not claimed here. Comparison target: RC5 4.74 MiB.
+Real RC6 metrics (exe size, SHA-256, idle RAM/CPU, CI `--check-update` result, shutdown test with 0 processes left, MSI `ProductVersion`, `VS_FIXEDFILEINFO`) are filled in from the RC6 release `windows-latest` CI run: AWAITING CI, not claimed here. Comparison target: RC5 4.74 MiB.
 
 ## v2.0.0-rc7
 
@@ -98,13 +132,13 @@ Status: AWAITING PHYSICAL TEST on Windows 10 LTSC / Core i3 Gen 2. Final figures
 
 ## v2.0.0-rc11
 
-Status: AWAITING PHYSICAL TEST on Windows 10 LTSC / Core i3 Gen 2. Final figures from the official rc11 CI run 52252610836 (green, 28 Dec 2026, commit f1f78a8b6e91bd669985dd054b309f7c40cc73a9, merged via PR #1 as edcb9caac78f8317e01aff0e452dc60c73ffc9a6): https://github.com/lukmannurh/Luke-Capture/actions/runs/52252610836 — release workflow 52256001012 green.
+Status: AWAITING PHYSICAL TEST on Windows 10 LTSC / Core i3 Gen 2. Final figures from the official rc11 CI run 52252610836 (green, 28 Dec 2026, commit f1f78a8b6e91bd669985dd054b309f7c40cc73a9, merged via PR #1 as edcb9caac78f8317e01aff0e452dc60c73ffc9a6): https://github.com/lukmannurh/Luke-Capture/actions/runs/52252610836: release workflow 52256001012 green.
 
 - Exe: 5,511,680 bytes = 5.256 MiB (+91,136 bytes / +0.087 MiB from rc10's 5.169 MiB).
 - Exe SHA-256 (release asset): b672027888aa33c6c1d9047165738d65c3a86442a486e7a14364dcd998538f74 (matches SHA256SUMS-v2.0.0-rc11.txt).
 - Windows unit tests: 220 passed, 0 failed (+2 bin tests); clippy -D warnings clean; check-i18n OK including --self-test probe P4.
 - Encode ffprobe: 640x360 video-only bit_rate=115349 avg_frame_rate=30/1 nb_frames=90 duration=3.000000; 640x360 video+audio same video stream, AAC 48000 Hz 2ch duration=3.008000 (A/V delta 0.008 s); 1366x768 video+audio bit_rate=22888 avg_frame_rate=30/1 nb_frames=90, A/V delta 0.008 s. Synthetic content is highly compressible, so these bit_rates are far below the 6-12 Mbps desktop-text target; the CI floor only catches a collapsed rate control. Real desktop bitrate must be measured in the physical test (log line `mp4-writer readback`).
-- Native export speeds (trim+cut+crop, expected 1.7 s source): 0.5x video duration=3.366667 (expected 3.4), 1.5x 1.133300 (expected 1.133333), 2.0x 0.866633 (expected 0.85) — all within +-2%; audio within -40/+50 ms of video.
+- Native export speeds (trim+cut+crop, expected 1.7 s source): 0.5x video duration=3.366667 (expected 3.4), 1.5x 1.133300 (expected 1.133333), 2.0x 0.866633 (expected 0.85): all within +-2%; audio within -40/+50 ms of video.
 - Shutdown with close_to_tray=false: 0 processes left after 0.12 s. Tray Working Set 16.75 MiB, Private Bytes 4.71 MiB.
 - ISCC 0 warnings. Interactive-wizard clean install: `{app}\Captures` present after wizard finished (7 Enter), config points at Captures, Captures survives uninstall, no uninstall entry left. In-place upgrade rc10 -> rc11 (Inno and MSI): config intact, 1 uninstall entry; MSI ProductVersion 2.0.11.0; final-version simulation 2.0.0 -> 2.0.99.0 verified in CI.
 - 27 CI screenshots captured and visually inspected (20 existing + Hub Edit Video (File), Editor Select+Delete Object, inline text transparent, color picker HSV+#HEX, Video Editor Split segment selected, Review single Saved line, record toolbar without clipped text). Two visual defects found and fixed pre-release: installer media page "List index out of bounds (1)" (CheckListBox.Items mutation) and toolbar timer/status-dot overlap.

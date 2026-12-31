@@ -13,7 +13,7 @@ GitHub API search, 23 Dec 2026. Metadata as returned; not source-code claims.
 | [agent-sh/computer-use-linux](https://github.com/agent-sh/computer-use-linux) | Rust | MIT | 1133 | False | Native Linux desktop control for AI agents (MCP, Pi, CLI): semantic AT-SPI trees, screensh |
 | [nashaofu/xcap](https://github.com/nashaofu/xcap) | Rust | Apache-2.0 | 1055 | False | XCap is a cross-platform screen capture library written in Rust. It supports Linux (X11, W |
 | [gausian-AI/Gausian_native_editor](https://github.com/gausian-AI/Gausian_native_editor) | Rust | NOASSERTION | 929 | False | Gausian - Rust-based local video editor for AI video production |
-| [WeftCut/WeftCut](https://github.com/WeftCut/WeftCut) | TypeScript | MIT | 833 | False | Free, open-source AI video editor for macOS, Windows and Linux — drive the whole timeline  |
+| [WeftCut/WeftCut](https://github.com/WeftCut/WeftCut) | TypeScript | MIT | 833 | False | Free, open-source AI video editor for macOS, Windows and Linux: drive the whole timeline  |
 | [bearcraft-studios/capcraft-android](https://github.com/bearcraft-studios/capcraft-android) | Rust | AGPL-3.0 | 798 | False | An open-source mobile video editor in Rust while using Kotlin as the UI framework. |
 | [jaisurya-dev-art/rigby2d](https://github.com/jaisurya-dev-art/rigby2d) | JavaScript | Apache-2.0 | 668 | False | Open-source 2D skeletal animation editor for games and film. AutoRig layered PSDs, animate |
 | [yuxino/Kiri](https://github.com/yuxino/Kiri) | Rust | MIT | 628 | False | 截图、录屏和文字识别工具，支持 macOS、Windows、Linux。Screenshots, screen recording, and OCR for macOS, Wind |
@@ -21,9 +21,9 @@ GitHub API search, 23 Dec 2026. Metadata as returned; not source-code claims.
 | [xlmnxp/blue-recorder](https://github.com/xlmnxp/blue-recorder) | Rust | NOASSERTION | 599 | False | Simple Screen Recorder written in Rust based on Green Recorder |
 | [TheOrcDev/videorc](https://github.com/TheOrcDev/videorc) | Rust | AGPL-3.0 | 578 | False | Open-source multistream studio and screen recorder for Mac: go live on 6+ platforms free,  |
 | [jswysnemc/mark-shot](https://github.com/jswysnemc/mark-shot) | Rust | Apache-2.0 | 577 | False | Native screenshot, annotation, pin, local OCR and screen recording tool in Rust for Linux  |
-| [25Dark25/ObsLite](https://github.com/25Dark25/ObsLite) | Rust | MIT | 567 | False | Lightweight screen recorder for Windows and Linux with an OBS Studio–style interface: hard |
+| [25Dark25/ObsLite](https://github.com/25Dark25/ObsLite) | Rust | MIT | 567 | False | Lightweight screen recorder for Windows and Linux with an OBS Studio-style interface: hard |
 | [NiiightmareXD/windows-capture](https://github.com/NiiightmareXD/windows-capture) | Rust | MIT | 540 | False | Fastest Windows Screen Capture Library For Rust And Python 🔥 |
-| [open-ribbi/velocut](https://github.com/open-ribbi/velocut) | TypeScript | MIT | 407 | False | AI-native, local-first video editor by Ribbi — runs entirely in the browser. Rust/WASM eng |
+| [open-ribbi/velocut](https://github.com/open-ribbi/velocut) | TypeScript | MIT | 407 | False | AI-native, local-first video editor by Ribbi: runs entirely in the browser. Rust/WASM eng |
 | [acasoq-web/BananaV](https://github.com/acasoq-web/BananaV) | Rust | GPL-3.0 | 400 | False | A free and open-source video editor for Windows and Linux, written in Rust: a track-based  |
 | [hedavis76/techsmith-capture](https://github.com/hedavis76/techsmith-capture) | Rust | NOASSERTION | 394 | False | Techsmith Capture is a screen recording and capture tool for Windows. Supports region and  |
 | [phong-arslan55/filmora-scrn](https://github.com/phong-arslan55/filmora-scrn) | Rust | NOASSERTION | 390 | False | Filmora Scrn is a screen recorder for capturing desktop video and webcam footage on Window |
@@ -44,7 +44,7 @@ GitHub API search, 23 Dec 2026. Metadata as returned; not source-code claims.
 | [fluxsnow17/igv](https://github.com/fluxsnow17/igv) | Rust | NOASSERTION | 189 | False | Igv is a tool that helps you view and edit images on Windows. Includes batch conversion, m |
 | [PranshulSoni/protonsearch](https://github.com/PranshulSoni/protonsearch) | Rust | MIT | 185 | False | Free, open-source search launcher for Windows. Press Alt+Space to find files, apps, and th |
 | [just4pepsi/RustPin](https://github.com/just4pepsi/RustPin) | Rust | - | 184 | False | 基于 Rust 打造的极致轻量、毫秒级唤醒的 Windows 桌面截图与贴图工具 |
-| [appergb/OpenTake](https://github.com/appergb/OpenTake) | Rust | GPL-3.0 | 170 | False | Cross-platform, open-source AI video editor — a GPL-3.0 community fork of Palmier Pro. Rus |
+| [appergb/OpenTake](https://github.com/appergb/OpenTake) | Rust | GPL-3.0 | 170 | False | Cross-platform, open-source AI video editor: a GPL-3.0 community fork of Palmier Pro. Rus |
 | [lennmoe/shiori](https://github.com/lennmoe/shiori) | Rust | MIT | 169 | False | Discord rich presence for visual novels, with a library, reading time tracker, VNDB covers |
 | [Masudbro94/python-hacked-mobile-phone-](https://github.com/Masudbro94/python-hacked-mobile-phone-) | - | - | 167 | False | Open in app Get started   ITNEXT Published in ITNEXT  You have 2 free member-only stories  |
 | [umbra-1026/Obs-Studio-Live-Streaming-Screen-Recorder](https://github.com/umbra-1026/Obs-Studio-Live-Streaming-Screen-Recorder) | C++ | MIT | 155 | False | Free open-source Windows screen recorder, live streaming, video capture and broadcast soft |
@@ -54,7 +54,7 @@ GitHub API search, 23 Dec 2026. Metadata as returned; not source-code claims.
 | [SergioRibera/sss](https://github.com/SergioRibera/sss) | Rust | Apache-2.0 | 140 | False | SSS (Super ScreenShot): CLI/Lib to take amazing screenshot of code or screen with selector |
 | [apex-shot/apexshot](https://github.com/apex-shot/apexshot) | Rust | GPL-3.0 | 128 | False | Open-source screenshot and screen recording app for Windows and Linux: annotation, OCR, QR |
 | [Recordscript/recordscript](https://github.com/Recordscript/recordscript) | Rust | GPL-3.0 | 119 | False | Cross-platform screen recorder, transcript, subtitle. Built with Tauri & Whisper-rs (rust  |
-| [polarours/hyprfetch](https://github.com/polarours/hyprfetch) | Rust | GPL-3.0 | 119 | False | Hyprland-native fetch utility for rice screenshots — live workspace, window and monitor st |
+| [polarours/hyprfetch](https://github.com/polarours/hyprfetch) | Rust | GPL-3.0 | 119 | False | Hyprland-native fetch utility for rice screenshots: live workspace, window and monitor st |
 | [P3GLEG/tauri-plugin-mcp](https://github.com/P3GLEG/tauri-plugin-mcp) | Rust | - | 117 | False | Allows AI agents (e.g., Cursor, Claude Code) to debug within Tauri apps via screenshot cap |
 | [1mrnewton/cutlass](https://github.com/1mrnewton/cutlass) | Rust | Apache-2.0 | 117 | False | A modern open-source video editor with drag-in effects, transitions and text, built in Rus |
 | [anthonysworks/capshot](https://github.com/anthonysworks/capshot) | Rust | GPL-3.0 | 110 | False | Open-source alternative to ShareX for screenshots, screen recordings and GIFs on Windows,  |
@@ -79,19 +79,19 @@ GitHub API search, 23 Dec 2026. Metadata as returned; not source-code claims.
 | [kevinrss01/framedeck](https://github.com/kevinrss01/framedeck) | TypeScript | - | 64 | False | AI-powered video editor for natural-language timeline editing, captions, footage analysis, |
 | [Denkocut/denkocut](https://github.com/Denkocut/denkocut) | Rust | AGPL-3.0 | 60 | False | AI-native video editor for human-led content.  Agents edit directly in the editor or via a |
 | [syntensa/libre-panel](https://github.com/syntensa/libre-panel) | Rust | GPL-3.0 | 60 | False | Free, open-source app for the small USB system-monitor screens in a PC case (TURZX, Turing |
-| [sjourdois/wlr-utils](https://github.com/sjourdois/wlr-utils) | Rust | Apache-2.0 | 57 | False | Native Wayland desktop tools for wlroots and derivatives — capture, switch, inspect & anno |
+| [sjourdois/wlr-utils](https://github.com/sjourdois/wlr-utils) | Rust | Apache-2.0 | 57 | False | Native Wayland desktop tools for wlroots and derivatives: capture, switch, inspect & anno |
 | [btahir/reelbird](https://github.com/btahir/reelbird) | Swift | MIT | 57 | False | Free, open-source screen recorder for macOS. A share link the moment you stop, then auto-z |
 | [1Step621/iva](https://github.com/1Step621/iva) | Vue | MIT | 53 | False | The video editor alternative to AviUtl. |
 | [njraladdin/screen-demo](https://github.com/njraladdin/screen-demo) | TypeScript | - | 51 | False | A lightweight screen recording and editing tool with zoom animations, cursor tracking, and |
 | [milanofthe/katana](https://github.com/milanofthe/katana) | Svelte | MIT | 51 | False | A fast, minimalist, open source video editor. Multitrack compositing, lossless export, sna |
 | [nuzkyapp/nuzky](https://github.com/nuzkyapp/nuzky) | Rust | GPL-3.0 | 48 | False | Free, open source video editor for Reels, TikTok and Shorts. A CapCut alternative for Mac, |
 | [martian0x80/framepipe](https://github.com/martian0x80/framepipe) | Rust | GPL-3.0 | 46 | False | The best screen recorder for linux. Create beautiful recordings with cursor smoothing/smea |
-| [tandryukha/aidemo](https://github.com/tandryukha/aidemo) | TypeScript | MIT | 46 | False | Your coding agent makes the demo video — a narrated, captioned MP4 from one storyboard.jso |
+| [tandryukha/aidemo](https://github.com/tandryukha/aidemo) | TypeScript | MIT | 46 | False | Your coding agent makes the demo video: a narrated, captioned MP4 from one storyboard.jso |
 | [naman-sharma12345/kimo](https://github.com/naman-sharma12345/kimo) | Rust | MIT | 45 | False | MCP-first AI video editor in Rust/C++. Every operation is an AI-callable tool. |
 | [Rynkll696/HH](https://github.com/Rynkll696/HH) | - | - | 43 | False | import pyttsx3 import speech_recognition as sr import datetime  from datetime import date  |
 | [krystiandzirba/Rust-Base-Builder](https://github.com/krystiandzirba/Rust-Base-Builder) | TypeScript | - | 42 | False | 3D building environment for a popular video game "Rust". Create and customize structures,  |
 | [AbhinavRobinson/tauri-screen-recorder](https://github.com/AbhinavRobinson/tauri-screen-recorder) | Rust | - | 40 | False | Rust based native screen recording |
-| [IbnkbarProject/RustKam](https://github.com/IbnkbarProject/RustKam) | Rust | MIT | 40 | False | RustKam — Lightweight native Rust screen recorder and livestream studio for Windows (OBS a |
+| [IbnkbarProject/RustKam](https://github.com/IbnkbarProject/RustKam) | Rust | MIT | 40 | False | RustKam: Lightweight native Rust screen recorder and livestream studio for Windows (OBS a |
 | [magiclen/FFmpeg-Screen-Recorder](https://github.com/magiclen/FFmpeg-Screen-Recorder) | Rust | MIT | 39 | False | This program is a gadget which helps you use FFmpeg to record your screen on Linux. The vi |
 | [celesta-studio/Celesta](https://github.com/celesta-studio/Celesta) | Rust | Apache-2.0 | 37 | False | Write video as React components in your own editor. Preview it frame by frame, adjust it i |
 | [ShreyashKore/eagly](https://github.com/ShreyashKore/eagly) | Dart | MIT | 36 | False | Free, open-source mobile debugging toolkit for Android and iOS on Windows, macOS and Linux |
@@ -110,7 +110,7 @@ GitHub API search, 23 Dec 2026. Metadata as returned; not source-code claims.
 | [IoSonoPiero/eyecansee](https://github.com/IoSonoPiero/eyecansee) | Rust | GPL-3.0 | 22 | False | A viewer and manager for photos, videos, 3D models, CAD drawings and PDFs, with an image e |
 | [0hgawa/Clipo](https://github.com/0hgawa/Clipo) | Rust | Apache-2.0 | 19 | False | Fast, lightweight Windows screenshot & screen recorder in Rust + Slint. Capture, annotate, |
 | [diip3sh/orbit](https://github.com/diip3sh/orbit) | Swift | MIT | 19 | False | Free, open-source macOS screen recorder, screenshot tool and video editor. A Screen Studio |
-| [OrellBuehler/kerf](https://github.com/OrellBuehler/kerf) | Rust | MIT | 19 | False | AI-assisted video & audio editor — Rust + Tauri, with an MCP server that lets Claude cut a |
+| [OrellBuehler/kerf](https://github.com/OrellBuehler/kerf) | Rust | MIT | 19 | False | AI-assisted video & audio editor: Rust + Tauri, with an MCP server that lets Claude cut a |
 | [zlatanov/windows-screen-recorder](https://github.com/zlatanov/windows-screen-recorder) | C# | MIT | 18 | False | Screen recording library based on Windows.Graphics.Capture features in Windows 10. |
 | [UmarAlMukhtar/FocusFlow](https://github.com/UmarAlMukhtar/FocusFlow) | Rust | MIT | 17 | False | FocusFlow is a Windows-first desktop screen recorder built with Tauri, React, TypeScript,  |
 | [AniBullet/FrameEver](https://github.com/AniBullet/FrameEver) | Rust | NOASSERTION | 17 | False | 纯本地的录屏与剪辑工具：资源库预览管理、离线字幕、按键显示。免费开源，一切只在你的电脑上。 · Local-only screen recorder and editor with |
