@@ -1452,14 +1452,14 @@ jobs:
 
       - name: Upload screenshots
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: LukeCapture-v${{ steps.version.outputs.tag }}-screenshots
           path: screenshots/
           if-no-files-found: warn
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: LukeCapture-v${{ steps.version.outputs.tag }}-windows-x64
           path: dist/
