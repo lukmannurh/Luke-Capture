@@ -33,7 +33,7 @@ use super::{
     Mp4FinalizeReport, Mp4Validation, Mp4ValidationError, Mp4WriterDropAction, VideoAssignment,
     VideoTimeline, format_hresult, format_stage_hresult_error, mp4_writer_drop_action,
     normalize_aac_bitrate_bps, normalize_encoder_dimensions, normalize_record_fps,
-    normalize_video_bitrate_bps, sample_len_u32, sample_pool_slot, video_timestamp_for_slot,
+    normalize_video_bitrate_bps, sample_len_u32, video_timestamp_for_slot,
 };
 use crate::audio::{
     audio_sample_duration_hns, canonical_audio_timestamp_hns, silence_frames_before,
@@ -255,35 +255,6 @@ struct WriterState {
     pending_audio: VecDeque<(Vec<u8>, i64)>,
     pending_audio_bytes: usize,
     last_nv12: Option<Arc<Vec<u8>>>,
-    sample_pool: SamplePool,
-}
-
-/// One reusable IMFSample + IMFMediaBuffer pair. The buffer only
-/// grows; a slot created for a video frame also serves audio.
-struct PooledSample {
-    sample: IMFSample,
-    buffer: IMFMediaBuffer,
-    capacity: u32,
-}
-
-/// Ring pool of sample/buffer pairs (S0301/S0302): creating both
-/// COM objects per frame cost two allocations per frame on the
-/// encoder thread. Slots cycle through SAMPLE_POOL_SLOTS, so a
-/// pair is not rewritten until eight further samples were sent.
-#[derive(Default)]
-struct SamplePool {
-    slots: Vec<Option<PooledSample>>,
-    sequence: u64,
-}
-
-impl SamplePool {
-    fn clear(&mut self) {
-        // Dropping our references only; a sample still queued in
-        // the sink writer keeps its own reference and is never
-        // mutated after this point.
-        self.slots.clear();
-        self.sequence = 0;
-    }
 }
 
 pub struct Mp4Writer {
@@ -392,7 +363,6 @@ impl Mp4Writer {
                 pending_audio: VecDeque::new(),
                 pending_audio_bytes: 0,
                 last_nv12: None,
-                sample_pool: SamplePool::default(),
             }),
             _mf: mf,
             _com: com,
@@ -574,7 +544,6 @@ impl Mp4Writer {
             tr("Writer MP4 sudah ditutup", "MP4 writer is already closed").to_string()
         })?;
         write_sample(
-            &mut state.sample_pool,
             &inner.writer,
             inner.video_stream,
             nv12,
@@ -662,7 +631,6 @@ impl Mp4Writer {
             return Ok(());
         };
         write_sample(
-            &mut state.sample_pool,
             &inner.writer,
             stream,
             pcm,
@@ -697,7 +665,6 @@ impl Mp4Writer {
                 return Ok(());
             };
             write_sample(
-                &mut state.sample_pool,
                 &inner.writer,
                 stream,
                 &silence[..chunk * 4],
@@ -731,9 +698,6 @@ impl Mp4Writer {
     /// yang sama. Audio yang tertahan tetap di antrean untuk dialirkan
     /// mengikuti timestamp video ke writer software.
     fn recreate_software(&self, state: &mut WriterState) -> Result<(), String> {
-        // Samples queued in the failed hardware writer must never
-        // be rewritten for the software writer.
-        state.sample_pool.clear();
         state.inner = None; // Release writer lama sebelum file dihapus.
         let _ = std::fs::remove_file(&self.path);
         state.inner = Some(
@@ -864,7 +828,6 @@ impl Mp4Writer {
                 }
             }
         }
-        state.sample_pool.clear();
         let inner = state.inner.take().ok_or_else(|| {
             Mp4ValidationError::new(
                 tr("finalisasi MP4", "MP4 finalization"),
@@ -927,7 +890,6 @@ impl Mp4Writer {
         {
             first_error = Some(error);
         }
-        state.sample_pool.clear();
         let Some(inner) = state.inner.take() else {
             return Err(first_error.unwrap_or_else(|| {
                 tr("writer sudah ditutup", "writer is already closed").to_string()
@@ -1504,14 +1466,15 @@ fn media_type_audio(bitrate_bps: u32, output: bool) -> Result<IMFMediaType, Stri
     Ok(media)
 }
 
-/// One MF sample from packed bytes, reusing a ring-pool slot
-/// (S0301/S0302). Every HRESULT is checked, including
-/// `WriteSample`; the buffer is always unlocked even when
-/// `SetCurrentLength` fails. A slot whose buffer is too small
-/// for this sample is recreated at the larger capacity, so the
-/// pool converges to the largest (video) sample size.
+/// One MF sample from packed bytes. A fresh sample and buffer are
+/// allocated for every call: the sink writer may queue samples
+/// asynchronously and gives no completion signal, so reusing a
+/// pooled sample or buffer can overwrite a frame that is still
+/// queued. CI proved this with an 8-slot ring pool, which turned
+/// a 90-frame encode into 61 frames. Every HRESULT is checked,
+/// including `WriteSample`; the buffer is always unlocked even
+/// when `SetCurrentLength` fails.
 fn write_sample(
-    pool: &mut SamplePool,
     writer: &IMFSinkWriter,
     stream: u32,
     bytes: &[u8],
@@ -1533,50 +1496,31 @@ fn write_sample(
             &[&bytes.len().to_string()],
         )
     })?;
-    let slot_index = sample_pool_slot(pool.sequence);
-    pool.sequence = pool.sequence.wrapping_add(1);
-    if pool.slots.len() <= slot_index {
-        pool.slots.resize_with(slot_index + 1, || None);
-    }
-    // SAFETY: COM/Media Foundation on this thread; the pooled
-    // interfaces are owned by the writer state, the locked buffer
-    // pointer is only used between Lock and Unlock, and the copy
-    // length was checked against the buffer capacity.
-    // SAFETY: see the invariant directly above.
+    // SAFETY: COM/Media Foundation on this thread; the fresh
+    // interfaces are owned by this call and then by the sink
+    // writer queue, the locked buffer pointer is only used
+    // between Lock and Unlock, and the copy length was checked
+    // against the buffer capacity.
     unsafe {
-        let needs_create = pool.slots[slot_index]
-            .as_ref()
-            .is_none_or(|pooled| pooled.capacity < byte_len);
-        if needs_create {
-            let buffer = MFCreateMemoryBuffer(byte_len).map_err(|error| {
-                mf_error(
-                    tr(
-                        "Buffer sample gagal dibuat",
-                        "Sample buffer could not be created",
-                    ),
-                    error,
-                )
-            })?;
-            let sample = MFCreateSample().map_err(|error| {
-                mf_error(
-                    tr("Sample MF gagal dibuat", "MF sample could not be created"),
-                    error,
-                )
-            })?;
-            pool.slots[slot_index] = Some(PooledSample {
-                sample,
-                buffer,
-                capacity: byte_len,
-            });
-        }
-        let pooled = pool.slots[slot_index].as_ref().ok_or_else(|| {
-            tr("Slot pool sample kosong", "Sample pool slot is empty").to_string()
+        let buffer = MFCreateMemoryBuffer(byte_len).map_err(|error| {
+            mf_error(
+                tr(
+                    "Buffer sample gagal dibuat",
+                    "Sample buffer could not be created",
+                ),
+                error,
+            )
+        })?;
+        let sample = MFCreateSample().map_err(|error| {
+            mf_error(
+                tr("Sample MF gagal dibuat", "MF sample could not be created"),
+                error,
+            )
         })?;
         let mut pointer = std::ptr::null_mut();
         let mut max_length = 0u32;
         let mut current_length = 0u32;
-        pooled
-            .buffer
+        buffer
             .Lock(
                 &mut pointer,
                 Some(&mut max_length),
@@ -1592,7 +1536,7 @@ fn write_sample(
                 )
             })?;
         if pointer.is_null() || max_length < byte_len {
-            let _ = pooled.buffer.Unlock();
+            let _ = buffer.Unlock();
             return Err(tr(
                 "Buffer sample MF terlalu kecil",
                 "MF sample buffer is too small",
@@ -1600,8 +1544,8 @@ fn write_sample(
             .to_string());
         }
         std::ptr::copy_nonoverlapping(bytes.as_ptr(), pointer, bytes.len());
-        let length_result = pooled.buffer.SetCurrentLength(byte_len);
-        let unlock_result = pooled.buffer.Unlock();
+        let length_result = buffer.SetCurrentLength(byte_len);
+        let unlock_result = buffer.Unlock();
         length_result
             .map_err(|error| mf_error(tr("Panjang sample gagal", "Sample length failed"), error))?;
         unlock_result.map_err(|error| {
@@ -1613,18 +1557,7 @@ fn write_sample(
                 error,
             )
         })?;
-        // Reused sample: drop the previous buffer reference, then
-        // attach this slot's buffer at the new length.
-        pooled.sample.RemoveAllBuffers().map_err(|error| {
-            mf_error(
-                tr(
-                    "Buffer lama gagal dilepas dari sample",
-                    "Old buffer could not be removed from sample",
-                ),
-                error,
-            )
-        })?;
-        pooled.sample.AddBuffer(&pooled.buffer).map_err(|error| {
+        sample.AddBuffer(&buffer).map_err(|error| {
             mf_error(
                 tr(
                     "Buffer gagal ditambah ke sample",
@@ -1633,23 +1566,17 @@ fn write_sample(
                 error,
             )
         })?;
-        pooled
-            .sample
-            .SetSampleTime(timestamp_hns)
-            .map_err(|error| {
-                mf_error(
-                    tr("Timestamp sample gagal", "Sample timestamp failed"),
-                    error,
-                )
-            })?;
-        pooled
-            .sample
-            .SetSampleDuration(duration_hns)
-            .map_err(|error| {
-                mf_error(tr("Durasi sample gagal", "Sample duration failed"), error)
-            })?;
+        sample.SetSampleTime(timestamp_hns).map_err(|error| {
+            mf_error(
+                tr("Timestamp sample gagal", "Sample timestamp failed"),
+                error,
+            )
+        })?;
+        sample.SetSampleDuration(duration_hns).map_err(|error| {
+            mf_error(tr("Durasi sample gagal", "Sample duration failed"), error)
+        })?;
         writer
-            .WriteSample(stream, &pooled.sample)
+            .WriteSample(stream, &sample)
             .map_err(|error| mf_error(tr("WriteSample ditolak", "WriteSample was rejected"), error))
     }
 }
