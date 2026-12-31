@@ -1,5 +1,11 @@
 # Luke Capture: Benchmark Report
 
+## v2.0.0-rc15
+
+- Source version 2.0.0-rc.15 on main. Latest published pre-release remains v2.0.0-rc14.
+- Wine hardware test on the Flint VM: binary 5.3 MB, self-check 7.89 s, fullscreen capture to editor 4.44 s, 1366x768 H.264 plus AAC encode 14.88 s for a 3 s clip under a shared 1.5 CPU quota with no GPU.
+- Physical test on Windows 10 LTSC with a Core i3 Gen 2 remains outstanding. Native microphone, speaker, GPU, and Media Foundation mux results still need that machine.
+
 ## Wine hardware test, 31 Dec 2026
 
 The rc14 binary ran on a Linux VM through Wine 12.0-rc2 with local
