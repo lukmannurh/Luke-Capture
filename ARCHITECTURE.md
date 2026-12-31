@@ -173,6 +173,7 @@ src/
     mod.rs           (trim/operation model)
     windows_reader.rs (Media Foundation Source Reader preview)
     windows_export.rs (native Media Foundation MP4 export, no FFmpeg)
+    windows_audio_preview.rs (WASAPI audio preview for the video editor)
     gif.rs           (GIF export via optional FFmpeg)
     windows_ui.rs    (egui video-editor UI)
 build.rs             (generates .rc VERSIONINFO + manifest from Cargo version)
