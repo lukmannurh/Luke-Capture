@@ -563,7 +563,7 @@ mod rc10_tests {
 
     #[test]
     fn webp_is_lossless_regardless_of_flag() {
-        let image = ImageBuffer::new(2, 2, vec![10, 20, 30, 255].repeat(4)).unwrap();
+        let image = ImageBuffer::new(2, 2, [10, 20, 30, 255].repeat(4)).unwrap();
         let lossless = image.encode_to_vec(ImageFormat::Webp, 95, true).unwrap();
         let flagged_lossy = image.encode_to_vec(ImageFormat::Webp, 95, false).unwrap();
         assert_eq!(lossless, flagged_lossy);

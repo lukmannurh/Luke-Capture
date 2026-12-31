@@ -538,10 +538,7 @@ impl SourceReader {
         // timestamps stop advancing (corrupt stream guard).
         let mut last_timestamp: Option<i64> = None;
         let mut stagnant = 0u32;
-        loop {
-            let Some((timestamp, frame)) = self.next_sample()? else {
-                break;
-            };
+        while let Some((timestamp, frame)) = self.next_sample()? {
             if last_timestamp == Some(timestamp) {
                 stagnant += 1;
                 if stagnant > 1_000 {

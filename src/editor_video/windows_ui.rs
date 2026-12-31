@@ -2472,8 +2472,7 @@ impl eframe::App for VideoEditorApp {
                             && ui
                                 .button(format!("{} {label}", self.t("Putar di", "Play in")))
                                 .clicked()
-                        {
-                            if let Err(error) =
+                            && let Err(error) =
                                 std::process::Command::new(exe).arg(&path).spawn()
                             {
                                 self.status = format!(
@@ -2481,7 +2480,6 @@ impl eframe::App for VideoEditorApp {
                                     self.t("Gagal membuka", "Could not open")
                                 );
                             }
-                        }
                     }
                     if ui.button(self.t("Salin Path", "Copy Path")).clicked() {
                         ui.ctx().copy_text(path.display().to_string());

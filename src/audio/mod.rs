@@ -1108,18 +1108,17 @@ pub fn downmix_frame_masked(
     channel_mask: Option<u32>,
     total_channels: usize,
 ) -> (f32, f32) {
-    if let Some(mask) = channel_mask {
-        if mask != 0
-            && mask.count_ones() as usize == total_channels
-            && frame.len() == total_channels
-        {
-            let positions: Vec<u32> = (0..18)
-                .map(|bit| 1u32 << bit)
-                .filter(|position| mask & position != 0)
-                .collect();
-            if positions.len() == total_channels {
-                return downmix_positions(frame, &positions);
-            }
+    if let Some(mask) = channel_mask
+        && mask != 0
+        && mask.count_ones() as usize == total_channels
+        && frame.len() == total_channels
+    {
+        let positions: Vec<u32> = (0..18)
+            .map(|bit| 1u32 << bit)
+            .filter(|position| mask & position != 0)
+            .collect();
+        if positions.len() == total_channels {
+            return downmix_positions(frame, &positions);
         }
     }
     downmix_frame_to_stereo(frame)

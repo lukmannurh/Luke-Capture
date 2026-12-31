@@ -381,14 +381,14 @@ impl WasapiCapture {
             } else {
                 (None, container_bits, None)
             };
-            if let Some(mask) = channel_mask {
-                if mask.count_ones() as u16 != format.channels {
-                    crate::logging::log(&tr_format(
-                        "Mask channel audio 0x{} tidak cocok dengan {} channel; memakai urutan channel standar",
-                        "Audio channel mask 0x{} does not match {} channels; using the standard channel order",
-                        &[&format!("{mask:08X}"), &format.channels.to_string()],
-                    ));
-                }
+            if let Some(mask) = channel_mask
+                && mask.count_ones() as u16 != format.channels
+            {
+                crate::logging::log(&tr_format(
+                    "Mask channel audio 0x{} tidak cocok dengan {} channel; memakai urutan channel standar",
+                    "Audio channel mask 0x{} does not match {} channels; using the standard channel order",
+                    &[&format!("{mask:08X}"), &format.channels.to_string()],
+                ));
             }
             let sample_format =
                 classify_wasapi_format(format_tag, subformat_tag, container_bits, valid_bits)
