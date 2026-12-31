@@ -188,15 +188,13 @@ pub fn soft_limit(sample: f32) -> f32 {
 /// the meter shows the level that reaches the encoder. A
 /// non-finite sample counts as silence.
 pub fn encoder_peak(samples: &[f32], gain: f32) -> f32 {
-    let peak = samples
-        .iter()
-        .fold(0.0f32, |acc, sample| {
-            if sample.is_finite() {
-                acc.max(sample.abs())
-            } else {
-                acc
-            }
-        });
+    let peak = samples.iter().fold(0.0f32, |acc, sample| {
+        if sample.is_finite() {
+            acc.max(sample.abs())
+        } else {
+            acc
+        }
+    });
     soft_limit(peak * sanitize_gain(gain)).abs()
 }
 
@@ -512,8 +510,7 @@ impl StatefulResampler {
                 None => {
                     let first = source_position.floor();
                     first < self.received_frames as f64
-                        && (source_position == first
-                            || first as u64 + 1 < self.received_frames)
+                        && (source_position == first || first as u64 + 1 < self.received_frames)
                 }
             };
             if !ready {
@@ -536,8 +533,8 @@ impl StatefulResampler {
         // and keep the last dropped frame as a packet anchor.
         let next_position = self.emitted_frames as f64 * rate / TARGET_SAMPLE_RATE as f64;
         let half_window = (rate / TARGET_SAMPLE_RATE as f64 / 2.0).max(0.5);
-        let keep_from = ((next_position - half_window).floor().max(0.0) as u64)
-            .min(self.received_frames);
+        let keep_from =
+            ((next_position - half_window).floor().max(0.0) as u64).min(self.received_frames);
         if keep_from > self.pending_start {
             let drop_frames = (keep_from - self.pending_start) as usize;
             let drop_samples = (drop_frames * channels).min(self.pending.len());
@@ -1013,11 +1010,7 @@ fn speaker_coefficients(position: u32) -> (f32, f32) {
 fn downmix_positions(frame: &[f32], positions: &[u32]) -> (f32, f32) {
     let clean = |index: usize| {
         let value = frame.get(index).copied().unwrap_or(0.0);
-        if value.is_finite() {
-            value
-        } else {
-            0.0
-        }
+        if value.is_finite() { value } else { 0.0 }
     };
     if positions.len() == 1 {
         let value = clean(0);
@@ -1070,13 +1063,7 @@ fn standard_positions(channels: usize) -> &'static [u32] {
         2 => &[FRONT_LEFT, FRONT_RIGHT],
         3 => &[FRONT_LEFT, FRONT_RIGHT, LOW_FREQUENCY],
         4 => &[FRONT_LEFT, FRONT_RIGHT, BACK_LEFT, BACK_RIGHT],
-        5 => &[
-            FRONT_LEFT,
-            FRONT_RIGHT,
-            FRONT_CENTER,
-            BACK_LEFT,
-            BACK_RIGHT,
-        ],
+        5 => &[FRONT_LEFT, FRONT_RIGHT, FRONT_CENTER, BACK_LEFT, BACK_RIGHT],
         6 => &[
             FRONT_LEFT,
             FRONT_RIGHT,
@@ -1269,8 +1256,7 @@ impl MicAgc {
             let tau_ms = if rms > self.envelope_rms { 30.0 } else { 300.0 };
             let coeff = Self::coefficient(frames, tau_ms);
             self.envelope_rms += (rms - self.envelope_rms) * coeff;
-            self.hangover_frames =
-                Self::HANGOVER_MS * TARGET_SAMPLE_RATE as u64 / 1_000;
+            self.hangover_frames = Self::HANGOVER_MS * TARGET_SAMPLE_RATE as u64 / 1_000;
             self.held_desired =
                 (Self::TARGET_RMS / self.envelope_rms.max(f32::EPSILON)).clamp(min_agc, max_agc);
             self.held_desired
@@ -1526,7 +1512,9 @@ impl StereoTimeStretch {
         // nominal + SEARCH_FRAMES. Pruning keeps the frames
         // before the nominal position, so the negative half
         // of the range really exists.
-        let low = (nominal - Self::SEARCH_FRAMES).max(self.input_start as i64).max(0);
+        let low = (nominal - Self::SEARCH_FRAMES)
+            .max(self.input_start as i64)
+            .max(0);
         let high = (nominal + Self::SEARCH_FRAMES)
             .min((available_end as i64 - Self::WINDOW as i64).max(nominal));
         if high <= low {
@@ -1567,9 +1555,8 @@ impl StereoTimeStretch {
             let available_end = self.input_start + (self.input.len() / 2) as u64;
             // Wait for the full search range plus one window,
             // so candidates on both sides of nominal exist.
-            let needed_end = nominal.max(0) as u64
-                + Self::SEARCH_FRAMES as u64
-                + Self::WINDOW as u64;
+            let needed_end =
+                nominal.max(0) as u64 + Self::SEARCH_FRAMES as u64 + Self::WINDOW as u64;
             if nominal < 0 || (needed_end > available_end && !flush) {
                 break;
             }
@@ -2384,7 +2371,11 @@ mod audit_tests {
             let mut block = vec![0.05f32; 960];
             agc.process(&mut block, 4.0);
         }
-        assert!(agc.current_gain() <= 0.75 + f32::EPSILON, "gain {}", agc.current_gain());
+        assert!(
+            agc.current_gain() <= 0.75 + f32::EPSILON,
+            "gain {}",
+            agc.current_gain()
+        );
         assert!(agc.current_gain() * 4.0 <= 3.0 + 0.001);
     }
 
@@ -2412,7 +2403,10 @@ mod audit_tests {
             SourceSettings::UNITY,
             SourceSettings::new(gain, false),
         );
-        assert!((via_agc[0] - via_slider[0]).abs() < 0.001, "{via_agc:?} {via_slider:?}");
+        assert!(
+            (via_agc[0] - via_slider[0]).abs() < 0.001,
+            "{via_agc:?} {via_slider:?}"
+        );
     }
 
     #[test]
@@ -2575,7 +2569,10 @@ mod audit_tests {
             );
             let mid = &output[output.len() / 4..output.len() * 3 / 4];
             let ratio = rms(mid) / rms(&input);
-            assert!((0.8..=1.2).contains(&ratio), "speed {speed} RMS ratio {ratio}");
+            assert!(
+                (0.8..=1.2).contains(&ratio),
+                "speed {speed} RMS ratio {ratio}"
+            );
         }
     }
 
@@ -2588,9 +2585,7 @@ mod audit_tests {
         assert!(total.iter().all(|sample| (sample - 0.25).abs() < 0.001));
 
         let input: Vec<f32> = (0..8_000)
-            .map(|frame| {
-                0.5 * (2.0 * std::f32::consts::PI * 440.0 * frame as f32 / 8_000.0).sin()
-            })
+            .map(|frame| 0.5 * (2.0 * std::f32::consts::PI * 440.0 * frame as f32 / 8_000.0).sin())
             .collect();
         let output = resample_linear_to_target(&input, AudioFormat::new(8_000, 1));
         assert_eq!(output.len() / 2, 48_000);
@@ -2615,7 +2610,11 @@ mod audit_tests {
             }
             let output = resample_linear_to_target(&input, AudioFormat::new(rate, 2));
             assert_eq!(output.len() / 2, 4_800);
-            assert!(rms(&output) < 0.05, "rate {rate} alias RMS {}", rms(&output));
+            assert!(
+                rms(&output) < 0.05,
+                "rate {rate} alias RMS {}",
+                rms(&output)
+            );
         }
         // Passband level survives the average.
         let input = sine_stereo(9_600, 96_000.0, 1_000.0, 0.5);
@@ -2649,7 +2648,10 @@ mod audit_tests {
         // center coefficient must match: about 0.41 per ear.
         let center_50 = downmix_frame_to_stereo(&[0.0, 0.0, 1.0, 0.0, 0.0]);
         let center_51 = downmix_frame_to_stereo(&[0.0, 0.0, 1.0, 0.0, 0.0, 0.0]);
-        assert!((center_50.0 - center_51.0).abs() < 0.001, "{center_50:?} {center_51:?}");
+        assert!(
+            (center_50.0 - center_51.0).abs() < 0.001,
+            "{center_50:?} {center_51:?}"
+        );
         assert!((center_51.0 - 0.414).abs() < 0.01, "{center_51:?}");
         // Quad back channel: 0.707 / 1.354, about 0.52.
         let quad = downmix_frame_to_stereo(&[0.0, 0.0, 1.0, 0.0]);
@@ -2662,19 +2664,17 @@ mod audit_tests {
         assert!(full.0 < 1.0 && full.0 > 0.9, "{full:?}");
         // NaN center does not kill the front channels.
         let nan_center = downmix_frame_to_stereo(&[0.5, 0.5, f32::NAN, 0.0, 0.0, 0.0]);
-        assert!(nan_center.0 > 0.2 && nan_center.0.is_finite(), "{nan_center:?}");
+        assert!(
+            nan_center.0 > 0.2 && nan_center.0.is_finite(),
+            "{nan_center:?}"
+        );
     }
 
     #[test]
     fn downmix_channel_mask_positions() {
         use speaker::*;
         // 5.1 surround mask: side channels, not back channels.
-        let mask = FRONT_LEFT
-            | FRONT_RIGHT
-            | FRONT_CENTER
-            | LOW_FREQUENCY
-            | SIDE_LEFT
-            | SIDE_RIGHT;
+        let mask = FRONT_LEFT | FRONT_RIGHT | FRONT_CENTER | LOW_FREQUENCY | SIDE_LEFT | SIDE_RIGHT;
         let side = downmix_frame_masked(&[0.0, 0.0, 0.0, 0.0, 1.0, 0.0], Some(mask), 6);
         assert!(side.0 > side.1 + 0.1, "{side:?}");
         // A mask that does not match the channel count falls

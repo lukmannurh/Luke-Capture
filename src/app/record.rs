@@ -3226,8 +3226,7 @@ fn toolbar_label(
 /// Layout cache key: DPI scale bits, collapsed state, and the
 /// UI language (labels differ per language, S0524). Value:
 /// (total width, timer width, button rects).
-type ToolbarLayoutCache =
-    Option<(u32, bool, u64, i32, i32, [(i32, i32); TOOLBAR_BUTTON_COUNT])>;
+type ToolbarLayoutCache = Option<(u32, bool, u64, i32, i32, [(i32, i32); TOOLBAR_BUTTON_COUNT])>;
 static TOOLBAR_LAYOUT: Mutex<ToolbarLayoutCache> = Mutex::new(None);
 
 fn toolbar_language_key() -> u64 {
@@ -3262,10 +3261,7 @@ unsafe fn measure_text_width(hdc: HDC, label: &str, scale: f32) -> i32 {
 /// Button layout in physical pixels at a DPI scale. Returns
 /// (total width, timer-area width, button rects). Widths are
 /// measured from the widest label candidate per button.
-fn toolbar_layout(
-    scale: f32,
-    collapsed: bool,
-) -> (i32, i32, [(i32, i32); TOOLBAR_BUTTON_COUNT]) {
+fn toolbar_layout(scale: f32, collapsed: bool) -> (i32, i32, [(i32, i32); TOOLBAR_BUTTON_COUNT]) {
     let language_key = toolbar_language_key();
     if let Ok(cache) = TOOLBAR_LAYOUT.lock()
         && let Some((bits, cached_collapsed, cached_language, total, timer_width, rects)) = *cache
@@ -3609,8 +3605,7 @@ unsafe extern "system" fn toolbar_proc(
                     (window.left + window.right) / 2,
                     (window.top + window.bottom) / 2,
                 );
-                let (x, y) =
-                    clamp_toolbar_position(window.left, window.top, width, height, work);
+                let (x, y) = clamp_toolbar_position(window.left, window.top, width, height, work);
                 let _ = SetWindowPos(
                     hwnd,
                     Some(HWND_TOPMOST),
@@ -3691,9 +3686,9 @@ unsafe extern "system" fn toolbar_proc(
                         | (state.system_failed.load(Ordering::Relaxed) as u64) << 63;
                     mic | (system << 32) | (blink << 60) | failed
                 });
-                let level_changed =
-                    TOOLBAR_LAST_LEVEL_SIGNATURE.swap(level_signature, Ordering::Relaxed)
-                        != level_signature;
+                let level_changed = TOOLBAR_LAST_LEVEL_SIGNATURE
+                    .swap(level_signature, Ordering::Relaxed)
+                    != level_signature;
                 if alpha_changed {
                     let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA);
                 }
@@ -3770,12 +3765,9 @@ thread_local! {
 unsafe fn cached_brush_pen(color: COLORREF, pen_width: i32) -> (HBRUSH, HPEN) {
     TOOLBAR_GDI_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
-        if let Some((_, _, brush, pen)) = cache
-            .iter()
-            .find(|(cached_color, cached_width, _, _)| {
-                *cached_color == color.0 && *cached_width == pen_width
-            })
-        {
+        if let Some((_, _, brush, pen)) = cache.iter().find(|(cached_color, cached_width, _, _)| {
+            *cached_color == color.0 && *cached_width == pen_width
+        }) {
             return (
                 HBRUSH(*brush as *mut core::ffi::c_void),
                 HPEN(*pen as *mut core::ffi::c_void),
@@ -4191,36 +4183,22 @@ mod toolbar_layout_tests {
     fn clamp_keeps_pill_inside_work_area() {
         let work = Rect::new(0, 0, 1366, 728);
         // Centred position unchanged.
-        assert_eq!(
-            clamp_toolbar_position(400, 24, 600, 48, work),
-            (400, 24)
-        );
+        assert_eq!(clamp_toolbar_position(400, 24, 600, 48, work), (400, 24));
         // Expansion near the right edge moves left, not off-screen.
-        assert_eq!(
-            clamp_toolbar_position(1200, 24, 600, 48, work),
-            (766, 24)
-        );
+        assert_eq!(clamp_toolbar_position(1200, 24, 600, 48, work), (766, 24));
         // Bottom edge and negative origins clamp too.
-        assert_eq!(
-            clamp_toolbar_position(-50, 720, 600, 48, work),
-            (0, 680)
-        );
+        assert_eq!(clamp_toolbar_position(-50, 720, 600, 48, work), (0, 680));
         // Wider than the work area pins to its left edge.
-        assert_eq!(
-            clamp_toolbar_position(100, 24, 2000, 48, work),
-            (0, 24)
-        );
+        assert_eq!(clamp_toolbar_position(100, 24, 2000, 48, work), (0, 24));
         // Second monitor with a negative origin.
         let left = Rect::new(-1920, 0, 1920, 1040);
-        assert_eq!(
-            clamp_toolbar_position(-300, 10, 600, 48, left),
-            (-600, 10)
-        );
+        assert_eq!(clamp_toolbar_position(-300, 10, 600, 48, left), (-600, 10));
     }
 
     #[test]
     fn failed_sources_never_label_on() {
-        let (label, active) = toolbar_label(ToolbarButton::Microphone, false, true, true, true, false);
+        let (label, active) =
+            toolbar_label(ToolbarButton::Microphone, false, true, true, true, false);
         assert!(!label.contains("ON"), "{label}");
         assert_eq!(active, Some(false));
         let (label, active) =

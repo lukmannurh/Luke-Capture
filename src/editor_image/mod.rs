@@ -173,6 +173,16 @@ impl Rotation {
     pub fn swaps_axes(self) -> bool {
         matches!(self, Self::Deg90 | Self::Deg270)
     }
+    /// The opposite quarter turn: 90 <-> 270, 0 and 180 unchanged.
+    /// Mirroring the document conjugates its rotation to this.
+    pub fn negated(self) -> Self {
+        match self {
+            Self::Deg0 => Self::Deg0,
+            Self::Deg90 => Self::Deg270,
+            Self::Deg180 => Self::Deg180,
+            Self::Deg270 => Self::Deg90,
+        }
+    }
 }
 
 /// Padding around the scaled image, with an optional frame border drawn on
@@ -754,11 +764,7 @@ pub fn clamp_pan(
         // overlapping the canvas by at least `margin`.
         let lo = margin - image - (canvas - image) / 2.0;
         let hi = canvas - margin - (canvas - image) / 2.0;
-        if lo <= hi {
-            pan.clamp(lo, hi)
-        } else {
-            pan
-        }
+        if lo <= hi { pan.clamp(lo, hi) } else { pan }
     };
     (
         clamp_axis(pan.0, canvas.0, image.0),
@@ -1093,14 +1099,23 @@ impl EditorDocument {
         });
     }
 
+    // The stored geometry composes flip before rotation
+    // (document = R * F * base), so toggling a flip flag alone
+    // mirrors the BASE image: after a 90/270 rotation that shows
+    // up as a flip on the other axis. The buttons must mirror the
+    // document as currently shown (F * R * F * base), and
+    // F * R(theta) = R(-theta) * F, so the rotation is negated
+    // together with the flag. Toggling twice restores both.
     pub fn toggle_flip_horizontal(&mut self) {
         self.remap_objects(|document| {
+            document.state.rotation = document.state.rotation.negated();
             document.state.flip_horizontal = !document.state.flip_horizontal;
         });
     }
 
     pub fn toggle_flip_vertical(&mut self) {
         self.remap_objects(|document| {
+            document.state.rotation = document.state.rotation.negated();
             document.state.flip_vertical = !document.state.flip_vertical;
         });
     }
@@ -4383,7 +4398,10 @@ mod tests {
         assert!(doc.translate_selected_live(30.0, 10.0));
         assert!(doc.translate_selected_live(5.0, 0.0));
         let bounds = doc.selected_object().unwrap().shape.bounds();
-        assert_eq!((bounds.x, bounds.y), (155.0, 90.0));
+        // The anchor moved to (155, 90); the background chip added
+        // above paints bg_padding (8) past the glyph box on every
+        // side, and bounds cover the chip, so the origin is 8 less.
+        assert_eq!((bounds.x, bounds.y), (147.0, 82.0));
         assert!(doc.undo());
         assert_eq!(
             doc.selected_text().map(|(text, _, _)| text),

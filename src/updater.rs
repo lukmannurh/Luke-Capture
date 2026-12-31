@@ -597,10 +597,7 @@ pub fn parse_releases(json: &str) -> Vec<Release> {
             .filter_map(|asset| {
                 Some(ReleaseAsset {
                     name: asset.get("name")?.as_str()?.to_string(),
-                    download_url: asset
-                        .get("browser_download_url")?
-                        .as_str()?
-                        .to_string(),
+                    download_url: asset.get("browser_download_url")?.as_str()?.to_string(),
                 })
             })
             .collect();
@@ -896,9 +893,7 @@ fn msi_install_folder() -> Option<PathBuf> {
 
 #[cfg(windows)]
 fn registry_string_value(key: &str, name: &str) -> Option<String> {
-    use windows::Win32::System::Registry::{
-        HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW,
-    };
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW};
     use windows::core::PCWSTR;
     let key_wide: Vec<u16> = key.encode_utf16().chain([0]).collect();
     let name_wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
@@ -924,10 +919,6 @@ fn registry_string_value(key: &str, name: &str) -> Option<String> {
     let text = String::from_utf16_lossy(&buffer[..units]);
     let text = text.trim_end_matches('\0').trim().to_string();
     if text.is_empty() { None } else { Some(text) }
-}
-
-fn update_download_dir() -> PathBuf {
-    std::env::temp_dir().join("LukeCapture-update")
 }
 
 /// A fresh, uniquely named update directory. create_dir (not
@@ -958,8 +949,7 @@ fn create_unique_update_dir() -> Result<PathBuf, UpdateError> {
 }
 
 fn is_symlink(path: &Path) -> bool {
-    std::fs::symlink_metadata(path)
-        .is_ok_and(|metadata| metadata.file_type().is_symlink())
+    std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink())
 }
 
 /// Copy with create_new + fsync, refusing to follow a symlink at the
@@ -1002,7 +992,10 @@ pub fn download_and_apply(release: &Release) -> Result<InstallKind, UpdateError>
             "{} {} ({} {})",
             pick("rilis", "release"),
             release.tag,
-            pick("tidak lebih baru dari versi berjalan", "is not newer than the running version"),
+            pick(
+                "tidak lebih baru dari versi berjalan",
+                "is not newer than the running version"
+            ),
             Version::current()
         )));
     }
@@ -1093,7 +1086,6 @@ pub fn download_and_apply(release: &Release) -> Result<InstallKind, UpdateError>
             &mut file,
             MAX_UPDATE_SETUP_BYTES,
         )?;
-        use std::io::Write;
         file.sync_all()?;
         Ok(())
     })();
@@ -1166,11 +1158,6 @@ pub fn download_and_apply(release: &Release) -> Result<InstallKind, UpdateError>
     }
     command.spawn()?;
     Ok(kind)
-}
-
-/// Path helper pembaruan di %TEMP% (salinan exe berjalan).
-fn update_helper_path() -> PathBuf {
-    std::env::temp_dir().join("LukeCapture-updater.exe")
 }
 
 fn unique_update_helper_path() -> PathBuf {
@@ -1265,7 +1252,11 @@ fn validate_helper_exe_path(
     Ok(())
 }
 
-fn reject_symlink(path: &Path, label_id: &'static str, label_en: &'static str) -> Result<(), String> {
+fn reject_symlink(
+    path: &Path,
+    label_id: &'static str,
+    label_en: &'static str,
+) -> Result<(), String> {
     if is_symlink(path) {
         return Err(format!(
             "{} {}: {} ({})",
@@ -1477,8 +1468,8 @@ pub fn run_portable_swap(
             Ok(()) => {
                 // Re-verify after the old exe is parked: the staged
                 // bytes that get installed are the verified bytes.
-                let verified = verify_sha256(staged_new, expected_sha256)
-                    .map_err(|error| error.to_string());
+                let verified =
+                    verify_sha256(staged_new, expected_sha256).map_err(|error| error.to_string());
                 if let Err(error) = verified {
                     let _ = std::fs::rename(&old, app_exe);
                     return Err(error);
@@ -1506,10 +1497,7 @@ pub fn run_portable_swap(
                                     "aplikasi baru tidak dapat dibuka",
                                     "the new application could not be opened",
                                 ),
-                                pick(
-                                    "versi lama dipulihkan",
-                                    "the previous version was restored",
-                                )
+                                pick("versi lama dipulihkan", "the previous version was restored",)
                             ));
                         }
                     },
@@ -1568,15 +1556,21 @@ pub fn run_value_should_remove(
     let Some(target) = run_value_target(value) else {
         return false;
     };
-    let target_path = Path::new(&target);
-    if same_folder(target_path, app_exe) {
+    // A Run value always holds a Windows path, so parse it with
+    // Windows separators explicitly: Path::file_name on a non-
+    // Windows host treats '\' as a filename character and the
+    // whole "C:\dummy\LukeCapture.exe" becomes the file name.
+    let normalise = |path: &str| {
+        path.trim_end_matches(['\\', '/'])
+            .replace('\\', "/")
+            .to_ascii_lowercase()
+    };
+    if normalise(&target) == normalise(&app_exe.to_string_lossy()) {
         return true;
     }
-    let is_our_name = target_path
-        .file_name()
-        .map(|name| name.to_string_lossy().eq_ignore_ascii_case("LukeCapture.exe"))
-        .unwrap_or(false);
-    is_our_name && !target_exists(target_path)
+    let file_name = target.rsplit(['\\', '/']).next().unwrap_or(&target);
+    let is_our_name = file_name.eq_ignore_ascii_case("LukeCapture.exe");
+    is_our_name && !target_exists(Path::new(&target))
 }
 
 /// Remove HKCU Run\LukeCapture only when it belongs to this
@@ -1600,11 +1594,10 @@ pub fn remove_owned_run_value(app_exe: &Path) -> Result<(), String> {
         ));
         return Ok(());
     }
-    let key_wide: Vec<u16> =
-        "Software\\Microsoft\\Windows\\CurrentVersion\\Run"
-            .encode_utf16()
-            .chain([0])
-            .collect();
+    let key_wide: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Run"
+        .encode_utf16()
+        .chain([0])
+        .collect();
     let name_wide: Vec<u16> = "LukeCapture".encode_utf16().chain([0]).collect();
     // SAFETY: HKCU key and value names are NUL-terminated UTF-16
     // buffers alive for the synchronous calls; the key is closed.
@@ -1815,11 +1808,13 @@ pub fn numeric_version_of(version: &str) -> String {
 
 /// Where a response body goes. Reset runs before a proxy retry so a
 /// partial body never mixes with the next attempt.
+#[cfg(windows)]
 trait HttpSink {
     fn reset(&mut self) -> std::io::Result<()>;
     fn write_chunk(&mut self, chunk: &[u8]) -> std::io::Result<()>;
 }
 
+#[cfg(windows)]
 impl HttpSink for Vec<u8> {
     fn reset(&mut self) -> std::io::Result<()> {
         self.clear();
@@ -1831,6 +1826,7 @@ impl HttpSink for Vec<u8> {
     }
 }
 
+#[cfg(windows)]
 impl HttpSink for std::fs::File {
     fn reset(&mut self) -> std::io::Result<()> {
         use std::io::{Seek, SeekFrom};
@@ -1852,11 +1848,7 @@ fn http_get_capped(url: &str, accept: &str, max_bytes: u64) -> Result<Vec<u8>, U
 }
 
 #[cfg(not(windows))]
-fn http_get_capped(
-    _url: &str,
-    _accept: &str,
-    _max_bytes: u64,
-) -> Result<Vec<u8>, UpdateError> {
+fn http_get_capped(_url: &str, _accept: &str, _max_bytes: u64) -> Result<Vec<u8>, UpdateError> {
     Err(UpdateError::Network(
         pick(
             "cek pembaruan hanya tersedia pada build Windows",
@@ -2656,7 +2648,8 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         // RC10: setup wajib di folder unduhan pembaruan resmi.
-        let update_dir = update_download_dir();
+        let update_dir =
+            std::env::temp_dir().join(format!("LukeCapture-update-test-{}", std::process::id()));
         std::fs::create_dir_all(&update_dir).unwrap();
         let setup = update_dir.join("LukeCapture-setup.exe");
         let app = dir.join("LukeCapture.exe");
@@ -2683,6 +2676,7 @@ mod tests {
             validate_portable_swap_paths(&other_dir.join("LukeCapture.exe.new"), &app).is_err()
         );
         let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&update_dir);
     }
 }
 
@@ -2864,19 +2858,26 @@ mod audit_updater_tests {
             name: "LukeCapture-v2.0.0-rc15-windows-x64-setup.exe".to_string(),
             download_url: "https://github.com/b".to_string(),
         });
-        assert!(release.setup_asset().is_none(), "duplicate asset is ambiguous");
+        assert!(
+            release.setup_asset().is_none(),
+            "duplicate asset is ambiguous"
+        );
     }
 
     #[test]
     fn initial_download_url_allowlist() {
-        assert!(validate_download_url(
-            "https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc15/x.exe"
-        )
-        .is_ok());
-        assert!(validate_download_url(
-            "https://api.github.com/repos/lukmannurh/Luke-Capture/releases?per_page=20"
-        )
-        .is_ok());
+        assert!(
+            validate_download_url(
+                "https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc15/x.exe"
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_download_url(
+                "https://api.github.com/repos/lukmannurh/Luke-Capture/releases?per_page=20"
+            )
+            .is_ok()
+        );
         for bad in [
             "https://evil.example.com/lukmannurh/Luke-Capture/releases/download/v1/x.exe",
             "https://github.com/other/repo/releases/download/v1/x.exe",
@@ -2893,8 +2894,7 @@ mod audit_updater_tests {
     fn run_value_ownership() {
         let app = Path::new(r"C:\Users\u\AppData\Local\Programs\LukeCapture\LukeCapture.exe");
         assert_eq!(
-            run_value_target(r"C:\Program Files\Luke Capture\LukeCapture.exe --tray")
-                .as_deref(),
+            run_value_target(r"C:\Program Files\Luke Capture\LukeCapture.exe --tray").as_deref(),
             Some(r"C:\Program Files\Luke Capture\LukeCapture.exe")
         );
         assert!(run_value_should_remove(
@@ -2912,15 +2912,15 @@ mod audit_updater_tests {
             app,
             |_| true
         ));
-        assert!(!run_value_should_remove(r"C:\Other\Other.exe", app, |_| false));
+        assert!(!run_value_should_remove(r"C:\Other\Other.exe", app, |_| {
+            false
+        }));
     }
 
     #[test]
     fn detect_install_kind_requires_inno_dat_pair() {
-        let dir = std::env::temp_dir().join(format!(
-            "luke-capture-kind-test-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("luke-capture-kind-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let exe = dir.join("LukeCapture.exe");

@@ -11,8 +11,8 @@ use crate::editor_video::windows_audio_preview::AudioPreview;
 use crate::editor_video::windows_export::{audio_peaks, export_gif_native, export_mp4_native};
 use crate::editor_video::windows_reader::SourceReader;
 use crate::editor_video::{
-    PlaybackSpeed, TimeRange, TimelineState, VideoEdit, duration_from_hns, format_mm_ss,
-    same_path, segment_at,
+    PlaybackSpeed, TimeRange, TimelineState, VideoEdit, duration_from_hns, format_mm_ss, same_path,
+    segment_at,
 };
 use crate::encode::{
     CommandSpec, LosslessTrimRequest, RemuxKind, RemuxRequest, WebmRequest, ffmpeg_candidates,
@@ -376,9 +376,10 @@ impl VideoEditorApp {
     /// or outside the restored trim; snap it before audio or
     /// preview use it.
     fn snap_playhead_to_kept(&mut self) {
-        self.playhead = self
-            .edit
-            .snap_to_kept(self.playhead.clamp(self.edit.trim_start, self.edit.trim_end));
+        self.playhead = self.edit.snap_to_kept(
+            self.playhead
+                .clamp(self.edit.trim_start, self.edit.trim_end),
+        );
         self.request_frame(true);
     }
 
@@ -1824,9 +1825,10 @@ impl VideoEditorApp {
             );
             let label = format_mm_ss(hover_time);
             let label_width = label.len() as f32 * 7.0 + 12.0;
-            let label_x = pointer
-                .x
-                .clamp(rect.left() + label_width / 2.0, rect.right() - label_width / 2.0);
+            let label_x = pointer.x.clamp(
+                rect.left() + label_width / 2.0,
+                rect.right() - label_width / 2.0,
+            );
             let label_rect = egui::Rect::from_center_size(
                 egui::pos2(label_x, rect.bottom() - 12.0),
                 egui::vec2(label_width, 18.0),
@@ -1886,9 +1888,8 @@ impl VideoEditorApp {
                         }
                         match self.edit.set_trim(start, self.edit.trim_end) {
                             Ok(()) => {
-                                self.playhead = self
-                                    .edit
-                                    .nearest_kept_time(self.playhead.max(start));
+                                self.playhead =
+                                    self.edit.nearest_kept_time(self.playhead.max(start));
                             }
                             Err(error) => {
                                 self.status = error.display_lang(&self.language);
@@ -1905,8 +1906,7 @@ impl VideoEditorApp {
                         }
                         match self.edit.set_trim(self.edit.trim_start, end) {
                             Ok(()) => {
-                                self.playhead =
-                                    self.edit.nearest_kept_time(self.playhead.min(end));
+                                self.playhead = self.edit.nearest_kept_time(self.playhead.min(end));
                             }
                             Err(error) => {
                                 self.status = error.display_lang(&self.language);
@@ -2103,24 +2103,22 @@ impl VideoEditorApp {
                         );
                     }
                     Ok(()) => {
-                    self.push_undo();
-                    self.edit = trial;
-                    self.status = format!(
-                        "{} {}–{} {}",
-                        self.t("Bagian", "Part"),
-                        format_mm_ss(segment.start),
-                        format_mm_ss(segment.end),
-                        self.t("dihapus dari hasil.", "removed from the result."),
-                    );
-                    // Ripple: titik split di dalam bagian
-                    // terhapus ikut hilang.
-                    self.split_points
-                        .retain(|point| *point <= segment.start || *point >= segment.end);
-                    self.playhead = self
-                        .edit
-                        .snap_to_kept(segment.end.min(self.edit.trim_end));
-                    self.sync_audio_to_playhead();
-                    self.request_frame(true);
+                        self.push_undo();
+                        self.edit = trial;
+                        self.status = format!(
+                            "{} {}–{} {}",
+                            self.t("Bagian", "Part"),
+                            format_mm_ss(segment.start),
+                            format_mm_ss(segment.end),
+                            self.t("dihapus dari hasil.", "removed from the result."),
+                        );
+                        // Ripple: titik split di dalam bagian
+                        // terhapus ikut hilang.
+                        self.split_points
+                            .retain(|point| *point <= segment.start || *point >= segment.end);
+                        self.playhead = self.edit.snap_to_kept(segment.end.min(self.edit.trim_end));
+                        self.sync_audio_to_playhead();
+                        self.request_frame(true);
                     }
                 }
             }
@@ -2670,14 +2668,14 @@ fn assign_child_to_supervisor_job(child: &std::process::Child) {
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn OpenJobObjectW(access: u32, inherit: i32, name: *const u16) -> *mut std::ffi::c_void;
-        fn AssignProcessToJobObject(job: *mut std::ffi::c_void, process: *mut std::ffi::c_void) -> i32;
+        fn AssignProcessToJobObject(
+            job: *mut std::ffi::c_void,
+            process: *mut std::ffi::c_void,
+        ) -> i32;
         fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
     }
     const JOB_OBJECT_ASSIGN_PROCESS: u32 = 0x0001;
-    let name: Vec<u16> = "Local\\LukeCapture.Job"
-        .encode_utf16()
-        .chain([0])
-        .collect();
+    let name: Vec<u16> = "Local\\LukeCapture.Job".encode_utf16().chain([0]).collect();
     unsafe {
         let job = OpenJobObjectW(JOB_OBJECT_ASSIGN_PROCESS, 0, name.as_ptr());
         if job.is_null() || job as isize == -1 {

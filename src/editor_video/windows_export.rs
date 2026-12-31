@@ -15,8 +15,8 @@
 
 use super::gif::{GifFrame, GifWriter};
 use super::{
-    RawFrameFormat, VideoEdit, crop_nv12, effective_stride, hns_from_duration, normalize_nv12,
-    StreamingPeaks, partial_path, replace_output_atomic, yuy2_to_rgba,
+    RawFrameFormat, StreamingPeaks, VideoEdit, crop_nv12, effective_stride, hns_from_duration,
+    normalize_nv12, partial_path, replace_output_atomic, yuy2_to_rgba,
 };
 use crate::app::windows::tr;
 use crate::audio::{StereoTimeStretch, canonical_audio_timestamp_hns, soft_limit};
@@ -494,9 +494,8 @@ pub fn export_mp4_native(
     // the final odd column/row instead of feeding the writer
     // a frame size it did not declare.
     let crop = edit.encoder_crop().or_else(|| {
-        (layout.width % 2 == 1 || layout.height % 2 == 1).then(|| {
-            crate::geometry::Rect::new(0, 0, layout.width & !1, layout.height & !1)
-        })
+        (layout.width % 2 == 1 || layout.height % 2 == 1)
+            .then(|| crate::geometry::Rect::new(0, 0, layout.width & !1, layout.height & !1))
     });
     let (out_width, out_height) = match crop {
         Some(rect) => (rect.width & !1, rect.height & !1),
@@ -793,8 +792,7 @@ fn export_segments(
                         let mut remaining = head_frames;
                         while remaining > 0 {
                             if cancel.load(Ordering::Relaxed) {
-                                return Err(tr("Export dibatalkan", "Export cancelled")
-                                    .to_string());
+                                return Err(tr("Export dibatalkan", "Export cancelled").to_string());
                             }
                             let chunk = remaining.min(48_000);
                             stretch.push(&vec![0.0f32; chunk * 2]);

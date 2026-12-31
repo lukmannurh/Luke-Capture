@@ -934,7 +934,6 @@ fn capture_wgc_target(
     }
 }
 
-
 enum SessionInner {
     Wgc {
         device: ID3D11Device,

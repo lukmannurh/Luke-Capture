@@ -874,9 +874,7 @@ fn hub_page_position(ctx: &eframe::egui::Context, inner_size: [f32; 2]) -> [f32;
 /// change without restarting (S0882/S0884). Missing value (older
 /// Windows) counts as light.
 pub(crate) fn system_prefers_dark() -> bool {
-    use windows::Win32::System::Registry::{
-        HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW,
-    };
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
     let mut value: u32 = 1;
     let mut bytes = std::mem::size_of::<u32>() as u32;
     // SAFETY: HKCU read of one DWORD into a stack buffer whose
@@ -951,10 +949,9 @@ pub(crate) fn apply_design(ctx: &eframe::egui::Context, dark: bool) {
             Visuals::light()
         });
         ctx.all_styles_mut(|style| {
-            style.text_styles.insert(
-                TextStyle::Body,
-                FontId::new(14.0, FontFamily::Proportional),
-            );
+            style
+                .text_styles
+                .insert(TextStyle::Body, FontId::new(14.0, FontFamily::Proportional));
             style.text_styles.insert(
                 TextStyle::Small,
                 FontId::new(12.0, FontFamily::Proportional),
@@ -1444,8 +1441,7 @@ impl HubApp {
         self.mic_windows_level
             .store(f32::NAN.to_bits(), Ordering::Relaxed);
         self.mic_level.store(0.0f32.to_bits(), Ordering::Relaxed);
-        self.system_level
-            .store(0.0f32.to_bits(), Ordering::Relaxed);
+        self.system_level.store(0.0f32.to_bits(), Ordering::Relaxed);
         self.level_controls
             .mic_state
             .store(AudioSourceState::Opening.to_u32(), Ordering::Relaxed);
@@ -1518,8 +1514,7 @@ impl HubApp {
                                 let fallback = if microphone_device_id.trim().is_empty() {
                                     None
                                 } else {
-                                    crate::audio::windows::WasapiCapture::microphone_device("")
-                                        .ok()
+                                    crate::audio::windows::WasapiCapture::microphone_device("").ok()
                                 };
                                 match fallback {
                                     Some(capture) => {
@@ -1570,22 +1565,19 @@ impl HubApp {
                         ) {
                             Ok(capture) => {
                                 system = Some(capture);
-                                controls.system_state.store(
-                                    AudioSourceState::Live.to_u32(),
-                                    Ordering::Relaxed,
-                                );
+                                controls
+                                    .system_state
+                                    .store(AudioSourceState::Live.to_u32(), Ordering::Relaxed);
                             }
                             Err(error) => {
                                 crate::logging::log(&format!(
                                     "level meter: loopback gagal dibuka: {error}"
                                 ));
-                                controls.system_state.store(
-                                    AudioSourceState::Failed.to_u32(),
-                                    Ordering::Relaxed,
-                                );
+                                controls
+                                    .system_state
+                                    .store(AudioSourceState::Failed.to_u32(), Ordering::Relaxed);
                                 system_retry_at = Some(
-                                    std::time::Instant::now()
-                                        + std::time::Duration::from_secs(2),
+                                    std::time::Instant::now() + std::time::Duration::from_secs(2),
                                 );
                             }
                         }
@@ -1619,9 +1611,7 @@ impl HubApp {
                         // Read failure mid-session: badge goes
                         // FAILED at once, device reopens after
                         // the retry delay (S0507).
-                        crate::logging::log(&format!(
-                            "level meter: baca mikrofon gagal: {error}"
-                        ));
+                        crate::logging::log(&format!("level meter: baca mikrofon gagal: {error}"));
                         microphone = None;
                         controls
                             .mic_state
@@ -1647,9 +1637,7 @@ impl HubApp {
                         system_peak = peak.max(system_peak * 0.82);
                     }
                     Some(Err(error)) => {
-                        crate::logging::log(&format!(
-                            "level meter: baca loopback gagal: {error}"
-                        ));
+                        crate::logging::log(&format!("level meter: baca loopback gagal: {error}"));
                         system = None;
                         controls
                             .system_state
@@ -1684,8 +1672,7 @@ impl HubApp {
         self.mic_windows_level
             .store(f32::NAN.to_bits(), Ordering::Relaxed);
         self.mic_level.store(0.0f32.to_bits(), Ordering::Relaxed);
-        self.system_level
-            .store(0.0f32.to_bits(), Ordering::Relaxed);
+        self.system_level.store(0.0f32.to_bits(), Ordering::Relaxed);
     }
 
     /// Device lists refresh while Pre-Record is open, so a
@@ -2224,8 +2211,10 @@ fn badge(ui: &mut eframe::egui::Ui, dark: bool, state: MicBadgeState, language: 
         .stroke(eframe::egui::Stroke::new(1.0, color))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                let (rect, _) =
-                    ui.allocate_exact_size(eframe::egui::vec2(9.0, 9.0), eframe::egui::Sense::hover());
+                let (rect, _) = ui.allocate_exact_size(
+                    eframe::egui::vec2(9.0, 9.0),
+                    eframe::egui::Sense::hover(),
+                );
                 ui.painter().circle_filled(rect.center(), 4.0, color);
                 ui.label(
                     eframe::egui::RichText::new(label)
@@ -2856,10 +2845,8 @@ fn wrapped_warning_label(ui: &mut eframe::egui::Ui, color: eframe::egui::Color32
         ui.scope(|ui| {
             ui.set_max_width((width - 24.0).max(60.0));
             ui.add(
-                eframe::egui::Label::new(
-                    eframe::egui::RichText::new(text).size(12.5).color(color),
-                )
-                .wrap(),
+                eframe::egui::Label::new(eframe::egui::RichText::new(text).size(12.5).color(color))
+                    .wrap(),
             );
         });
     });
@@ -6427,8 +6414,8 @@ fn overlay_measured_widths(hwnd: HWND, scale: f32) -> [i32; 4] {
         for (index, (label, _)) in overlay_segments().iter().enumerate() {
             let wide: Vec<u16> = label.encode_utf16().collect();
             let mut extent = SIZE::default();
-            let measured = GetTextExtentPoint32W(hdc, &wide, &mut extent).as_bool()
-                && extent.cx > 0;
+            let measured =
+                GetTextExtentPoint32W(hdc, &wide, &mut extent).as_bool() && extent.cx > 0;
             let text_width = if measured {
                 extent.cx
             } else {
@@ -7086,7 +7073,6 @@ unsafe fn paint_overlay_mode_bar(
             let _ = SetTextColor(memory_dc, COLORREF(0x00FF_FFFF));
             let _ = TextOutW(memory_dc, hint_rect.left + 8, hint_rect.top + 5, &wide);
         }
-
     }
 }
 
@@ -9566,17 +9552,38 @@ mod rc12_mic_badge_tests {
         for dark in [true, false] {
             let colors = palette(dark);
             // Component borders >= 3:1 against card and bg.
-            assert!(contrast(colors.border, colors.card) >= 3.0, "dark={dark} border/card");
-            assert!(contrast(colors.border, colors.bg) >= 3.0, "dark={dark} border/bg");
+            assert!(
+                contrast(colors.border, colors.card) >= 3.0,
+                "dark={dark} border/card"
+            );
+            assert!(
+                contrast(colors.border, colors.bg) >= 3.0,
+                "dark={dark} border/bg"
+            );
             // White primary-button text >= 4.5:1.
-            assert!(contrast(Color32::WHITE, colors.primary) >= 4.5, "dark={dark} primary");
+            assert!(
+                contrast(Color32::WHITE, colors.primary) >= 4.5,
+                "dark={dark} primary"
+            );
             // Small status text >= 4.5:1 on card.
             assert!(contrast(colors.red, colors.card) >= 4.5, "dark={dark} red");
-            assert!(contrast(colors.amber, colors.card) >= 4.5, "dark={dark} amber");
-            assert!(contrast(colors.green, colors.card) >= 4.5, "dark={dark} green");
-            assert!(contrast(colors.teal, colors.card) >= 4.5, "dark={dark} teal");
+            assert!(
+                contrast(colors.amber, colors.card) >= 4.5,
+                "dark={dark} amber"
+            );
+            assert!(
+                contrast(colors.green, colors.card) >= 4.5,
+                "dark={dark} green"
+            );
+            assert!(
+                contrast(colors.teal, colors.card) >= 4.5,
+                "dark={dark} teal"
+            );
             assert!(contrast(colors.text, colors.bg) >= 4.5, "dark={dark} text");
-            assert!(contrast(colors.secondary, colors.bg) >= 4.5, "dark={dark} secondary");
+            assert!(
+                contrast(colors.secondary, colors.bg) >= 4.5,
+                "dark={dark} secondary"
+            );
         }
     }
 }

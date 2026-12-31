@@ -299,9 +299,7 @@ fn join_with_timeout(worker: std::thread::JoinHandle<()>, timeout: Duration) {
     let deadline = std::time::Instant::now() + timeout;
     while !worker.is_finished() {
         if std::time::Instant::now() >= deadline {
-            crate::logging::log(
-                "audio preview: worker tidak berhenti dalam batas waktu, dilepas",
-            );
+            crate::logging::log("audio preview: worker tidak berhenti dalam batas waktu, dilepas");
             return;
         }
         std::thread::sleep(Duration::from_millis(10));

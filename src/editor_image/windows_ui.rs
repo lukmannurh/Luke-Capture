@@ -137,16 +137,32 @@ fn register_editor_fonts(ctx: &egui::Context) {
     // variant file falls back to the regular family chain below.
     for (name, file, fallback) in [
         ("Segoe UI", "segoeui.ttf", egui::FontFamily::Proportional),
-        ("Segoe UI Bold", "segoeuib.ttf", egui::FontFamily::Proportional),
-        ("Segoe UI Italic", "segoeuii.ttf", egui::FontFamily::Proportional),
+        (
+            "Segoe UI Bold",
+            "segoeuib.ttf",
+            egui::FontFamily::Proportional,
+        ),
+        (
+            "Segoe UI Italic",
+            "segoeuii.ttf",
+            egui::FontFamily::Proportional,
+        ),
         (
             "Segoe UI Bold Italic",
             "segoeuiz.ttf",
             egui::FontFamily::Proportional,
         ),
         ("Georgia", "georgia.ttf", egui::FontFamily::Proportional),
-        ("Georgia Bold", "georgiab.ttf", egui::FontFamily::Proportional),
-        ("Georgia Italic", "georgiai.ttf", egui::FontFamily::Proportional),
+        (
+            "Georgia Bold",
+            "georgiab.ttf",
+            egui::FontFamily::Proportional,
+        ),
+        (
+            "Georgia Italic",
+            "georgiai.ttf",
+            egui::FontFamily::Proportional,
+        ),
         (
             "Georgia Bold Italic",
             "georgiaz.ttf",
@@ -154,7 +170,11 @@ fn register_editor_fonts(ctx: &egui::Context) {
         ),
         ("Consolas", "consola.ttf", egui::FontFamily::Monospace),
         ("Consolas Bold", "consolab.ttf", egui::FontFamily::Monospace),
-        ("Consolas Italic", "consolai.ttf", egui::FontFamily::Monospace),
+        (
+            "Consolas Italic",
+            "consolai.ttf",
+            egui::FontFamily::Monospace,
+        ),
         (
             "Consolas Bold Italic",
             "consolaz.ttf",
@@ -1793,44 +1813,44 @@ impl ImageEditorApp {
         }
         let mut action: Option<&str> = None;
         egui::Window::new(self.t("Perubahan belum disimpan", "Unsaved changes"))
-        .collapsible(false)
-        .resizable(false)
-        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-        .show(ctx, |ui| {
-            ui.label(self.t("Simpan sebelum menutup editor?", "Save before closing?"));
-            ui.horizontal(|ui| {
-                if self.action_button(
-                    ui,
-                    self.t("Simpan", "Save"),
-                    egui::vec2(96.0, 36.0),
-                    1,
-                    true,
-                    self.t("Simpan lalu tutup", "Save then close"),
-                ) {
-                    action = Some("save");
-                }
-                if self.action_button(
-                    ui,
-                    self.t("Buang & Keluar", "Discard & Close"),
-                    egui::vec2(140.0, 36.0),
-                    0,
-                    true,
-                    self.t("Tutup tanpa menyimpan", "Close without saving"),
-                ) {
-                    action = Some("discard");
-                }
-                if self.action_button(
-                    ui,
-                    self.t("Batal", "Cancel"),
-                    egui::vec2(88.0, 36.0),
-                    0,
-                    true,
-                    self.t("Tetap di editor", "Stay in the editor"),
-                ) {
-                    action = Some("cancel");
-                }
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.label(self.t("Simpan sebelum menutup editor?", "Save before closing?"));
+                ui.horizontal(|ui| {
+                    if self.action_button(
+                        ui,
+                        self.t("Simpan", "Save"),
+                        egui::vec2(96.0, 36.0),
+                        1,
+                        true,
+                        self.t("Simpan lalu tutup", "Save then close"),
+                    ) {
+                        action = Some("save");
+                    }
+                    if self.action_button(
+                        ui,
+                        self.t("Buang & Keluar", "Discard & Close"),
+                        egui::vec2(140.0, 36.0),
+                        0,
+                        true,
+                        self.t("Tutup tanpa menyimpan", "Close without saving"),
+                    ) {
+                        action = Some("discard");
+                    }
+                    if self.action_button(
+                        ui,
+                        self.t("Batal", "Cancel"),
+                        egui::vec2(88.0, 36.0),
+                        0,
+                        true,
+                        self.t("Tetap di editor", "Stay in the editor"),
+                    ) {
+                        action = Some("cancel");
+                    }
+                });
             });
-        });
         match action {
             Some("save") => {
                 self.confirm_close = false;
@@ -2849,8 +2869,8 @@ impl ImageEditorApp {
                 // Enter in the HEX field applies it, same as the
                 // Apply button; invalid input shows an error and
                 // keeps the typed text instead of failing silently.
-                let enter_pressed = resp.lost_focus()
-                    && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                let enter_pressed =
+                    resp.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
                 let apply_clicked = ui
                     .button(crate::app::pick(&lang, "Terapkan", "Apply"))
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -3328,8 +3348,7 @@ impl ImageEditorApp {
                 // Tebal; slider bawaan egui thumb kapsul putih
                 // di trek terang hampir tak terlihat (temuan
                 // screenshot CI slider Ukuran).
-                let (slider_changed, _) =
-                    contrast_slider(
+                let (slider_changed, _) = contrast_slider(
                     ui,
                     &pal,
                     &mut self.settings.font_size,
@@ -3397,7 +3416,14 @@ impl ImageEditorApp {
                 );
                 if self.tool == EditorTool::Blur {
                     let mut radius = self.settings.blur_radius as f32;
-                    let (changed, _) = contrast_slider(ui, &pal, &mut radius, 4.0, 32.0, if compact { 72.0 } else { 100.0 });
+                    let (changed, _) = contrast_slider(
+                        ui,
+                        &pal,
+                        &mut radius,
+                        4.0,
+                        32.0,
+                        if compact { 72.0 } else { 100.0 },
+                    );
                     if changed {
                         self.settings.blur_radius = radius.round().clamp(4.0, 32.0) as u32;
                     }
@@ -3408,7 +3434,14 @@ impl ImageEditorApp {
                     );
                 } else {
                     let mut block = self.settings.pixelate_block as f32;
-                    let (changed, _) = contrast_slider(ui, &pal, &mut block, 4.0, 40.0, if compact { 72.0 } else { 100.0 });
+                    let (changed, _) = contrast_slider(
+                        ui,
+                        &pal,
+                        &mut block,
+                        4.0,
+                        40.0,
+                        if compact { 72.0 } else { 100.0 },
+                    );
                     if changed {
                         self.settings.pixelate_block = block.round().clamp(4.0, 40.0) as u32;
                     }
@@ -3754,11 +3787,7 @@ impl ImageEditorApp {
                         egui::RichText::new(if compact {
                             format!("{}", self.jpeg_quality)
                         } else {
-                            format!(
-                                "{} {}",
-                                self.t("Kualitas", "Quality"),
-                                self.jpeg_quality
-                            )
+                            format!("{} {}", self.t("Kualitas", "Quality"), self.jpeg_quality)
                         })
                         .size(14.0)
                         .color(pal.muted),
@@ -3871,9 +3900,9 @@ impl ImageEditorApp {
                             && self.action_button(
                                 ui,
                                 "100%",
-                            egui::vec2(52.0, 28.0),
-                            if self.zoom == Some(1.0) { 1 } else { 0 },
-                            true,
+                                egui::vec2(52.0, 28.0),
+                                if self.zoom == Some(1.0) { 1 } else { 0 },
+                                true,
                                 self.t("Zoom 100% (1:1 tajam)", "Zoom 100% (sharp 1:1)"),
                             )
                         {
@@ -4326,8 +4355,7 @@ impl ImageEditorApp {
                 // the chosen opacity.
                 if self.crop.is_none() {
                     let mut picked: Option<EditorColor> = None;
-                    let picker_alpha =
-                        self.picker_alpha.round().clamp(0.0, 255.0) as u8;
+                    let picker_alpha = self.picker_alpha.round().clamp(0.0, 255.0) as u8;
                     let recent = self.recent_colors.clone();
                     let lang = self.language.clone();
                     response.context_menu(|ui| {
@@ -4335,11 +4363,10 @@ impl ImageEditorApp {
                         for row in COLOR_PRESETS.chunks(4) {
                             ui.horizontal(|ui| {
                                 for &(r, g, b) in row {
-                                    let (swatch, swatch_response) = ui
-                                        .allocate_exact_size(
-                                            egui::vec2(28.0, 28.0),
-                                            egui::Sense::click(),
-                                        );
+                                    let (swatch, swatch_response) = ui.allocate_exact_size(
+                                        egui::vec2(28.0, 28.0),
+                                        egui::Sense::click(),
+                                    );
                                     ui.painter().rect_filled(
                                         swatch,
                                         egui::CornerRadius::same(6),
@@ -4350,8 +4377,7 @@ impl ImageEditorApp {
                                         .on_hover_text(format!("#{r:02X}{g:02X}{b:02X}"))
                                         .clicked()
                                     {
-                                        picked =
-                                            Some(EditorColor::rgba(r, g, b, picker_alpha));
+                                        picked = Some(EditorColor::rgba(r, g, b, picker_alpha));
                                         ui.close();
                                     }
                                 }
@@ -4359,11 +4385,7 @@ impl ImageEditorApp {
                         }
                         if !recent.is_empty() {
                             ui.separator();
-                            ui.label(crate::app::pick(
-                                &lang,
-                                "Terakhir dipakai",
-                                "Recently used",
-                            ));
+                            ui.label(crate::app::pick(&lang, "Terakhir dipakai", "Recently used"));
                             ui.horizontal(|ui| {
                                 for color in &recent {
                                     let (swatch, resp) = ui.allocate_exact_size(
@@ -4660,17 +4682,16 @@ impl ImageEditorApp {
         let ctx = ui.ctx().clone();
         let hover = response.hover_pos();
         let interact = response.interact_pointer_pos();
-        let (pressed, released, middle_pressed, space_down, scroll, alt_down) =
-            ui.input(|input| {
-                (
-                    input.pointer.button_pressed(egui::PointerButton::Primary),
-                    input.pointer.button_released(egui::PointerButton::Primary),
-                    input.pointer.button_pressed(egui::PointerButton::Middle),
-                    input.key_down(egui::Key::Space),
-                    input.smooth_scroll_delta.y,
-                    input.modifiers.alt,
-                )
-            });
+        let (pressed, released, middle_pressed, space_down, scroll, alt_down) = ui.input(|input| {
+            (
+                input.pointer.button_pressed(egui::PointerButton::Primary),
+                input.pointer.button_released(egui::PointerButton::Primary),
+                input.pointer.button_pressed(egui::PointerButton::Middle),
+                input.key_down(egui::Key::Space),
+                input.smooth_scroll_delta.y,
+                input.modifiers.alt,
+            )
+        });
         let typing = ctx.egui_wants_keyboard_input();
         // RC8 2.1 (root cause kotak muncul-hilang): klik DI DALAM
         // kotak edit inline tidak boleh mencapai canvas_press,
@@ -4699,8 +4720,7 @@ impl ImageEditorApp {
                 // Alt+wheel adjusts stroke thickness (plain wheel
                 // stays zoom-to-cursor).
                 let step = if scroll > 0.0 { 1.0 } else { -1.0 };
-                self.settings.thickness =
-                    (self.settings.thickness + step).clamp(1.0, 24.0);
+                self.settings.thickness = (self.settings.thickness + step).clamp(1.0, 24.0);
                 if self.document.selection().is_some() {
                     if !self.property_snapshot_taken {
                         self.document.record_history_snapshot();
@@ -5355,9 +5375,7 @@ fn draw_shape(
 ) {
     let factor = view.doc_scale * view.px;
     let stroke = egui::Stroke::new((thickness * factor).clamp(1.0, 64.0), color);
-    let map = |point: Point| {
-        view.doc_to_screen(rotate_point_around(point, center, rotation_deg))
-    };
+    let map = |point: Point| view.doc_to_screen(rotate_point_around(point, center, rotation_deg));
     match shape {
         Shape::Line { from, to } => {
             painter.line_segment([map(*from), map(*to)], stroke);
@@ -5529,10 +5547,7 @@ fn draw_shape(
                                 map(Point::new(origin.x, y)),
                                 map(Point::new(origin.x + advance_doc, y)),
                             ],
-                            egui::Stroke::new(
-                                (font_size / 14.0).max(1.0) * factor,
-                                paint,
-                            ),
+                            egui::Stroke::new((font_size / 14.0).max(1.0) * factor, paint),
                         );
                     }
                 }
@@ -5565,10 +5580,7 @@ fn draw_shape(
             let r = *radius;
             let stroke = egui::Stroke::new((thickness * factor).max(2.0), color);
             let pt = |dx: f32, dy: f32| {
-                map(Point::new(
-                    stamp_center.x + dx * r,
-                    stamp_center.y + dy * r,
-                ))
+                map(Point::new(stamp_center.x + dx * r, stamp_center.y + dy * r))
             };
             // Geometry mirrors draw_stamp in the export rasteriser.
             match kind {
@@ -5585,8 +5597,8 @@ fn draw_shape(
                 StampKind::Star => {
                     let mut points = Vec::new();
                     for i in 0..=10 {
-                        let a = -std::f32::consts::FRAC_PI_2
-                            + i as f32 * std::f32::consts::PI / 5.0;
+                        let a =
+                            -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::PI / 5.0;
                         let dist = if i % 2 == 0 { 1.0 } else { 0.45 };
                         points.push(pt(dist * a.cos(), dist * a.sin()));
                     }

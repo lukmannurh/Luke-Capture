@@ -255,7 +255,10 @@ mod rc12_explorer_select_tests {
         let arg = explorer_select_argument(Path::new(r#"C:\temp\a"b.mp4"#));
         assert_eq!(arg, "/select,\"C:\\temp\\ab.mp4\"");
         let arg_os = explorer_select_argument_os(Path::new(r"C:\temp\a b.mp4"));
-        assert_eq!(arg_os, std::ffi::OsString::from("/select,\"C:\\temp\\a b.mp4\""));
+        assert_eq!(
+            arg_os,
+            std::ffi::OsString::from("/select,\"C:\\temp\\a b.mp4\"")
+        );
     }
 
     #[test]

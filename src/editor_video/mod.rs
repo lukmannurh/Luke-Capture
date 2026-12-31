@@ -333,7 +333,9 @@ impl VideoEdit {
             previous_end = Some(segment.end);
         }
         match previous_end {
-            Some(end) => end.saturating_sub(Duration::from_millis(1)).max(self.trim_start),
+            Some(end) => end
+                .saturating_sub(Duration::from_millis(1))
+                .max(self.trim_start),
             None => self.trim_start,
         }
     }
@@ -717,7 +719,10 @@ impl VideoEditError {
             }
             Self::DuplicateCut { range } => {
                 if en {
-                    format!("Cut {:?} to {:?} was already removed.", range.start, range.end)
+                    format!(
+                        "Cut {:?} to {:?} was already removed.",
+                        range.start, range.end
+                    )
                 } else {
                     format!(
                         "Potongan {:?} sampai {:?} sudah dibuang sebelumnya.",
@@ -1414,7 +1419,9 @@ fn recover_orphan_backup(output: &std::path::Path) {
     if output.exists() {
         return;
     }
-    let Some(parent) = output.parent() else { return };
+    let Some(parent) = output.parent() else {
+        return;
+    };
     let parent = if parent.as_os_str().is_empty() {
         std::path::Path::new(".")
     } else {
@@ -1468,11 +1475,7 @@ pub fn replace_output_atomic(
         // MoveFileExW constants.
         #[link(name = "kernel32")]
         unsafe extern "system" {
-            fn MoveFileExW(
-                existing: *const u16,
-                new_name: *const u16,
-                flags: u32,
-            ) -> i32;
+            fn MoveFileExW(existing: *const u16, new_name: *const u16, flags: u32) -> i32;
         }
         const MOVEFILE_REPLACE_EXISTING: u32 = 0x0000_0001;
         const MOVEFILE_WRITE_THROUGH: u32 = 0x0000_0008;
@@ -1630,7 +1633,9 @@ impl StreamingPeaks {
         (0..self.buckets)
             .map(|index| {
                 let start = index * filled / self.buckets;
-                let end = ((index + 1) * filled / self.buckets).max(start + 1).min(filled);
+                let end = ((index + 1) * filled / self.buckets)
+                    .max(start + 1)
+                    .min(filled);
                 self.peaks[start..end]
                     .iter()
                     .copied()
@@ -1740,7 +1745,10 @@ mod audit_fix_tests {
         edit.set_trim(secs(10), secs(50)).unwrap();
         // Empty range (constructed directly, bypassing ::new).
         assert!(matches!(
-            edit.add_cut(TimeRange { start: secs(20), end: secs(20) }),
+            edit.add_cut(TimeRange {
+                start: secs(20),
+                end: secs(20)
+            }),
             Err(VideoEditError::EmptyRange { .. })
         ));
         // Fully outside the trim: no-op must not succeed.
@@ -1749,7 +1757,8 @@ mod audit_fix_tests {
             Err(VideoEditError::CutOutsideTrim { .. })
         ));
         assert!(edit.removed_ranges.is_empty());
-        edit.add_cut(TimeRange::new(secs(20), secs(30)).unwrap()).unwrap();
+        edit.add_cut(TimeRange::new(secs(20), secs(30)).unwrap())
+            .unwrap();
         // Exact duplicate and fully-covered sub-range.
         assert!(matches!(
             edit.add_cut(TimeRange::new(secs(20), secs(30)).unwrap()),
@@ -1760,14 +1769,16 @@ mod audit_fix_tests {
             Err(VideoEditError::DuplicateCut { .. })
         ));
         // Partial overlap that removes new material still works.
-        edit.add_cut(TimeRange::new(secs(28), secs(35)).unwrap()).unwrap();
+        edit.add_cut(TimeRange::new(secs(28), secs(35)).unwrap())
+            .unwrap();
         assert_eq!(edit.removed_ranges.len(), 1);
     }
 
     #[test]
     fn segment_at_respects_removed_bounds() {
         let mut edit = VideoEdit::new(secs(60), 1920, 1080).unwrap();
-        edit.add_cut(TimeRange::new(secs(20), secs(30)).unwrap()).unwrap();
+        edit.add_cut(TimeRange::new(secs(20), secs(30)).unwrap())
+            .unwrap();
         let splits = [secs(10), secs(40)];
         // Inside the hole: no deletable segment.
         assert_eq!(segment_at(&edit, &splits, secs(25)), None);
@@ -1786,7 +1797,8 @@ mod audit_fix_tests {
     fn snap_backward_nearest_and_output_nearest() {
         let mut edit = VideoEdit::new(secs(60), 1920, 1080).unwrap();
         edit.set_trim(secs(5), secs(55)).unwrap();
-        edit.add_cut(TimeRange::new(secs(20), secs(30)).unwrap()).unwrap();
+        edit.add_cut(TimeRange::new(secs(20), secs(30)).unwrap())
+            .unwrap();
         // Backward from inside the hole lands in the prior segment.
         let back = edit.snap_to_kept_backward(secs(25));
         assert!(back < secs(20) && back >= secs(19));

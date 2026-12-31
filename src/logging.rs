@@ -159,9 +159,7 @@ pub fn log(message: &str) {
     // processes cannot interleave a rotate with a write.
     let _lock = LogFileLock::acquire(&path);
     // A symlinked log file is replaced, never followed.
-    if std::fs::symlink_metadata(&path)
-        .is_ok_and(|metadata| metadata.file_type().is_symlink())
-    {
+    if std::fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
         let _ = std::fs::remove_file(&path);
     }
     let oversized = std::fs::metadata(&path).is_ok_and(|m| m.len() > MAX_LOG_BYTES);

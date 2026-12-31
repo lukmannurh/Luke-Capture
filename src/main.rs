@@ -797,11 +797,7 @@ fn check_update(channel_arg: Option<&str>) -> Result<(), String> {
                 luke_capture::config::tr_format(
                     "Pembaruan tersedia: {} (saat ini {}, kanal {})",
                     "Update available: {} (current {}, channel {})",
-                    &[
-                        &release.tag,
-                        &current.to_string(),
-                        channel.as_str(),
-                    ],
+                    &[&release.tag, &current.to_string(), channel.as_str(),],
                 )
             );
             luke_capture::logging::log(&format!(
@@ -865,7 +861,9 @@ mod tests {
         assert!(validate_cli(&args(&["--settings"])).is_ok());
         assert!(validate_cli(&args(&["--check-update", "stable"])).is_ok());
         assert!(validate_cli(&args(&["--review", "hasil.mp4"])).is_ok());
-        assert!(validate_cli(&args(&["--export-test", "--export-test-1366", "hasil.mp4"])).is_err());
+        assert!(
+            validate_cli(&args(&["--export-test", "--export-test-1366", "hasil.mp4"])).is_err()
+        );
         assert!(validate_cli(&args(&["--export-test"])).is_err());
         // RC11: --export-test-speed aritas + nilai persis.
         for speed in ["0.5", "1.5", "2.0"] {
@@ -933,11 +931,22 @@ mod rc12_help_tests {
             vec!["--update-helper", "setup.exe", "app.exe"],
             vec!["--update-helper", "setup.exe", "app.exe", "not-a-hash"],
         ] {
-            assert!(validate_cli(&args(&bad)).is_err(), "{bad:?} must be rejected");
+            assert!(
+                validate_cli(&args(&bad)).is_err(),
+                "{bad:?} must be rejected"
+            );
         }
         let hash = "a".repeat(64);
         assert!(validate_cli(&args(&["--toast", "title", "message"])).is_ok());
-        assert!(validate_cli(&args(&["--video-editor", "a.mp4", "--from-review", "--saved"])).is_ok());
+        assert!(
+            validate_cli(&args(&[
+                "--video-editor",
+                "a.mp4",
+                "--from-review",
+                "--saved"
+            ]))
+            .is_ok()
+        );
         assert!(validate_cli(&args(&["--review", "a.mp4", "--saved"])).is_ok());
         assert!(validate_cli(&args(&["--record", "0", "0", "640", "360", "--ask-save"])).is_ok());
         assert!(validate_cli(&args(&["--record", "--ask-save"])).is_ok());
@@ -947,7 +956,14 @@ mod rc12_help_tests {
 
     #[test]
     fn delay_requires_a_capture_mode() {
-        for bad in ["--help", "--version", "--hub", "--settings", "--toast", "--editor"] {
+        for bad in [
+            "--help",
+            "--version",
+            "--hub",
+            "--settings",
+            "--toast",
+            "--editor",
+        ] {
             assert!(
                 validate_cli(&args(&["--delay", "3", bad])).is_err(),
                 "--delay 3 {bad} must be rejected"
@@ -965,10 +981,16 @@ mod rc12_help_tests {
         let en = help_text_in("2.0.0-rc.15", luke_capture::config::Language::En);
         assert!(en.contains("--toast <title> <message>"), "{en}");
         assert!(en.contains("--encode-test <out.mp4>"), "{en}");
-        assert!(en.contains("--portable-swap <staged> <app> <sha256>"), "{en}");
+        assert!(
+            en.contains("--portable-swap <staged> <app> <sha256>"),
+            "{en}"
+        );
         assert!(en.contains("--check-update [stable|pre-release]"), "{en}");
         assert!(en.contains("--review <file.mp4> [--saved]"), "{en}");
-        assert!(en.contains("--video-editor [file] [--from-review] [--saved]"), "{en}");
+        assert!(
+            en.contains("--video-editor [file] [--from-review] [--saved]"),
+            "{en}"
+        );
         let id = help_text_in("2.0.0-rc.15", luke_capture::config::Language::Id);
         assert!(id.contains("Tampilkan bantuan ini"), "{id}");
         assert!(id.contains("Tanpa argumen: Control Hub."), "{id}");

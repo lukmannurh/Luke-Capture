@@ -363,25 +363,24 @@ impl WasapiCapture {
             // position, so the downmix does not guess the
             // layout from the channel count alone. A mask of
             // zero means the device did not specify positions.
-            let (subformat_tag, valid_bits, channel_mask) =
-                if format_tag == 0xFFFE && cb_size >= 22 {
-                    let extensible =
-                        std::ptr::read_unaligned(mix.0 as *const WAVEFORMATEXTENSIBLE);
-                    let sub = extensible.SubFormat;
-                    let tag = if (sub.data2, sub.data3, sub.data4) == SUBFORMAT_TAIL {
-                        Some(sub.data1)
-                    } else {
-                        None
-                    };
-                    let mask = extensible.dwChannelMask;
-                    (
-                        tag,
-                        extensible.Samples.wValidBitsPerSample,
-                        if mask == 0 { None } else { Some(mask) },
-                    )
+            let (subformat_tag, valid_bits, channel_mask) = if format_tag == 0xFFFE && cb_size >= 22
+            {
+                let extensible = std::ptr::read_unaligned(mix.0 as *const WAVEFORMATEXTENSIBLE);
+                let sub = extensible.SubFormat;
+                let tag = if (sub.data2, sub.data3, sub.data4) == SUBFORMAT_TAIL {
+                    Some(sub.data1)
                 } else {
-                    (None, container_bits, None)
+                    None
                 };
+                let mask = extensible.dwChannelMask;
+                (
+                    tag,
+                    extensible.Samples.wValidBitsPerSample,
+                    if mask == 0 { None } else { Some(mask) },
+                )
+            } else {
+                (None, container_bits, None)
+            };
             if let Some(mask) = channel_mask {
                 if mask.count_ones() as u16 != format.channels {
                     crate::logging::log(&tr_format(

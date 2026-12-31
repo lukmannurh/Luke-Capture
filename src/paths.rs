@@ -2,8 +2,8 @@ use std::path::{Path, PathBuf};
 
 const RESERVED: &[&str] = &[
     "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "CLOCK$", "COM0", "COM1", "COM2", "COM3",
-    "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "LPT0", "LPT1", "LPT2", "LPT3", "LPT4",
-    "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "LPT0", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5",
+    "LPT6", "LPT7", "LPT8", "LPT9",
 ];
 
 /// Panjang dalam unit UTF-16 — satuan yang dipakai Windows
@@ -295,13 +295,12 @@ pub fn internal_meta_dir() -> PathBuf {
 /// Mengembalikan `None` bila nama berkas video tidak dikenal.
 pub fn metadata_sidecar_path(video_path: &Path, save_beside_video: bool) -> Option<PathBuf> {
     let file_name = video_path.file_name()?.to_string_lossy().into_owned();
-    let stem = if file_name.len() > 4
-        && file_name[file_name.len() - 4..].eq_ignore_ascii_case(".mp4")
-    {
-        &file_name[..file_name.len() - 4]
-    } else {
-        &file_name
-    };
+    let stem =
+        if file_name.len() > 4 && file_name[file_name.len() - 4..].eq_ignore_ascii_case(".mp4") {
+            &file_name[..file_name.len() - 4]
+        } else {
+            &file_name
+        };
     let sidecar_name = format!("{stem}.lcmeta.json");
     if save_beside_video {
         Some(video_path.with_file_name(sidecar_name))
@@ -457,10 +456,8 @@ mod rc10_path_tests {
     }
     #[test]
     fn reserve_unique_path_membuat_berkas_dan_tidak_bentrok() {
-        let dir = std::env::temp_dir().join(format!(
-            "luke-capture-reserve-test-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("luke-capture-reserve-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let first = reserve_unique_output_path(&dir, "capture", "png").unwrap();

@@ -122,7 +122,11 @@ pub(crate) struct MfGuard;
 impl MfGuard {
     pub(crate) fn acquire() -> Result<Self, String> {
         let mut count = MF_REFCOUNT.lock().map_err(|_| {
-            tr("Kunci Media Foundation rusak", "Media Foundation lock is poisoned").to_string()
+            tr(
+                "Kunci Media Foundation rusak",
+                "Media Foundation lock is poisoned",
+            )
+            .to_string()
         })?;
         if *count == 0 {
             // SAFETY: COM/Media Foundation di thread ini; interface dimiliki lokal dan dilepas (Drop/Release) pada jalur yang sama, pointer buffer valid selama pemanggilan sinkron.
@@ -215,9 +219,9 @@ pub fn probe_hardware_h264_encoders() -> HardwareEncoderProbe {
                     probe.encoders.push(name);
                     CoTaskMemFree(Some(name_ptr.0 as *const _));
                 } else {
-                    probe
-                        .encoders
-                        .push(tr("encoder hardware tanpa nama", "unnamed hardware encoder").to_string());
+                    probe.encoders.push(
+                        tr("encoder hardware tanpa nama", "unnamed hardware encoder").to_string(),
+                    );
                 }
             }
         }
@@ -306,8 +310,7 @@ impl Mp4Writer {
         video_bitrate: u32,
         audio_bitrate: Option<u32>,
     ) -> Result<Self, String> {
-        let dimensions = normalize_encoder_dimensions(width, height)
-            .ok_or_else(|| {
+        let dimensions = normalize_encoder_dimensions(width, height).ok_or_else(|| {
             tr_format(
                 "Dimensi rekam tidak valid untuk H.264: {}x{}",
                 "Recording dimensions are not valid for H.264: {}x{}",
@@ -567,10 +570,9 @@ impl Mp4Writer {
         nv12: &[u8],
         assignment: VideoAssignment,
     ) -> Result<(), String> {
-        let inner = state
-            .inner
-            .as_ref()
-            .ok_or_else(|| tr("Writer MP4 sudah ditutup", "MP4 writer is already closed").to_string())?;
+        let inner = state.inner.as_ref().ok_or_else(|| {
+            tr("Writer MP4 sudah ditutup", "MP4 writer is already closed").to_string()
+        })?;
         write_sample(
             &mut state.sample_pool,
             &inner.writer,
@@ -653,10 +655,9 @@ impl Mp4Writer {
         }
         let frames = pcm.len() / 4;
         let start_frame = state.audio_frames_written;
-        let inner = state
-            .inner
-            .as_ref()
-            .ok_or_else(|| tr("Writer MP4 sudah ditutup", "MP4 writer is already closed").to_string())?;
+        let inner = state.inner.as_ref().ok_or_else(|| {
+            tr("Writer MP4 sudah ditutup", "MP4 writer is already closed").to_string()
+        })?;
         let Some(stream) = inner.audio_stream else {
             return Ok(());
         };
@@ -689,10 +690,9 @@ impl Mp4Writer {
         while frames > 0 {
             let chunk = frames.min(SILENCE_CHUNK_FRAMES);
             let start_frame = state.audio_frames_written;
-            let inner = state
-                .inner
-                .as_ref()
-                .ok_or_else(|| tr("Writer MP4 sudah ditutup", "MP4 writer is already closed").to_string())?;
+            let inner = state.inner.as_ref().ok_or_else(|| {
+                tr("Writer MP4 sudah ditutup", "MP4 writer is already closed").to_string()
+            })?;
             let Some(stream) = inner.audio_stream else {
                 return Ok(());
             };
@@ -819,7 +819,9 @@ impl Mp4Writer {
         }
         // Semua audio tertahan harus masuk sebelum silence penutup dihitung.
         self.drain_pending_audio(&mut state, None)
-            .map_err(|message| Mp4ValidationError::new(tr("menulis audio tertahan", "writing held audio"), message))?;
+            .map_err(|message| {
+                Mp4ValidationError::new(tr("menulis audio tertahan", "writing held audio"), message)
+            })?;
         let video_end = state.timeline.end_hns();
         if state
             .inner
@@ -827,7 +829,12 @@ impl Mp4Writer {
             .is_some_and(|inner| inner.audio_stream.is_some())
         {
             self.fill_silence_until(&mut state, video_end)
-                .map_err(|message| Mp4ValidationError::new(tr("mengisi silence akhir", "filling trailing silence"), message))?;
+                .map_err(|message| {
+                    Mp4ValidationError::new(
+                        tr("mengisi silence akhir", "filling trailing silence"),
+                        message,
+                    )
+                })?;
             // Audio lebih panjang dari video: ulangi frame terakhir agar
             // kedua stream berakhir bersama (maksimal 5 detik).
             let audio_end = canonical_audio_timestamp_hns(state.audio_frames_written);
@@ -847,7 +854,10 @@ impl Mp4Writer {
                     };
                     self.write_video_sample(&mut state, &last, assignment)
                         .map_err(|message| {
-                            Mp4ValidationError::new(tr("menutup akhir video", "closing the video tail"), message)
+                            Mp4ValidationError::new(
+                                tr("menutup akhir video", "closing the video tail"),
+                                message,
+                            )
                         })?;
                     state.timeline.commit(assignment);
                     state.video_frames_written += 1;
@@ -1110,7 +1120,7 @@ fn create_inner(
                     params_applied = "tanpa-parameter";
                     writer
                         .SetInputMediaType(video_stream, &video_input, None)
-                    .map_err(|error| {
+                        .map_err(|error| {
                             mf_error(
                                 tr(
                                     "Input NV12 ditolak encoder H.264",
@@ -1559,9 +1569,9 @@ fn write_sample(
                 capacity: byte_len,
             });
         }
-        let pooled = pool.slots[slot_index]
-            .as_ref()
-            .ok_or_else(|| tr("Slot pool sample kosong", "Sample pool slot is empty").to_string())?;
+        let pooled = pool.slots[slot_index].as_ref().ok_or_else(|| {
+            tr("Slot pool sample kosong", "Sample pool slot is empty").to_string()
+        })?;
         let mut pointer = std::ptr::null_mut();
         let mut max_length = 0u32;
         let mut current_length = 0u32;
@@ -1623,12 +1633,15 @@ fn write_sample(
                 error,
             )
         })?;
-        pooled.sample.SetSampleTime(timestamp_hns).map_err(|error| {
-            mf_error(
-                tr("Timestamp sample gagal", "Sample timestamp failed"),
-                error,
-            )
-        })?;
+        pooled
+            .sample
+            .SetSampleTime(timestamp_hns)
+            .map_err(|error| {
+                mf_error(
+                    tr("Timestamp sample gagal", "Sample timestamp failed"),
+                    error,
+                )
+            })?;
         pooled
             .sample
             .SetSampleDuration(duration_hns)
@@ -1649,7 +1662,14 @@ fn write_sample(
 pub fn validate_mp4(path: &Path) -> Result<Mp4Validation, Mp4ValidationError> {
     let file_bytes = std::fs::metadata(path)
         .map_err(|error| {
-            Mp4ValidationError::new(tr("validasi MP4", "MP4 validation"), tr_format("file tidak terbaca: {}", "file could not be read: {}", &[&error.to_string()]))
+            Mp4ValidationError::new(
+                tr("validasi MP4", "MP4 validation"),
+                tr_format(
+                    "file tidak terbaca: {}",
+                    "file could not be read: {}",
+                    &[&error.to_string()],
+                ),
+            )
         })?
         .len();
     if file_bytes == 0 {
@@ -1658,10 +1678,12 @@ pub fn validate_mp4(path: &Path) -> Result<Mp4Validation, Mp4ValidationError> {
             tr("file MP4 kosong (0 byte)", "MP4 file is empty (0 byte)"),
         ));
     }
-    let _com =
-        ComGuard::acquire().map_err(|message| Mp4ValidationError::new(tr("validasi MP4", "MP4 validation"), message))?;
-    let _mf =
-        MfGuard::acquire().map_err(|message| Mp4ValidationError::new(tr("validasi MP4", "MP4 validation"), message))?;
+    let _com = ComGuard::acquire().map_err(|message| {
+        Mp4ValidationError::new(tr("validasi MP4", "MP4 validation"), message)
+    })?;
+    let _mf = MfGuard::acquire().map_err(|message| {
+        Mp4ValidationError::new(tr("validasi MP4", "MP4 validation"), message)
+    })?;
     // SAFETY: COM/Media Foundation di thread ini; interface dimiliki lokal dan dilepas (Drop/Release) pada jalur yang sama, pointer buffer valid selama pemanggilan sinkron.
     unsafe {
         let mut attributes = None;
@@ -1825,7 +1847,15 @@ pub fn validate_mp4(path: &Path) -> Result<Mp4Validation, Mp4ValidationError> {
         // Decode frame pertama sebagai NV12.
         reader
             .SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)
-            .map_err(|error| validation_error(tr("pemilihan stream validasi gagal", "validation stream selection failed"), error))?;
+            .map_err(|error| {
+                validation_error(
+                    tr(
+                        "pemilihan stream validasi gagal",
+                        "validation stream selection failed",
+                    ),
+                    error,
+                )
+            })?;
         reader
             .SetStreamSelection(video_index, true)
             .map_err(|error| {
@@ -1850,7 +1880,15 @@ pub fn validate_mp4(path: &Path) -> Result<Mp4Validation, Mp4ValidationError> {
         let _ = decode_type.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32);
         reader
             .SetCurrentMediaType(video_index, None, &decode_type)
-            .map_err(|error| validation_error(tr("decoder NV12 validasi ditolak", "validation NV12 decoder was rejected"), error))?;
+            .map_err(|error| {
+                validation_error(
+                    tr(
+                        "decoder NV12 validasi ditolak",
+                        "validation NV12 decoder was rejected",
+                    ),
+                    error,
+                )
+            })?;
 
         let mut first_frame: Option<(i64, u32)> = None;
         for _ in 0..240 {

@@ -545,10 +545,7 @@ mod rc10_tests {
     }
     #[test]
     fn atomic_write_replaces_and_leaves_no_temp() {
-        let dir = std::env::temp_dir().join(format!(
-            "luke-capture-atomic-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("luke-capture-atomic-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("shot.png");
@@ -567,12 +564,8 @@ mod rc10_tests {
     #[test]
     fn webp_is_lossless_regardless_of_flag() {
         let image = ImageBuffer::new(2, 2, vec![10, 20, 30, 255].repeat(4)).unwrap();
-        let lossless = image
-            .encode_to_vec(ImageFormat::Webp, 95, true)
-            .unwrap();
-        let flagged_lossy = image
-            .encode_to_vec(ImageFormat::Webp, 95, false)
-            .unwrap();
+        let lossless = image.encode_to_vec(ImageFormat::Webp, 95, true).unwrap();
+        let flagged_lossy = image.encode_to_vec(ImageFormat::Webp, 95, false).unwrap();
         assert_eq!(lossless, flagged_lossy);
         assert_eq!(&lossless[0..4], b"RIFF");
     }

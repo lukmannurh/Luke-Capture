@@ -317,12 +317,7 @@ pub fn unknown_config_keys(text: &str) -> Vec<String> {
     let Ok(table) = text.parse::<toml::Table>() else {
         return Vec::new();
     };
-    fn walk(
-        table: &toml::Table,
-        prefix: &str,
-        known: Option<&[&str]>,
-        unknown: &mut Vec<String>,
-    ) {
+    fn walk(table: &toml::Table, prefix: &str, known: Option<&[&str]>, unknown: &mut Vec<String>) {
         for (key, value) in table {
             let path = if prefix.is_empty() {
                 key.clone()
@@ -625,9 +620,8 @@ pub fn read_config_text(path: &Path) -> Result<String, std::io::Error> {
 }
 
 pub fn decode_config_bytes(bytes: &[u8]) -> Result<String, std::io::Error> {
-    let invalid = |message: &str| {
-        std::io::Error::new(std::io::ErrorKind::InvalidData, message.to_string())
-    };
+    let invalid =
+        |message: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, message.to_string());
     if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
         return decode_utf16(rest, true).ok_or_else(|| invalid("config is not valid UTF-16LE"));
     }
@@ -906,10 +900,8 @@ impl Config {
         let mut temp = None;
         for _ in 0..100 {
             let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
-            let candidate = path.with_extension(format!(
-                "toml.tmp-{}-{unique}",
-                std::process::id()
-            ));
+            let candidate =
+                path.with_extension(format!("toml.tmp-{}-{unique}", std::process::id()));
             match fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
@@ -1184,7 +1176,9 @@ impl std::fmt::Display for ConfigError {
                         &backup_path
                             .as_ref()
                             .map(|path| path.display().to_string())
-                            .unwrap_or_else(|| tr("(gagal dibuat)", "(could not be created)").to_string()),
+                            .unwrap_or_else(
+                                || tr("(gagal dibuat)", "(could not be created)").to_string()
+                            ),
                     ],
                 )
             ),
@@ -2092,7 +2086,9 @@ mod tests {
         assert_eq!(config.language, Language::Id);
         // Dead keys filename_pattern/cleanup_temp_files were removed;
         // old files carrying them now get the unknown-key warning.
-        assert!(unknown_config_keys("filename_pattern = \"x\"\ncleanup_temp_files = true\n").len() == 2);
+        assert!(
+            unknown_config_keys("filename_pattern = \"x\"\ncleanup_temp_files = true\n").len() == 2
+        );
         // Config lama tanpa field RC6 tetap aman (serde default).
         let old: Config = toml::from_str("image_format = \"png\"\n").unwrap();
         assert!(!old.close_to_tray && !old.run_at_startup && !old.auto_save_screenshots);
@@ -2460,11 +2456,12 @@ mod rc10_config_tests {
             unknown_config_keys("\u{feff}kunci_asing = 1\n"),
             vec!["kunci_asing".to_string()]
         );
-        let keys = unknown_config_keys(
-            "[recording.extra]\ndeep = 1\n[asing]\nchild = 2\n",
-        );
+        let keys = unknown_config_keys("[recording.extra]\ndeep = 1\n[asing]\nchild = 2\n");
         assert!(keys.contains(&"recording.extra".to_string()), "{keys:?}");
-        assert!(keys.contains(&"recording.extra.deep".to_string()), "{keys:?}");
+        assert!(
+            keys.contains(&"recording.extra.deep".to_string()),
+            "{keys:?}"
+        );
         assert!(keys.contains(&"asing.child".to_string()), "{keys:?}");
     }
 
