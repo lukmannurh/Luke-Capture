@@ -3,16 +3,30 @@ updates:
   - package-ecosystem: "cargo"
     directory: "/"
     schedule:
-      interval: weekly
+      interval: "weekly"
+      day: "monday"
+      time: "02:00"
+      timezone: "Asia/Jakarta"
     open-pull-requests-limit: 5
-    day: monday
-    time: "02:00"
-    timezone: Asia/Jakarta
+    groups:
+      cargo-minor-patch:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
-      interval: weekly
+      interval: "weekly"
+      day: "monday"
+      time: "02:00"
+      timezone: "Asia/Jakarta"
     open-pull-requests-limit: 5
-    day: monday
-    time: "02:00"
-    timezone: Asia/Jakarta
+    groups:
+      actions-minor-patch:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
