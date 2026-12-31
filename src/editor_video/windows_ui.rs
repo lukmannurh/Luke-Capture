@@ -1287,9 +1287,11 @@ impl VideoEditorApp {
                 && self.audio_paused_at == Some(self.playhead)
                 && !self.audio_preview.as_ref().is_some_and(|p| p.ended());
             if can_resume {
+                let volume = self.volume_percent();
+                let speed = self.edit.speed.factor();
                 if let Some(preview) = &mut self.audio_preview {
-                    preview.set_volume(self.volume_percent());
-                    preview.set_speed(self.edit.speed.factor());
+                    preview.set_volume(volume);
+                    preview.set_speed(speed);
                     preview.resume();
                 }
             } else {
@@ -2559,7 +2561,7 @@ impl eframe::App for VideoEditorApp {
         // label at the bottom remains for reference).
         if let Some((message, _)) = &self.toast {
             let message = message.clone();
-            egui::Area::new(egui::Id::new("editor-toast"))
+            egui::Area::new(egui::Id::unique("editor-toast"))
                 .order(egui::Order::Foreground)
                 .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 64.0))
                 .interactable(false)

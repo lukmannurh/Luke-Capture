@@ -632,7 +632,7 @@ impl Mp4Writer {
         state: &mut WriterState,
         up_to_hns: Option<i64>,
     ) -> Result<(), String> {
-        while let Some((_, timestamp_hns)) = state.pending_audio.first() {
+        while let Some((_, timestamp_hns)) = state.pending_audio.front() {
             if up_to_hns.is_some_and(|limit| *timestamp_hns > limit) {
                 break;
             }

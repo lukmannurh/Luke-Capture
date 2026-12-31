@@ -6837,7 +6837,7 @@ unsafe extern "system" fn overlay_window_proc(
                 if !suggested.is_null() {
                     // SAFETY: lparam of WM_DPICHANGED points to the
                     // OS suggested RECT, valid during this message.
-                    let rect = unsafe { *suggested };
+                    let rect = *suggested;
                     let _ = SetWindowPos(
                         hwnd,
                         Some(HWND_TOPMOST),
