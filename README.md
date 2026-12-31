@@ -6,7 +6,7 @@
   <p>Interface in English and Indonesian. Documentation and release notes are English only.</p>
 
   <p>
-    <a href="https://github.com/lukmannurh/Luke-Capture/releases/tag/v2.0.0-rc13"><img src="https://img.shields.io/badge/release-v2.0.0--rc13-teal?style=flat-square" alt="Release v2.0.0-rc13"></a>
+    <a href="https://github.com/lukmannurh/Luke-Capture/releases/tag/v2.0.0-rc14"><img src="https://img.shields.io/badge/release-v2.0.0--rc14-teal?style=flat-square" alt="Release v2.0.0-rc14"></a>
     <img src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-333?style=flat-square" alt="Platform: Windows 10 and 11">
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-333?style=flat-square" alt="License: MIT"></a>
     <img src="https://img.shields.io/badge/built%20with-Rust-dea584?style=flat-square" alt="Built with Rust">
@@ -23,7 +23,7 @@
   </p>
 </div>
 
-> **Status:** v2.0.0-rc13 is a pre-release. It is not code-signed yet. CI on
+> **Status:** v2.0.0-rc14 is a pre-release. It is not code-signed yet. CI on
 > `windows-latest` passes build, `cargo fmt --check`, the i18n string check,
 > `clippy -D warnings`, 263 unit tests, 4 integration tests, the MSI and Inno
 > Setup installers, and an in-place upgrade from RC10. The same binary was also
@@ -32,7 +32,7 @@
 > physical run on Windows 10 LTSC (Core i3 Gen 2) is still open; see
 > [TESTING-CHECKLIST.md](TESTING-CHECKLIST.md).
 
-### What changed in this pre-release (rc13)
+### What changed in this pre-release (rc14)
 
 - **Hold Ctrl while dragging** to lock a draft shape: lines and arrows snap to
   45-degree steps with a fixed length, rectangles and ellipses become square.
@@ -96,7 +96,7 @@ background after you close the app.
   <img src="assets/screenshot-hub.png" alt="Luke Capture Control Hub window on Windows" width="720">
 </div>
 
-Control Hub on Windows, `v2.0.0-rc13` build. Closing this window ends the process; the app does not sit in the tray unless you enable it.
+Control Hub on Windows, `v2.0.0-rc14` build. Closing this window ends the process; the app does not sit in the tray unless you enable it.
 
 ## Features
 
@@ -156,14 +156,14 @@ languages, because it selects the interface language for you.
 
 | Format | Link |
 | --- | --- |
-| Installer, per-user, no UAC (recommended) | [LukeCapture-v2.0.0-rc13-windows-x64-setup.exe](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc13/LukeCapture-v2.0.0-rc13-windows-x64-setup.exe) |
-| Portable, runs directly | [LukeCapture-v2.0.0-rc13-windows-x64.exe](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc13/LukeCapture-v2.0.0-rc13-windows-x64.exe) |
-| Portable ZIP | [LukeCapture-v2.0.0-rc13-windows-x64.zip](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc13/LukeCapture-v2.0.0-rc13-windows-x64.zip) |
-| Portable 7z | [LukeCapture-v2.0.0-rc13-windows-x64.7z](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc13/LukeCapture-v2.0.0-rc13-windows-x64.7z) |
-| Portable tar.gz | [LukeCapture-v2.0.0-rc13-windows-x64.tar.gz](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc13/LukeCapture-v2.0.0-rc13-windows-x64.tar.gz) |
-| Checksums | [SHA256SUMS-v2.0.0-rc13.txt](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc13/SHA256SUMS-v2.0.0-rc13.txt) |
+| Installer, per-user, no UAC (recommended) | [LukeCapture-v2.0.0-rc14-windows-x64-setup.exe](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc14/LukeCapture-v2.0.0-rc14-windows-x64-setup.exe) |
+| Portable, runs directly | [LukeCapture-v2.0.0-rc14-windows-x64.exe](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc14/LukeCapture-v2.0.0-rc14-windows-x64.exe) |
+| Portable ZIP | [LukeCapture-v2.0.0-rc14-windows-x64.zip](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc14/LukeCapture-v2.0.0-rc14-windows-x64.zip) |
+| Portable 7z | [LukeCapture-v2.0.0-rc14-windows-x64.7z](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc14/LukeCapture-v2.0.0-rc14-windows-x64.7z) |
+| Portable tar.gz | [LukeCapture-v2.0.0-rc14-windows-x64.tar.gz](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc14/LukeCapture-v2.0.0-rc14-windows-x64.tar.gz) |
+| Checksums | [SHA256SUMS-v2.0.0-rc14.txt](https://github.com/lukmannurh/Luke-Capture/releases/download/v2.0.0-rc14/SHA256SUMS-v2.0.0-rc14.txt) |
 
-All formats: [release v2.0.0-rc13](https://github.com/lukmannurh/Luke-Capture/releases/tag/v2.0.0-rc13).
+All formats: [release v2.0.0-rc14](https://github.com/lukmannurh/Luke-Capture/releases/tag/v2.0.0-rc14).
 
 ## Installation
 
