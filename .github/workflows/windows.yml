@@ -60,7 +60,7 @@ jobs:
           # PE hardening: ASLR (dynamic base, high-entropy VA), DEP
           # (NX), and Control Flow Guard load config. The audit step
           # below verifies the DLL characteristics are present.
-          RUSTFLAGS: "-C link-arg=/DYNAMICBASE -C link-arg=/HIGHENTROPYVA -C link-arg=/NXCOMPAT -C control-flow-guard=yes -C link-arg=/GUARD:CF"
+          RUSTFLAGS: "-C target-feature=+crt-static -C link-arg=/DYNAMICBASE -C link-arg=/HIGHENTROPYVA -C link-arg=/NXCOMPAT -C control-flow-guard=yes -C link-arg=/GUARD:CF"
         run: cargo build --release --locked --target x86_64-pc-windows-msvc
 
       - name: Audit binary and package portable artifact
