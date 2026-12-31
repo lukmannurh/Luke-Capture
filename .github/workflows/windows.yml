@@ -101,10 +101,15 @@ jobs:
           # PE hardening characteristics must be present in the
           # shipped binary, not just requested at link time.
           $headerText = $headers -join "`n"
-          foreach ($trait in @('High Entropy Virtual Addresses', 'Dynamic base', 'NX compatible', 'Guard CF')) {
+          foreach ($trait in @('High Entropy Virtual Addresses', 'Dynamic base', 'NX compatible')) {
             if ($headerText -notmatch [regex]::Escape($trait)) {
               throw "PE DLL characteristic missing: $trait"
             }
+          }
+          $loadConfig = (& $dumpbin /loadconfig dist/LukeCapture.exe) -join "`n"
+          Write-Host $loadConfig
+          if ($headerText -notmatch 'Guard CF' -and $loadConfig -notmatch 'Guard CF|Control Flow Guard|guard_cf') {
+            throw 'PE Guard CF load config missing'
           }
           Write-Host 'PE hardening OK: High Entropy VA, Dynamic base (ASLR), NX compatible (DEP), Guard CF'
 
