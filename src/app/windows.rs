@@ -5217,7 +5217,12 @@ pub fn toast_blocking(title: &str, message: &str) {
         if Shell_NotifyIconW(NIM_ADD, &data).as_bool()
             || Shell_NotifyIconW(NIM_MODIFY, &data).as_bool()
         {
-            std::thread::sleep(std::time::Duration::from_millis(900));
+            // Wine hardware test, 31 Dec 2026: the icon was deleted
+            // after 900 ms, before the shell showed the balloon.
+            // Keep the icon alive for 6 seconds so the balloon text
+            // is shown. This runs on the toast thread, or in the
+            // dedicated --toast process, so the UI does not block.
+            std::thread::sleep(std::time::Duration::from_millis(6_000));
         }
         let _ = Shell_NotifyIconW(NIM_DELETE, &data);
         let _ = DestroyWindow(hwnd);

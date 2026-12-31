@@ -1,4 +1,4 @@
-# Luke Capture — Architecture Decision Record (M0)
+# Luke Capture: Architecture Decision Record (M0)
 
 Status: initial decision document (M0) + implementation status; the module structure below follows the actual RC11 code tree.
 Audit date: 23 December 2026.
@@ -110,29 +110,29 @@ Architectural mitigations:
 
 ```text
 LukeCapture.exe --tray
-  ├─ tray icon + menu
-  ├─ global hotkey
-  ├─ config watcher
-  ├─ spawn --overlay
-  ├─ spawn --editor
-  └─ spawn --record
+  - tray icon + menu
+  - global hotkey
+  - config watcher
+  - spawn --overlay
+  - spawn --editor
+  - spawn --record
 
 --overlay
-  ├─ monitor/window enumeration
-  ├─ region selection
-  ├─ capture backend
-  └─ clipboard / save / send to editor
+  - monitor/window enumeration
+  - region selection
+  - capture backend
+  - clipboard / save / send to editor
 
 --record
-  ├─ capture thread
-  ├─ WASAPI audio thread
-  ├─ bounded frame queue
-  ├─ Media Foundation encoder thread
-  └─ Win32 floating toolbar
+  - capture thread
+  - WASAPI audio thread
+  - bounded frame queue
+  - Media Foundation encoder thread
+  - Win32 floating toolbar
 
 --editor
-  ├─ egui image editor
-  └─ egui video editor + Media Foundation / optional FFmpeg
+  - egui image editor
+  - egui video editor + Media Foundation / optional FFmpeg
 ```
 
 Rust modules (actual current code-tree structure):
@@ -253,7 +253,7 @@ So "full crash safety without FFmpeg" is a test target, not an M0 claim.
 - The capture thread produces timestamped frames.
 - The audio thread produces timestamped PCM blocks.
 - The encoder thread is the sole owner of `IMFSinkWriter`.
-- The frame channel is bounded, e.g. 3–5 frames.
+- The frame channel is bounded, e.g. 3 to 5 frames.
 - If the encoder falls behind:
   - the oldest unprocessed video frame may be dropped,
   - the next frame's timestamp is preserved,
@@ -336,8 +336,8 @@ The targets below are a budget, not a claim:
 
 | Metric | Target |
 |---|---:|
-| Core binary | 10–25 MiB |
-| Tray idle RAM | 15–40 MiB |
+| Core binary | 10 to 25 MiB |
+| Tray idle RAM | 15 to 40 MiB |
 | Tray startup | <1 second on a modern device |
 | Eco recording | 720p 24/30 FPS, UI stays responsive |
 
@@ -366,7 +366,7 @@ An `opt-level = "s"` profile and speed overrides for pixel/encode modules are us
 
 ## 12. Implementation order
 
-### M1 — Foundation and screenshot
+### M1: Foundation and screenshot
 
 1. Workspace skeleton and process modes.
 2. DPI V2 manifest, icon, version info.
@@ -380,21 +380,21 @@ An `opt-level = "s"` profile and speed overrides for pixel/encode modules are us
 10. Clipboard and PNG/JPEG/WebP save.
 11. Unit tests for coordinates, path sanitization, and even dimensions.
 
-GDI is done first to prove the end-to-end flow on old Windows, even though runtime priority stays WGC → DXGI → GDI.
+GDI is done first to prove the end-to-end flow on old Windows, even though runtime priority stays WGC to DXGI to GDI.
 
-### M2 — Image editor
+### M2: Image editor
 
 Object model, canvas, tools, blur/pixelate, undo/redo, crop/resize/rotate/flip, export.
 
-### M3 — Recorder
+### M3: Recorder
 
 Video capture, WASAPI, Media Foundation, presets, toolbar, drop statistics, partial-file recovery.
 
-### M4 — Video editor
+### M4: Video editor
 
 Preview, timeline, trim/cut, crop, audio, speed, optional MP4/GIF/WebM export.
 
-### M5 — Hardening
+### M5: Hardening
 
 Benchmarks, dependency audit, cargo bloat, LTSC testing, i3 Gen 2 testing, portable release documentation.
 
@@ -486,7 +486,7 @@ Status: AWAITING PHYSICAL TEST on Windows 10 LTSC / Core i3 Gen 2.
 
 - Image/Video/Preview editors open maximized; inline text stable (fixed Id + suppress outside-click); 16-preset color grid + More Colors... + 1:1 eyedropper from the original buffer.
 - Video Editor in 3 zones (Back/Main Menu, preview + interactive crop, timeline with thumbnails/playhead/trim) and native Media Foundation MP4 export (trim, cut middle, crop, volume, speed) without FFmpeg; optional FFmpeg only for lossless/WebM/remux.
-- Recording: real-time QueryPerformanceCounter PTS (1x result), native resolution + 4–8 Mbps H.264 bitrate, DXGI session reopen on ACCESS_LOST; mic boost 0–300% + light AGC + soft limiter, surround downmix, default-device fallback.
+- Recording: real-time QueryPerformanceCounter PTS (1x result), native resolution + 4 to 8 Mbps H.264 bitrate, DXGI session reopen on ACCESS_LOST; mic boost 0 to 300% + light AGC + soft limiter, surround downmix, default-device fallback.
 - Global hotkeys live in both normal Hub and tray, refresh without restart.
 - Inno installer: `packaging/Indonesian.isl` bundled, `ShowLanguageDialog=yes`, chosen language written to `config.toml` on new installs only; default output folder `<InstallDir>\Captures` if writable/not Program Files, `Pictures\Luke Capture` as second option; uninstall does not delete media. MSI MajorUpgrade tested in CI RC8 -> RC9.
 - Modern overlay: smooth dim, thin teal/white border, rounded corner handles, dimension pill, rounded loupe + crosshair + HEX/coordinate badge, floating pill mode bar with vector icons.
@@ -506,11 +506,11 @@ Status: AWAITING PHYSICAL TEST on Windows 10 LTSC / Core i3 Gen 2; not final, no
 
 ## 22. v2.0.0-rc11 implementation status
 
-Status: IN PROGRESS — awaiting green CI and physical test on Windows 10 LTSC / Core i3 Gen 2; not final, not code-signed. Figures are recorded in `BENCHMARK-REPORT.md` only after the release binary exists.
+Status: IN PROGRESS: awaiting green CI and physical test on Windows 10 LTSC / Core i3 Gen 2; not final, not code-signed. Figures are recorded in `BENCHMARK-REPORT.md` only after the release binary exists.
 
 - Packaging fixes carried in from PR #1: a failed native export no longer leaves a `*.partial.mp4` behind; the Inno wizard keeps `{app}\Captures` after a successful install where the user chose it (`MediaFolderKept`), while a cancelled wizard still removes the empty folder; the WiX build receives `-d ProductVersion=$numeric` so the MSI version derives from the Cargo version (rc11 = 2.0.11.0, final 2.0.0 = 2.0.99.0) with no hardcoded version in `packaging/LukeCapture.wxs`.
 - CI QA gates added for RC11 (`.github/workflows/windows.yml`): ffprobe asserts on the 640x360 and 1366x768 encode tests (video `bit_rate` floor, `avg_frame_rate` = 30, `nb_frames`, `|audio - video| < 40 ms`); native export duration asserted within ±2% at the speed the CLI test path covers; ISCC 0-warning assert; an interactive-wizard clean install asserting `{app}\Captures` still exists after the wizard finishes; MSI `ProductVersion` numeric derivation simulated for 2.0.0 -> 2.0.99.0; seven new mandatory UI screenshots (Hub Edit Video (File), editor Select + Delete Object, transparent inline text, HSV + #HEX color picker, Video Editor split segment selected, Review with exactly one `Saved:` line, recording toolbar without clipped text). Screenshot state triggers use `LUKE_CAPTURE_CI_*` environment variables read by the app; a missing or undersized screenshot fails CI.
-- Honest limits: the synthetic encode-test content is highly compressible (moving gradient at 640x360, static split pattern at 1366x768), so its measured `bit_rate` legitimately sits far below the 6–12 Mbps desktop-text target under PeakConstrainedVBR; the CI floor catches a collapsed/broken rate control, it does not prove desktop bitrate. Desktop bitrate, Video Editor audio preview, and toolbar text at 100%/125%/150% DPI remain physical-test items (`TESTING-CHECKLIST.md`).
+- Honest limits: the synthetic encode-test content is highly compressible (moving gradient at 640x360, static split pattern at 1366x768), so its measured `bit_rate` legitimately sits far below the 6 to 12 Mbps desktop-text target under PeakConstrainedVBR; the CI floor catches a collapsed/broken rate control, it does not prove desktop bitrate. Desktop bitrate, Video Editor audio preview, and toolbar text at 100%/125%/150% DPI remain physical-test items (`TESTING-CHECKLIST.md`).
 
 ## 23. v2.0.0-rc12 implementation status
 
